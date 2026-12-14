@@ -1,0 +1,21 @@
+# Go & Build
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+coverage.out
+
+# SQLite & Runtime Data
+*.db
+*.db-shm
+*.db-wal
+/data/
+/uploads/
+.env
+.env.local
+
+# Frontend
+web/node_modules/
+web/dist/
+.DS_Store
