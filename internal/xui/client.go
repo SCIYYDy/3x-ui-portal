@@ -57,6 +57,57 @@ type Inbound struct {
 	ClientStats    []ClientTraffic `json:"clientStats"`
 }
 
+// UnmarshalJSON supports both 3x-ui v2 (settings/streamSettings encoded as JSON strings)
+// and 3x-ui v3.x (settings/streamSettings returned directly as JSON objects).
+func (in *Inbound) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID             int             `json:"id"`
+		Up             int64           `json:"up"`
+		Down           int64           `json:"down"`
+		Total          int64           `json:"total"`
+		Remark         string          `json:"remark"`
+		Enable         bool            `json:"enable"`
+		Listen         string          `json:"listen"`
+		Port           int             `json:"port"`
+		Protocol       string          `json:"protocol"`
+		Settings       json.RawMessage `json:"settings"`
+		StreamSettings json.RawMessage `json:"streamSettings"`
+		Tag            string          `json:"tag"`
+		ClientStats    []ClientTraffic `json:"clientStats"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	in.ID = raw.ID
+	in.Up = raw.Up
+	in.Down = raw.Down
+	in.Total = raw.Total
+	in.Remark = raw.Remark
+	in.Enable = raw.Enable
+	in.Listen = raw.Listen
+	in.Port = raw.Port
+	in.Protocol = raw.Protocol
+	in.Settings = decodeFlexibleJSONString(raw.Settings)
+	in.StreamSettings = decodeFlexibleJSONString(raw.StreamSettings)
+	in.Tag = raw.Tag
+	in.ClientStats = raw.ClientStats
+	return nil
+}
+
+func decodeFlexibleJSONString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+	}
+	return string(trimmed)
+}
+
 type ClientSpec struct {
 	InboundID  int    `json:"inboundId"`
 	UUID       string `json:"id"`
@@ -356,7 +407,7 @@ func (c *Client) ListInbounds(ctx context.Context) ([]Inbound, error) {
 	return list, nil
 }
 
-func (c *Client) buildClientPayload(spec ClientSpec) (map[string]any, error) {
+func (c *Client) buildClientEntry(spec ClientSpec) map[string]any {
 	entry := map[string]any{
 		"id":         spec.UUID,
 		"email":      spec.Email,
@@ -374,6 +425,11 @@ func (c *Client) buildClientPayload(spec ClientSpec) (map[string]any, error) {
 	} else if strings.EqualFold(spec.Protocol, "trojan") || strings.EqualFold(spec.Protocol, "shadowsocks") {
 		entry["password"] = spec.UUID
 	}
+	return entry
+}
+
+func (c *Client) buildV2ClientPayload(spec ClientSpec) (map[string]any, error) {
+	entry := c.buildClientEntry(spec)
 	settingsJSON, err := json.Marshal(map[string]any{
 		"clients": []any{entry},
 	})
@@ -387,19 +443,21 @@ func (c *Client) buildClientPayload(spec ClientSpec) (map[string]any, error) {
 	}, nil
 }
 
+func (c *Client) buildV3AddPayload(spec ClientSpec) map[string]any {
+	return map[string]any{
+		"client":     c.buildClientEntry(spec),
+		"inboundIds": []int{spec.InboundID},
+	}
+}
+
 func (c *Client) useV3First() bool {
 	v := c.ResolvedVersion()
 	return v == model.XUIAPIVersionV3 || v == model.XUIAPIVersionAuto
 }
 
 func (c *Client) AddClient(ctx context.Context, spec ClientSpec) error {
-	payload, err := c.buildClientPayload(spec)
-	if err != nil {
-		return err
-	}
-
 	if c.useV3First() {
-		env, err := c.doJSON(ctx, http.MethodPost, "/panel/api/clients/add", payload)
+		env, err := c.doJSON(ctx, http.MethodPost, "/panel/api/clients/add", c.buildV3AddPayload(spec))
 		if err == nil {
 			if !env.Success {
 				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
@@ -413,6 +471,10 @@ func (c *Client) AddClient(ctx context.Context, spec ClientSpec) error {
 		c.setResolvedVersion(model.XUIAPIVersionV2)
 	}
 
+	payload, err := c.buildV2ClientPayload(spec)
+	if err != nil {
+		return err
+	}
 	env, err := c.doJSON(ctx, http.MethodPost, "/panel/api/inbounds/addClient", payload)
 	if err != nil {
 		return err
@@ -425,14 +487,9 @@ func (c *Client) AddClient(ctx context.Context, spec ClientSpec) error {
 
 // UpdateClient updates an existing client. oldClientKey is needed for v2 when rotating UUID.
 func (c *Client) UpdateClient(ctx context.Context, oldClientKey string, spec ClientSpec) error {
-	payload, err := c.buildClientPayload(spec)
-	if err != nil {
-		return err
-	}
-
 	if c.useV3First() {
 		path := "/panel/api/clients/update/" + url.PathEscape(spec.Email)
-		env, err := c.doJSON(ctx, http.MethodPost, path, payload)
+		env, err := c.doJSON(ctx, http.MethodPost, path, c.buildClientEntry(spec))
 		if err == nil {
 			if !env.Success {
 				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
@@ -446,6 +503,10 @@ func (c *Client) UpdateClient(ctx context.Context, oldClientKey string, spec Cli
 		c.setResolvedVersion(model.XUIAPIVersionV2)
 	}
 
+	payload, err := c.buildV2ClientPayload(spec)
+	if err != nil {
+		return err
+	}
 	key := oldClientKey
 	if key == "" {
 		key = spec.ClientKey()

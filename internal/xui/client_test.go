@@ -123,6 +123,29 @@ func (m *mockXUIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out[i].ClientStats = stats
 		}
 		m.mu.Unlock()
+		if m.mode == "v3" {
+			// Real 3x-ui v3.x returns settings and streamSettings as JSON objects.
+			v3Out := make([]map[string]any, 0, len(out))
+			for _, ib := range out {
+				v3Out = append(v3Out, map[string]any{
+					"id":             ib.ID,
+					"up":             ib.Up,
+					"down":           ib.Down,
+					"total":          ib.Total,
+					"remark":         ib.Remark,
+					"enable":         ib.Enable,
+					"listen":         ib.Listen,
+					"port":           ib.Port,
+					"protocol":       ib.Protocol,
+					"settings":       json.RawMessage(ib.Settings),
+					"streamSettings": json.RawMessage(ib.StreamSettings),
+					"tag":            ib.Tag,
+					"clientStats":    ib.ClientStats,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": v3Out})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": out})
 		return
 	}
@@ -171,11 +194,16 @@ func (m *mockXUIServer) parseIncomingClient(r *http.Request) (int, map[string]an
 func (m *mockXUIServer) handleV3(w http.ResponseWriter, r *http.Request, path string) {
 	switch {
 	case path == "/panel/api/clients/add" && r.Method == http.MethodPost:
-		inID, cl, err := m.parseIncomingClient(r)
-		if err != nil {
+		var body struct {
+			Client     map[string]any `json:"client"`
+			InboundIds []int          `json:"inboundIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.InboundIds) == 0 || body.Client == nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
+		cl := body.Client
+		inID := body.InboundIds[0]
 		email, _ := cl["email"].(string)
 		uuidStr, _ := cl["id"].(string)
 		enable, _ := cl["enable"].(bool)
@@ -187,8 +215,8 @@ func (m *mockXUIServer) handleV3(w http.ResponseWriter, r *http.Request, path st
 
 	case strings.HasPrefix(path, "/panel/api/clients/update/") && r.Method == http.MethodPost:
 		email := strings.TrimPrefix(path, "/panel/api/clients/update/")
-		_, cl, err := m.parseIncomingClient(r)
-		if err != nil {
+		var cl map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&cl); err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}

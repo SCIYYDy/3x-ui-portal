@@ -106,35 +106,28 @@ func (m *e2eMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case p == "/panel/api/clients/add" && r.Method == http.MethodPost:
 		var body struct {
-			ID       int    `json:"id"`
-			Settings string `json:"settings"`
+			Client     map[string]any `json:"client"`
+			InboundIds []int          `json:"inboundIds"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		var set struct {
-			Clients []map[string]any `json:"clients"`
+		cl := body.Client
+		inID := 0
+		if len(body.InboundIds) > 0 {
+			inID = body.InboundIds[0]
 		}
-		_ = json.Unmarshal([]byte(body.Settings), &set)
-		cl := set.Clients[0]
 		email, _ := cl["email"].(string)
 		id, _ := cl["id"].(string)
 		en, _ := cl["enable"].(bool)
 		lip, _ := cl["limitIp"].(float64)
 		m.mu.Lock()
-		m.clients[email] = &e2eClient{InboundID: body.ID, UUID: id, Email: email, Enable: en, LimitIP: int(lip)}
+		m.clients[email] = &e2eClient{InboundID: inID, UUID: id, Email: email, Enable: en, LimitIP: int(lip)}
 		m.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
 
 	case strings.HasPrefix(p, "/panel/api/clients/update/") && r.Method == http.MethodPost:
 		email := strings.TrimPrefix(p, "/panel/api/clients/update/")
-		var body struct {
-			Settings string `json:"settings"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		var set struct {
-			Clients []map[string]any `json:"clients"`
-		}
-		_ = json.Unmarshal([]byte(body.Settings), &set)
-		cl := set.Clients[0]
+		var cl map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&cl)
 		m.mu.Lock()
 		if existing, ok := m.clients[email]; ok {
 			if id, ok := cl["id"].(string); ok && id != "" {

@@ -270,7 +270,7 @@ func buildClientSpec(u model.User, b model.PlanInboundBinding, in xui.Inbound, e
 		TotalGB:    u.TrafficLimitBytes,
 		ExpiryTime: expMs,
 		Flow:       b.Flow,
-		SubID:      u.SubToken,
+		SubID:      fmt.Sprintf("%s-in%d", u.SubToken, b.InboundID),
 		Protocol:   in.Protocol,
 	}
 }

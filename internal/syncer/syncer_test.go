@@ -61,19 +61,13 @@ func (f *fakeXUIBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case strings.HasPrefix(r.URL.Path, "/panel/api/clients/update/"):
 		email := strings.TrimPrefix(r.URL.Path, "/panel/api/clients/update/")
-		var body struct {
-			Settings string `json:"settings"`
+		var cl struct {
+			Enable bool `json:"enable"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		var set struct {
-			Clients []struct {
-				Enable bool `json:"enable"`
-			} `json:"clients"`
-		}
-		_ = json.Unmarshal([]byte(body.Settings), &set)
+		_ = json.NewDecoder(r.Body).Decode(&cl)
 		f.mu.Lock()
-		if c, ok := f.clients[email]; ok && len(set.Clients) > 0 {
-			c.Enable = set.Clients[0].Enable
+		if c, ok := f.clients[email]; ok {
+			c.Enable = cl.Enable
 		}
 		f.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
