@@ -127,7 +127,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "读取现有配置失败")
 		return
 	}
-	var req model.SiteSettings
+	req := existing
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "配置格式错误")
 		return
@@ -146,12 +146,16 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "保存配置失败")
 		return
 	}
-	hasToken := req.XUI.APIToken != ""
-	hasPass := req.XUI.Password != ""
-	req.XUI.APIToken = ""
-	req.XUI.Password = ""
+	saved, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		saved = req
+	}
+	hasToken := saved.XUI.APIToken != ""
+	hasPass := saved.XUI.Password != ""
+	saved.XUI.APIToken = ""
+	saved.XUI.Password = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":         req,
+		"settings":         saved,
 		"api_token_set":    hasToken,
 		"xui_password_set": hasPass,
 	})
@@ -251,6 +255,35 @@ func (s *Server) handleAdminTriggerSync(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"report": report})
+}
+
+func (s *Server) handleAdminNodesStatus(w http.ResponseWriter, r *http.Request) {
+	settings, _ := s.store.GetSiteSettings(r.Context())
+	nodes := s.prober.AdminStatus(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodes":            nodes,
+		"last_probed_at":   s.prober.LastProbedAt(),
+		"interval_seconds": settings.ProbeIntervalSeconds,
+	})
+}
+
+func (s *Server) handleAdminTriggerProbe(w http.ResponseWriter, r *http.Request) {
+	settings, _ := s.store.GetSiteSettings(r.Context())
+	nodes, err := s.prober.ProbeOnce(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":            err.Error(),
+			"nodes":            nodes,
+			"last_probed_at":   s.prober.LastProbedAt(),
+			"interval_seconds": settings.ProbeIntervalSeconds,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodes":            nodes,
+		"last_probed_at":   s.prober.LastProbedAt(),
+		"interval_seconds": settings.ProbeIntervalSeconds,
+	})
 }
 
 // --- Plans ---
@@ -674,8 +707,98 @@ func (s *Server) handleAdminResetUserSub(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "更新订阅凭证失败")
 		return
 	}
+	clearedDevices, clearErr := s.store.ClearUserDevices(r.Context(), u.ID, true, s.nowFunc())
+	if clearErr != nil {
+		s.logger.Warn("clear user devices on admin reset-sub failed", "user", u.Username, "error", clearErr)
+	}
 	fresh, _ := s.store.GetUserByID(r.Context(), u.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"user": fresh})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":            fresh,
+		"cleared_devices": clearedDevices,
+	})
+}
+
+func (s *Server) handleAdminListUserDevices(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+	devices, err := s.store.ListUserDevices(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取用户设备列表失败")
+		return
+	}
+	logs, err := s.store.ListDeviceUnbindLogs(r.Context(), id, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取解绑日志失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":         u,
+		"devices":      devices,
+		"unbind_logs":  logs,
+		"device_limit": u.DeviceLimit,
+	})
+}
+
+func (s *Server) handleAdminUnbindUserDevice(w http.ResponseWriter, r *http.Request) {
+	userID, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	deviceID, err := parseIDParam(r, "deviceId")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的设备 ID")
+		return
+	}
+	removed, err := s.store.AdminUnbindDevice(r.Context(), userID, deviceID, s.nowFunc())
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "设备不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "解绑设备失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"device": removed,
+	})
+}
+
+func (s *Server) handleAdminClearUserDevices(w http.ResponseWriter, r *http.Request) {
+	userID, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	if _, err := s.store.GetUserByID(r.Context(), userID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+	cleared, err := s.store.ClearUserDevices(r.Context(), userID, true, s.nowFunc())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "清空设备失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"cleared": cleared,
+	})
 }
 
 func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Request) {

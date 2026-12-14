@@ -225,7 +225,7 @@ func TestEndToEndPortalFlow(t *testing.T) {
 
 	authMgr := auth.NewManager("e2e-test-jwt-secret-key", false)
 	sy := syncer.New(st, cfg.SyncInterval, nil)
-	srv := server.New(cfg, st, authMgr, sy, nil)
+	srv := server.New(cfg, st, authMgr, sy, nil, nil)
 
 	portalTS := httptest.NewServer(srv)
 	defer portalTS.Close()
