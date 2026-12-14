@@ -70,29 +70,59 @@
 
       <!-- 订阅卡片 -->
       <div class="card">
-        <div class="card-header">
+        <div class="card-header" style="margin-bottom: 10px;">
           <div>
-            <h2 class="card-title">个人统一订阅</h2>
-            <div class="form-hint">自动识别 Clash / Mihomo / Shadowrocket / v2rayN 客户端格式，也可按需分别复制。</div>
+            <h2 class="card-title">通用订阅地址</h2>
+            <div class="form-hint">
+              一条链接自动适配 v2rayN、Clash Verge Rev、Shadowrocket、Hiddify、v2rayNG 等主流客户端，直接复制或扫码导入即可
+            </div>
           </div>
-          <button class="btn btn-soft-danger btn-sm" @click="showResetModal = true">
-            重置订阅链接
-          </button>
         </div>
 
         <div class="sub-url-box">
-          <span class="mono" style="flex: 1;">{{ data.sub_url }}</span>
-          <button class="btn btn-primary btn-sm" @click="copySub(data.sub_url, '通用订阅链接')">复制</button>
+          <span class="mono sub-url-text">{{ data.sub_url }}</span>
         </div>
 
-        <div class="btn-group">
-          <a class="btn btn-primary" :href="clashImportHref">一键导入 Clash</a>
-          <a class="btn btn-primary" :href="shadowrocketImportHref">一键导入 Shadowrocket</a>
-          <button class="btn" @click="copySub(data.clash_sub_url, 'Clash YAML 链接')">复制 Clash 链接</button>
-          <button class="btn" @click="copySub(data.v2ray_sub_url, 'V2Ray Base64 链接')">复制 V2Ray 链接</button>
-          <button class="btn" @click="openQr('通用订阅二维码', data.sub_url)">通用二维码</button>
-          <button class="btn" @click="openQr('Shadowrocket 扫码导入', shadowrocketImportHref)">小火箭二维码</button>
+        <div class="sub-actions-row">
+          <div class="btn-group">
+            <button type="button" class="btn btn-primary" @click="copySub(data.sub_url, '订阅链接')">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              复制订阅链接
+            </button>
+            <button type="button" class="btn" @click="openQr('通用订阅二维码', data.sub_url)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3z" />
+                <path d="M18 18h3v3h-3z" />
+                <path d="M18 14h3" />
+                <path d="M14 21h3" />
+              </svg>
+              显示二维码
+            </button>
+          </div>
+
+          <button type="button" class="btn btn-soft-danger" @click="showResetModal = true">
+            重置订阅
+          </button>
         </div>
+
+        <details class="sub-fallback-details">
+          <summary>客户端无法自动识别格式？展开手动复制</summary>
+          <div class="sub-fallback-actions">
+            <button type="button" class="text-action-btn" @click="copySub(data.clash_sub_url, 'Clash 格式订阅链接')">
+              复制 Clash 格式
+            </button>
+            <span class="sub-fallback-sep">·</span>
+            <button type="button" class="text-action-btn" @click="copySub(data.v2ray_sub_url, 'V2Ray 格式订阅链接')">
+              复制 V2Ray 格式
+            </button>
+          </div>
+        </details>
       </div>
 
       <!-- 节点在线状态卡片 -->
@@ -308,8 +338,6 @@ import type {
   UserDevice,
 } from '../types'
 import {
-  buildClashImportURL,
-  buildShadowrocketImportURL,
   copyText,
   formatBytes,
   formatShortDate,
@@ -350,14 +378,6 @@ const trafficPercent = computed(() => {
   if (!data.value || data.value.user.traffic_limit_bytes <= 0) return 0
   return (data.value.user.traffic_used_bytes / data.value.user.traffic_limit_bytes) * 100
 })
-
-const clashImportHref = computed(() =>
-  data.value ? buildClashImportURL(data.value.clash_sub_url, data.value.site_name) : '#',
-)
-
-const shadowrocketImportHref = computed(() =>
-  data.value ? buildShadowrocketImportURL(data.value.v2ray_sub_url, data.value.site_name) : '#',
-)
 
 function statusBadgeClass(st: string) {
   if (st === 'active') return 'badge-success'

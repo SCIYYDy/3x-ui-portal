@@ -30,7 +30,7 @@
           <div>
             <h3 class="card-title">3x-ui 后端状态与流量同步</h3>
             <div class="form-hint">
-              面板地址：{{ overview.xui.base_url || '尚未配置（请前往「3x-ui 与站点设置」配置）' }}
+              面板地址：{{ overview.xui.base_url || '尚未配置（请前往「系统设置」配置）' }}
             </div>
           </div>
           <div class="btn-group">

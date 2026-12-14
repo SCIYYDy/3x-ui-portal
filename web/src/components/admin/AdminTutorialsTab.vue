@@ -84,7 +84,7 @@
               <label class="form-label">实时预览（XSS 安全渲染）</label>
               <div
                 class="markdown-body"
-                style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-height: 300px; max-height: 360px; overflow-y: auto; background: #fafcff;"
+                style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-height: 300px; max-height: 360px; overflow-y: auto; background: var(--surface-subtle);"
                 v-html="renderSafeMarkdown(draft.content)"
               />
             </div>

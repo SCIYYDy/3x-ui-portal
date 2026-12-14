@@ -1,16 +1,14 @@
 <template>
   <AppShell>
     <!-- 顶部快捷复制订阅栏，方便边看教程边复制 -->
-    <div v-if="subLinks.sub_url" class="card" style="padding: 14px 18px;">
+    <div v-if="subUrl" class="card" style="padding: 14px 18px;">
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
         <div style="font-size: 13px; color: var(--text-secondary);">
-          <strong>快捷复制您的个人订阅链接：</strong>配置客户端时可直接点击复制，无需来回切换页面。
+          <strong>快捷复制通用订阅链接：</strong>一条链接自动适配主流客户端，配置时直接复制即可。
         </div>
-        <div class="btn-group">
-          <button class="btn btn-primary btn-sm" @click="copy(subLinks.sub_url, '通用订阅链接')">复制通用订阅</button>
-          <button class="btn btn-sm" @click="copy(subLinks.clash_sub_url, 'Clash 订阅链接')">复制 Clash 链接</button>
-          <button class="btn btn-sm" @click="copy(subLinks.v2ray_sub_url, 'V2Ray 订阅链接')">复制 V2Ray 链接</button>
-        </div>
+        <button type="button" class="btn btn-primary btn-sm" @click="copySub">
+          复制订阅链接
+        </button>
       </div>
     </div>
 
@@ -49,7 +47,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import { apiGet } from '../api/client'
 import { showToast } from '../stores/auth'
@@ -67,16 +65,17 @@ const platforms = [
 const activePlatform = ref('windows')
 const loading = ref(true)
 const tutorials = ref<Tutorial[]>([])
-const subLinks = reactive({
-  sub_url: '',
-  v2ray_sub_url: '',
-  clash_sub_url: '',
-})
+const subUrl = ref('')
 
 const filtered = computed(() => tutorials.value.filter((t) => t.platform === activePlatform.value))
 
-async function copy(val: string, label: string) {
-  if (await copyText(val)) showToast(`已复制${label}`)
+async function copySub() {
+  if (!subUrl.value) return
+  if (await copyText(subUrl.value)) {
+    showToast('已复制订阅链接')
+  } else {
+    showToast('复制失败，请手动复制', 'error')
+  }
 }
 
 onMounted(async () => {
@@ -87,9 +86,7 @@ onMounted(async () => {
     ])
     tutorials.value = tutRes.tutorials || []
     if (dashRes) {
-      subLinks.sub_url = dashRes.sub_url
-      subLinks.v2ray_sub_url = dashRes.v2ray_sub_url
-      subLinks.clash_sub_url = dashRes.clash_sub_url
+      subUrl.value = dashRes.sub_url
     }
   } catch (err: any) {
     showToast(err?.message || '加载教程失败', 'error')

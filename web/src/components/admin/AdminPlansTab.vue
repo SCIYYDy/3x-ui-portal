@@ -114,7 +114,7 @@
             <div
               v-for="(b, idx) in draft.inbound_bindings"
               :key="idx"
-              style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #fafcff;"
+              style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: var(--surface-subtle);"
             >
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                 <strong style="font-size: 13px;">入站绑定 #{{ idx + 1 }}</strong>
