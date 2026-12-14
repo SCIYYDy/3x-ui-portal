@@ -1,0 +1,209 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	ErrNotFound         = errors.New("record not found")
+	ErrConflict         = errors.New("record already exists")
+	ErrInviteInvalid    = errors.New("invite code not found")
+	ErrInviteRevoked    = errors.New("invite code revoked")
+	ErrInviteExpired    = errors.New("invite code expired")
+	ErrInviteExhausted  = errors.New("invite code usage limit reached")
+	ErrUsernameExists   = errors.New("username already exists")
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(dbPath string) (*Store, error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Single writer/connection pool eliminates SQLITE_BUSY under concurrent goroutines.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		"PRAGMA foreign_keys = ON;",
+		"PRAGMA busy_timeout = 5000;",
+	}
+	if dbPath != ":memory:" {
+		pragmas = append(pragmas, "PRAGMA journal_mode = WAL;")
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+
+	s := &Store{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := s.SeedDefaultTutorials(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("seed default tutorials: %w", err)
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	schema := `
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plans (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	traffic_limit_gb REAL NOT NULL DEFAULT 0,
+	valid_days INTEGER NOT NULL DEFAULT 0,
+	device_limit INTEGER NOT NULL DEFAULT 0,
+	reset_cycle TEXT NOT NULL DEFAULT 'monthly',
+	inbound_bindings_json TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	username TEXT NOT NULL UNIQUE,
+	password_hash TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'member',
+	status TEXT NOT NULL DEFAULT 'active',
+	plan_id INTEGER REFERENCES plans(id) ON DELETE SET NULL,
+	sub_token TEXT NOT NULL UNIQUE,
+	client_uuid TEXT NOT NULL,
+	xui_email TEXT NOT NULL UNIQUE,
+	traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+	traffic_used_bytes INTEGER NOT NULL DEFAULT 0,
+	traffic_up_bytes INTEGER NOT NULL DEFAULT 0,
+	traffic_down_bytes INTEGER NOT NULL DEFAULT 0,
+	device_limit INTEGER NOT NULL DEFAULT 0,
+	devices_json TEXT NOT NULL DEFAULT '[]',
+	expires_at DATETIME,
+	next_reset_at DATETIME,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_users_sub_token ON users(sub_token);
+CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
+
+CREATE TABLE IF NOT EXISTS invite_codes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	code TEXT NOT NULL UNIQUE,
+	plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+	expires_at DATETIME,
+	max_uses INTEGER NOT NULL DEFAULT 1,
+	used_count INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'active',
+	note TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_invite_codes_code ON invite_codes(code);
+
+CREATE TABLE IF NOT EXISTS invite_usages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	invite_id INTEGER NOT NULL REFERENCES invite_codes(id) ON DELETE CASCADE,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	used_at DATETIME NOT NULL,
+	client_ip TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_invite_usages_invite_id ON invite_usages(invite_id);
+
+CREATE TABLE IF NOT EXISTS tutorials (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	title TEXT NOT NULL,
+	platform TEXT NOT NULL DEFAULT 'general',
+	content TEXT NOT NULL,
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	published INTEGER NOT NULL DEFAULT 1,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS downloads (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL,
+	platform TEXT NOT NULL DEFAULT 'other',
+	version TEXT NOT NULL DEFAULT '',
+	description TEXT NOT NULL DEFAULT '',
+	storage_mode TEXT NOT NULL DEFAULT 'external',
+	external_url TEXT NOT NULL DEFAULT '',
+	file_name TEXT NOT NULL DEFAULT '',
+	stored_name TEXT NOT NULL DEFAULT '',
+	file_size INTEGER NOT NULL DEFAULT 0,
+	sha256 TEXT NOT NULL DEFAULT '',
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+`
+	_, err := s.db.ExecContext(ctx, schema)
+	return err
+}
+
+func formatTimePtr(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func formatTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTime(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+func parseNullTime(ns sql.NullString) *time.Time {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	t := parseTime(ns.String)
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}

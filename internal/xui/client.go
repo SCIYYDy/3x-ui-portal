@@ -1,0 +1,556 @@
+package xui
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+)
+
+var (
+	ErrNotConfigured = errors.New("3x-ui connection is not configured")
+	ErrAuthFailed    = errors.New("3x-ui authentication failed")
+	ErrAPIError      = errors.New("3x-ui api error")
+)
+
+type apiEnvelope struct {
+	Success bool            `json:"success"`
+	Msg     string          `json:"msg"`
+	Obj     json.RawMessage `json:"obj"`
+}
+
+type ClientTraffic struct {
+	ID         int    `json:"id"`
+	InboundID  int    `json:"inboundId"`
+	Enable     bool   `json:"enable"`
+	Email      string `json:"email"`
+	Up         int64  `json:"up"`
+	Down       int64  `json:"down"`
+	ExpiryTime int64  `json:"expiryTime"`
+	Total      int64  `json:"total"`
+}
+
+type Inbound struct {
+	ID             int             `json:"id"`
+	Up             int64           `json:"up"`
+	Down           int64           `json:"down"`
+	Total          int64           `json:"total"`
+	Remark         string          `json:"remark"`
+	Enable         bool            `json:"enable"`
+	Listen         string          `json:"listen"`
+	Port           int             `json:"port"`
+	Protocol       string          `json:"protocol"`
+	Settings       string          `json:"settings"`
+	StreamSettings string          `json:"streamSettings"`
+	Tag            string          `json:"tag"`
+	ClientStats    []ClientTraffic `json:"clientStats"`
+}
+
+type ClientSpec struct {
+	InboundID  int    `json:"inboundId"`
+	UUID       string `json:"id"`
+	Password   string `json:"password,omitempty"`
+	Email      string `json:"email"`
+	Enable     bool   `json:"enable"`
+	LimitIP    int    `json:"limitIp"`
+	TotalGB    int64  `json:"totalGB"`
+	ExpiryTime int64  `json:"expiryTime"`
+	Flow       string `json:"flow,omitempty"`
+	SubID      string `json:"subId,omitempty"`
+	Protocol   string `json:"-"` // optional hint for v2 key selection
+}
+
+// ClientKey returns the identifier used in v2 updateClient/delClient paths.
+func (c ClientSpec) ClientKey() string {
+	switch strings.ToLower(c.Protocol) {
+	case "trojan":
+		if c.Password != "" {
+			return c.Password
+		}
+		return c.UUID
+	case "shadowsocks":
+		return c.Email
+	default:
+		return c.UUID
+	}
+}
+
+// ClientEmailForInbound constructs a globally unique per-inbound 3x-ui email for a user.
+func ClientEmailForInbound(baseEmail string, inboundID int) string {
+	return fmt.Sprintf("%s-in%d", strings.TrimSpace(baseEmail), inboundID)
+}
+
+type Client struct {
+	cfg        model.XUIConfig
+	httpClient *http.Client
+	mu         sync.Mutex
+	loggedIn   bool
+	resolvedV  string // "v3" or "v2"
+}
+
+func NewClient(cfg model.XUIConfig) (*Client, error) {
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if cfg.BaseURL == "" {
+		return nil, ErrNotConfigured
+	}
+	if cfg.AuthMode == "" {
+		cfg.AuthMode = model.XUIAuthSession
+	}
+	if cfg.APIVersion == "" {
+		cfg.APIVersion = model.XUIAPIVersionAuto
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, err
+	}
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // user-configured for self-signed panel certs
+		},
+	}
+	hc := &http.Client{
+		Timeout:   15 * time.Second,
+		Jar:       jar,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// Do not silently follow redirects to login HTML pages on API calls.
+			return http.ErrUseLastResponse
+		},
+	}
+
+	c := &Client{
+		cfg:        cfg,
+		httpClient: hc,
+	}
+	if cfg.APIVersion == model.XUIAPIVersionV3 || cfg.APIVersion == model.XUIAPIVersionV2 {
+		c.resolvedV = cfg.APIVersion
+	}
+	return c, nil
+}
+
+func (c *Client) ResolvedVersion() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.resolvedV != "" {
+		return c.resolvedV
+	}
+	return c.cfg.APIVersion
+}
+
+func (c *Client) setResolvedVersion(v string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resolvedV = v
+}
+
+func (c *Client) Login(ctx context.Context) error {
+	if c.cfg.AuthMode == model.XUIAuthBearer {
+		if strings.TrimSpace(c.cfg.APIToken) == "" {
+			return fmt.Errorf("%w: empty api_token", ErrAuthFailed)
+		}
+		return nil
+	}
+
+	form := url.Values{}
+	form.Set("username", c.cfg.Username)
+	form.Set("password", c.cfg.Password)
+
+	endpoint := c.cfg.BaseURL + "/login"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("3x-ui login request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("%w: status %d", ErrAuthFailed, resp.StatusCode)
+	}
+
+	var env apiEnvelope
+	if err := json.Unmarshal(body, &env); err == nil {
+		if !env.Success {
+			return fmt.Errorf("%w: %s", ErrAuthFailed, env.Msg)
+		}
+	}
+
+	c.mu.Lock()
+	c.loggedIn = true
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) ensureAuth(ctx context.Context) error {
+	if c.cfg.AuthMode == model.XUIAuthBearer {
+		if strings.TrimSpace(c.cfg.APIToken) == "" {
+			return fmt.Errorf("%w: empty api_token", ErrAuthFailed)
+		}
+		return nil
+	}
+	c.mu.Lock()
+	ok := c.loggedIn
+	c.mu.Unlock()
+	if ok {
+		return nil
+	}
+	return c.Login(ctx)
+}
+
+type httpError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *httpError) Error() string {
+	return fmt.Sprintf("3x-ui HTTP %d: %s", e.StatusCode, strings.TrimSpace(e.Body))
+}
+
+func isRouteNotFound(err error) bool {
+	var he *httpError
+	if errors.As(err, &he) {
+		return he.StatusCode == http.StatusNotFound || he.StatusCode == http.StatusMethodNotAllowed
+	}
+	return false
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (apiEnvelope, error) {
+	if err := c.ensureAuth(ctx); err != nil {
+		return apiEnvelope{}, err
+	}
+	env, retryAuth, err := c.doJSONOnce(ctx, method, path, payload)
+	if err != nil && retryAuth && c.cfg.AuthMode == model.XUIAuthSession {
+		// Session expired -> re-login once and retry
+		c.mu.Lock()
+		c.loggedIn = false
+		c.mu.Unlock()
+		if loginErr := c.Login(ctx); loginErr != nil {
+			return apiEnvelope{}, loginErr
+		}
+		env, _, err = c.doJSONOnce(ctx, method, path, payload)
+	}
+	return env, err
+}
+
+func (c *Client) doJSONOnce(ctx context.Context, method, path string, payload any) (apiEnvelope, bool, error) {
+	var bodyReader io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return apiEnvelope{}, false, err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.cfg.BaseURL+path, bodyReader)
+	if err != nil {
+		return apiEnvelope{}, false, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.cfg.AuthMode == model.XUIAuthBearer {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIToken)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return apiEnvelope{}, false, err
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+
+	// Session expiry signals: 401, 403, or 302 redirect to login page
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+		(resp.StatusCode >= 300 && resp.StatusCode < 400) {
+		return apiEnvelope{}, true, &httpError{StatusCode: resp.StatusCode, Body: string(raw)}
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return apiEnvelope{}, false, &httpError{StatusCode: resp.StatusCode, Body: string(raw)}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return apiEnvelope{}, false, &httpError{StatusCode: resp.StatusCode, Body: string(raw)}
+	}
+
+	var env apiEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		// Some panels return HTML login page with 200 OK when session expired.
+		if strings.Contains(strings.ToLower(string(raw)), "<html") {
+			return apiEnvelope{}, true, fmt.Errorf("%w: received HTML instead of JSON", ErrAuthFailed)
+		}
+		return apiEnvelope{}, false, fmt.Errorf("decode 3x-ui response: %w", err)
+	}
+	return env, false, nil
+}
+
+// DetectVersion probes whether the connected 3x-ui supports v3 client endpoints or v2 endpoints.
+func (c *Client) DetectVersion(ctx context.Context) (string, error) {
+	if c.cfg.APIVersion == model.XUIAPIVersionV3 || c.cfg.APIVersion == model.XUIAPIVersionV2 {
+		c.setResolvedVersion(c.cfg.APIVersion)
+		return c.cfg.APIVersion, nil
+	}
+	// Verify basic connectivity first
+	if _, err := c.ListInbounds(ctx); err != nil {
+		return "", err
+	}
+	// Probe v3 traffic endpoint with a non-existent probe email.
+	// v3 responds with HTTP 200 JSON (success true/false); v2 responds with 404.
+	_, err := c.doJSON(ctx, http.MethodGet, "/panel/api/clients/traffic/__portal_probe__", nil)
+	if err != nil && isRouteNotFound(err) {
+		c.setResolvedVersion(model.XUIAPIVersionV2)
+		return model.XUIAPIVersionV2, nil
+	}
+	c.setResolvedVersion(model.XUIAPIVersionV3)
+	return model.XUIAPIVersionV3, nil
+}
+
+func (c *Client) TestConnection(ctx context.Context) (inbounds []Inbound, version string, err error) {
+	inbounds, err = c.ListInbounds(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	version, err = c.DetectVersion(ctx)
+	if err != nil {
+		return inbounds, c.ResolvedVersion(), nil
+	}
+	return inbounds, version, nil
+}
+
+func (c *Client) ListInbounds(ctx context.Context) ([]Inbound, error) {
+	env, err := c.doJSON(ctx, http.MethodGet, "/panel/api/inbounds/list", nil)
+	if err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	var list []Inbound
+	if len(env.Obj) > 0 && string(env.Obj) != "null" {
+		if err := json.Unmarshal(env.Obj, &list); err != nil {
+			return nil, fmt.Errorf("parse inbounds: %w", err)
+		}
+	}
+	if list == nil {
+		list = []Inbound{}
+	}
+	return list, nil
+}
+
+func (c *Client) buildClientPayload(spec ClientSpec) (map[string]any, error) {
+	entry := map[string]any{
+		"id":         spec.UUID,
+		"email":      spec.Email,
+		"enable":     spec.Enable,
+		"limitIp":    spec.LimitIP,
+		"totalGB":    spec.TotalGB,
+		"expiryTime": spec.ExpiryTime,
+		"subId":      spec.SubID,
+	}
+	if spec.Flow != "" {
+		entry["flow"] = spec.Flow
+	}
+	if spec.Password != "" {
+		entry["password"] = spec.Password
+	} else if strings.EqualFold(spec.Protocol, "trojan") || strings.EqualFold(spec.Protocol, "shadowsocks") {
+		entry["password"] = spec.UUID
+	}
+	settingsJSON, err := json.Marshal(map[string]any{
+		"clients": []any{entry},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"id":        spec.InboundID,
+		"inboundId": spec.InboundID,
+		"settings":  string(settingsJSON),
+	}, nil
+}
+
+func (c *Client) useV3First() bool {
+	v := c.ResolvedVersion()
+	return v == model.XUIAPIVersionV3 || v == model.XUIAPIVersionAuto
+}
+
+func (c *Client) AddClient(ctx context.Context, spec ClientSpec) error {
+	payload, err := c.buildClientPayload(spec)
+	if err != nil {
+		return err
+	}
+
+	if c.useV3First() {
+		env, err := c.doJSON(ctx, http.MethodPost, "/panel/api/clients/add", payload)
+		if err == nil {
+			if !env.Success {
+				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+			}
+			c.setResolvedVersion(model.XUIAPIVersionV3)
+			return nil
+		}
+		if c.cfg.APIVersion == model.XUIAPIVersionV3 || !isRouteNotFound(err) {
+			return err
+		}
+		c.setResolvedVersion(model.XUIAPIVersionV2)
+	}
+
+	env, err := c.doJSON(ctx, http.MethodPost, "/panel/api/inbounds/addClient", payload)
+	if err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return nil
+}
+
+// UpdateClient updates an existing client. oldClientKey is needed for v2 when rotating UUID.
+func (c *Client) UpdateClient(ctx context.Context, oldClientKey string, spec ClientSpec) error {
+	payload, err := c.buildClientPayload(spec)
+	if err != nil {
+		return err
+	}
+
+	if c.useV3First() {
+		path := "/panel/api/clients/update/" + url.PathEscape(spec.Email)
+		env, err := c.doJSON(ctx, http.MethodPost, path, payload)
+		if err == nil {
+			if !env.Success {
+				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+			}
+			c.setResolvedVersion(model.XUIAPIVersionV3)
+			return nil
+		}
+		if c.cfg.APIVersion == model.XUIAPIVersionV3 || !isRouteNotFound(err) {
+			return err
+		}
+		c.setResolvedVersion(model.XUIAPIVersionV2)
+	}
+
+	key := oldClientKey
+	if key == "" {
+		key = spec.ClientKey()
+	}
+	path := "/panel/api/inbounds/updateClient/" + url.PathEscape(key)
+	env, err := c.doJSON(ctx, http.MethodPost, path, payload)
+	if err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return nil
+}
+
+func (c *Client) DeleteClient(ctx context.Context, inboundID int, email, clientKey string) error {
+	if c.useV3First() {
+		path := "/panel/api/clients/del/" + url.PathEscape(email)
+		env, err := c.doJSON(ctx, http.MethodPost, path, nil)
+		if err == nil {
+			if !env.Success {
+				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+			}
+			c.setResolvedVersion(model.XUIAPIVersionV3)
+			return nil
+		}
+		if c.cfg.APIVersion == model.XUIAPIVersionV3 || !isRouteNotFound(err) {
+			return err
+		}
+		c.setResolvedVersion(model.XUIAPIVersionV2)
+	}
+
+	path := fmt.Sprintf("/panel/api/inbounds/%d/delClient/%s", inboundID, url.PathEscape(clientKey))
+	env, err := c.doJSON(ctx, http.MethodPost, path, nil)
+	if err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return nil
+}
+
+func (c *Client) GetClientTraffic(ctx context.Context, email string) (*ClientTraffic, error) {
+	var env apiEnvelope
+	var err error
+
+	if c.useV3First() {
+		path := "/panel/api/clients/traffic/" + url.PathEscape(email)
+		env, err = c.doJSON(ctx, http.MethodGet, path, nil)
+		if err == nil {
+			c.setResolvedVersion(model.XUIAPIVersionV3)
+		} else if c.cfg.APIVersion == model.XUIAPIVersionV3 || !isRouteNotFound(err) {
+			return nil, err
+		} else {
+			c.setResolvedVersion(model.XUIAPIVersionV2)
+			env, err = c.doJSON(ctx, http.MethodGet, "/panel/api/inbounds/getClientTraffics/"+url.PathEscape(email), nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		env, err = c.doJSON(ctx, http.MethodGet, "/panel/api/inbounds/getClientTraffics/"+url.PathEscape(email), nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if !env.Success {
+		return nil, fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	if len(env.Obj) == 0 || string(env.Obj) == "null" {
+		return nil, nil
+	}
+	var tr ClientTraffic
+	if err := json.Unmarshal(env.Obj, &tr); err != nil {
+		return nil, fmt.Errorf("parse client traffic: %w", err)
+	}
+	return &tr, nil
+}
+
+func (c *Client) ResetClientTraffic(ctx context.Context, inboundID int, email string) error {
+	if c.useV3First() {
+		path := "/panel/api/clients/resetTraffic/" + url.PathEscape(email)
+		env, err := c.doJSON(ctx, http.MethodPost, path, nil)
+		if err == nil {
+			if !env.Success {
+				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+			}
+			c.setResolvedVersion(model.XUIAPIVersionV3)
+			return nil
+		}
+		if c.cfg.APIVersion == model.XUIAPIVersionV3 || !isRouteNotFound(err) {
+			return err
+		}
+		c.setResolvedVersion(model.XUIAPIVersionV2)
+	}
+
+	path := fmt.Sprintf("/panel/api/inbounds/%d/resetClientTraffic/%s", inboundID, url.PathEscape(email))
+	env, err := c.doJSON(ctx, http.MethodPost, path, nil)
+	if err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return nil
+}

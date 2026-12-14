@@ -12,10 +12,13 @@ coverage.out
 *.db-wal
 /data/
 /uploads/
+/downloads/
 .env
 .env.local
 
 # Frontend
 web/node_modules/
 web/dist/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
 .DS_Store

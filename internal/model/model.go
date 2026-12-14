@@ -1,0 +1,182 @@
+package model
+
+import "time"
+
+const (
+	RoleAdmin  = "admin"
+	RoleMember = "member"
+
+	UserStatusActive          = "active"
+	UserStatusDisabled        = "disabled"
+	UserStatusExpired         = "expired"
+	UserStatusTrafficExceeded = "traffic_exceeded"
+
+	ResetCycleMonthly  = "monthly"
+	ResetCycleEvery30d = "every_30d"
+	ResetCycleNone     = "none"
+
+	InviteStatusActive  = "active"
+	InviteStatusRevoked = "revoked"
+
+	StorageModeLocal    = "local"
+	StorageModeExternal = "external"
+
+	XUIAuthBearer  = "bearer"
+	XUIAuthSession = "session"
+
+	XUIAPIVersionAuto = "auto"
+	XUIAPIVersionV3   = "v3"
+	XUIAPIVersionV2   = "v2"
+)
+
+type XUIConfig struct {
+	BaseURL            string `json:"base_url"`
+	AuthMode           string `json:"auth_mode"`            // "bearer" | "session"
+	APIToken           string `json:"api_token,omitempty"`  // v3.x Bearer Token
+	Username           string `json:"username,omitempty"`   // session username
+	Password           string `json:"password,omitempty"`   // session password
+	InsecureSkipVerify bool   `json:"insecure_skip_verify"` // skip TLS verify for self-signed panel certs
+	APIVersion         string `json:"api_version"`          // "auto" | "v3" | "v2"
+}
+
+type SiteSettings struct {
+	SiteName           string    `json:"site_name"`
+	Announcement       string    `json:"announcement"`
+	PublicBaseURL      string    `json:"public_base_url"`
+	SubTitle           string    `json:"sub_title"`
+	SubUpdateInterval  int       `json:"sub_update_interval"` // hours
+	DefaultPublicHost  string    `json:"default_public_host"`
+	ClashRulesTemplate string    `json:"clash_rules_template"`
+	XUI                XUIConfig `json:"xui"`
+}
+
+// PlanInboundBinding maps a 3x-ui inbound into a plan with optional public endpoint overrides
+// (e.g. Cloudflare preferred host or Nginx reverse proxy on port 443).
+type PlanInboundBinding struct {
+	InboundID   int    `json:"inbound_id"`
+	Remark      string `json:"remark"`
+	PublicHost  string `json:"public_host"`
+	PublicPort  int    `json:"public_port"`
+	SNI         string `json:"sni"`
+	WSHost      string `json:"ws_host"`
+	WSPath      string `json:"ws_path"`
+	Flow        string `json:"flow"`
+	TLSOverride string `json:"tls_override"` // "" (inherit), "tls", "none"
+}
+
+type Plan struct {
+	ID              int64                `json:"id"`
+	Name            string               `json:"name"`
+	Description     string               `json:"description"`
+	TrafficLimitGB  float64              `json:"traffic_limit_gb"` // 0 = unlimited
+	ValidDays       int                  `json:"valid_days"`       // 0 = permanent
+	DeviceLimit     int                  `json:"device_limit"`     // 0 = unlimited; synced to 3x-ui limitIp
+	ResetCycle      string               `json:"reset_cycle"`      // monthly | every_30d | none
+	InboundBindings []PlanInboundBinding `json:"inbound_bindings"`
+	CreatedAt       time.Time            `json:"created_at"`
+	UpdatedAt       time.Time            `json:"updated_at"`
+}
+
+func (p Plan) TrafficLimitBytes() int64 {
+	if p.TrafficLimitGB <= 0 {
+		return 0
+	}
+	return int64(p.TrafficLimitGB * 1024 * 1024 * 1024)
+}
+
+// DeviceRecord is reserved for Stage 2 subscription-layer HWID device tracking & self-unbind.
+type DeviceRecord struct {
+	HWID       string    `json:"hwid"`
+	Name       string    `json:"name"`
+	Platform   string    `json:"platform"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+type User struct {
+	ID                int64          `json:"id"`
+	Username          string         `json:"username"`
+	PasswordHash      string         `json:"-"`
+	Role              string         `json:"role"`
+	Status            string         `json:"status"`
+	PlanID            *int64         `json:"plan_id"`
+	PlanName          string         `json:"plan_name,omitempty"`
+	SubToken          string         `json:"sub_token"`
+	ClientUUID        string         `json:"client_uuid"`
+	XUIEmail          string         `json:"xui_email"`
+	TrafficLimitBytes int64          `json:"traffic_limit_bytes"`
+	TrafficUsedBytes  int64          `json:"traffic_used_bytes"`
+	TrafficUpBytes    int64          `json:"traffic_up_bytes"`
+	TrafficDownBytes  int64          `json:"traffic_down_bytes"`
+	DeviceLimit       int            `json:"device_limit"`
+	Devices           []DeviceRecord `json:"devices,omitempty"` // reserved for Stage 2 HWID
+	ExpiresAt         *time.Time     `json:"expires_at"`
+	NextResetAt       *time.Time     `json:"next_reset_at"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+}
+
+type InviteCode struct {
+	ID        int64      `json:"id"`
+	Code      string     `json:"code"`
+	PlanID    int64      `json:"plan_id"`
+	PlanName  string     `json:"plan_name,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	MaxUses   int        `json:"max_uses"` // 0 = unlimited
+	UsedCount int        `json:"used_count"`
+	Status    string     `json:"status"` // active | revoked
+	Note      string     `json:"note"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+type InviteUsage struct {
+	ID       int64     `json:"id"`
+	InviteID int64     `json:"invite_id"`
+	UserID   int64     `json:"user_id"`
+	Username string    `json:"username"`
+	UsedAt   time.Time `json:"used_at"`
+	ClientIP string    `json:"client_ip"`
+}
+
+type Tutorial struct {
+	ID        int64     `json:"id"`
+	Title     string    `json:"title"`
+	Platform  string    `json:"platform"` // windows | macos | ios | android | general
+	Content   string    `json:"content"`
+	SortOrder int       `json:"sort_order"`
+	Published bool      `json:"published"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type DownloadItem struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Platform    string    `json:"platform"` // windows | macos | ios | android | other
+	Version     string    `json:"version"`
+	Description string    `json:"description"`
+	StorageMode string    `json:"storage_mode"` // local | external
+	ExternalURL string    `json:"external_url"`
+	FileName    string    `json:"file_name"`
+	StoredName  string    `json:"-"`
+	FileSize    int64     `json:"file_size"`
+	SHA256      string    `json:"sha256"`
+	SortOrder   int       `json:"sort_order"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// ComputeNextReset calculates the next traffic reset time based on resetCycle.
+func ComputeNextReset(from time.Time, resetCycle string) *time.Time {
+	switch resetCycle {
+	case ResetCycleMonthly:
+		// First day of next month at 00:00:00 UTC
+		y, m, _ := from.UTC().Date()
+		next := time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC)
+		return &next
+	case ResetCycleEvery30d:
+		next := from.UTC().Add(30 * 24 * time.Hour)
+		return &next
+	default:
+		return nil
+	}
+}

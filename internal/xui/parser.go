@@ -1,0 +1,301 @@
+package xui
+
+import (
+	"encoding/json"
+	"net/url"
+	"strings"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+)
+
+// ParsedNode represents a clean, resolved proxy node ready for V2Ray URI & Clash YAML generation.
+type ParsedNode struct {
+	InboundID  int
+	Name       string
+	Protocol   string // vless | vmess | trojan | shadowsocks
+	Host       string
+	Port       int
+	UUID       string
+	Password   string // trojan password or shadowsocks password
+	SSMethod   string // shadowsocks cipher method
+	SSServerPW string // shadowsocks 2022 multi-user server password if present
+	Flow       string
+
+	Network         string // tcp | ws | grpc | xhttp
+	WSPath          string
+	WSHost          string
+	GRPCServiceName string
+	GRPCAuthority   string
+	XHTTPPath       string
+	XHTTPHost       string
+	XHTTPMode       string
+
+	Security      string // none | tls | reality
+	SNI           string
+	Fingerprint   string
+	ALPN          []string
+	AllowInsecure bool
+	RealityPubKey string
+	RealityShort  string
+	RealitySpider string
+}
+
+type rawInboundSettings struct {
+	Method   string `json:"method"`
+	Password string `json:"password"`
+	Clients  []struct {
+		ID       string `json:"id"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Flow     string `json:"flow"`
+	} `json:"clients"`
+}
+
+type rawStreamSettings struct {
+	Network  string `json:"network"`
+	Security string `json:"security"`
+	TLSSettings *struct {
+		ServerName string   `json:"serverName"`
+		ALPN       []string `json:"alpn"`
+		Settings   *struct {
+			Fingerprint   string `json:"fingerprint"`
+			AllowInsecure bool   `json:"allowInsecure"`
+		} `json:"settings"`
+	} `json:"tlsSettings"`
+	RealitySettings *struct {
+		ServerNames []string `json:"serverNames"`
+		ShortIDs    []string `json:"shortIds"`
+		Settings    *struct {
+			PublicKey   string `json:"publicKey"`
+			Fingerprint string `json:"fingerprint"`
+			SpiderX     string `json:"spiderX"`
+			ServerName  string `json:"serverName"`
+		} `json:"settings"`
+	} `json:"realitySettings"`
+	WSSettings *struct {
+		Path    string            `json:"path"`
+		Host    string            `json:"host"`
+		Headers map[string]string `json:"headers"`
+	} `json:"wsSettings"`
+	GRPCSettings *struct {
+		ServiceName string `json:"serviceName"`
+		Authority   string `json:"authority"`
+	} `json:"grpcSettings"`
+	XHTTPSettings *struct {
+		Path string `json:"path"`
+		Host string `json:"host"`
+		Mode string `json:"mode"`
+	} `json:"xhttpSettings"`
+	SplitHTTPSettings *struct {
+		Path string `json:"path"`
+		Host string `json:"host"`
+		Mode string `json:"mode"`
+	} `json:"splithttpSettings"`
+}
+
+// ParseInboundNode combines a 3x-ui inbound definition, optional plan binding overrides,
+// fallback default public host, panel base URL host, and user credentials into a ParsedNode.
+func ParseInboundNode(
+	in Inbound,
+	binding *model.PlanInboundBinding,
+	defaultPublicHost string,
+	panelBaseURL string,
+	userUUID string,
+	userEmail string,
+) ParsedNode {
+	var rawSet rawInboundSettings
+	if in.Settings != "" {
+		_ = json.Unmarshal([]byte(in.Settings), &rawSet)
+	}
+	var rawStream rawStreamSettings
+	if in.StreamSettings != "" {
+		_ = json.Unmarshal([]byte(in.StreamSettings), &rawStream)
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
+	network := normalizeNetwork(rawStream.Network)
+	security := strings.ToLower(strings.TrimSpace(rawStream.Security))
+	if security == "" {
+		security = "none"
+	}
+
+	node := ParsedNode{
+		InboundID:  in.ID,
+		Name:       strings.TrimSpace(in.Remark),
+		Protocol:   proto,
+		Host:       resolveBaseHost(in.Listen, defaultPublicHost, panelBaseURL),
+		Port:       in.Port,
+		UUID:       userUUID,
+		Password:   userUUID,
+		SSMethod:   rawSet.Method,
+		SSServerPW: rawSet.Password,
+		Network:    network,
+		Security:   security,
+	}
+	if node.Name == "" {
+		node.Name = in.Tag
+	}
+	if node.Name == "" {
+		node.Name = "Node"
+	}
+
+	// Find per-client flow/password if already present in inbound settings.
+	inEmail := ClientEmailForInbound(userEmail, in.ID)
+	for _, cl := range rawSet.Clients {
+		if cl.Email == inEmail || cl.Email == userEmail || (userUUID != "" && cl.ID == userUUID) {
+			if cl.Flow != "" {
+				node.Flow = cl.Flow
+			}
+			if cl.Password != "" {
+				node.Password = cl.Password
+			}
+			break
+		}
+	}
+
+	// Transport details
+	if rawStream.WSSettings != nil {
+		node.WSPath = rawStream.WSSettings.Path
+		node.WSHost = rawStream.WSSettings.Host
+		if node.WSHost == "" && rawStream.WSSettings.Headers != nil {
+			for k, v := range rawStream.WSSettings.Headers {
+				if strings.EqualFold(k, "host") && v != "" {
+					node.WSHost = v
+					break
+				}
+			}
+		}
+	}
+	if rawStream.GRPCSettings != nil {
+		node.GRPCServiceName = rawStream.GRPCSettings.ServiceName
+		node.GRPCAuthority = rawStream.GRPCSettings.Authority
+	}
+	if rawStream.XHTTPSettings != nil {
+		node.XHTTPPath = rawStream.XHTTPSettings.Path
+		node.XHTTPHost = rawStream.XHTTPSettings.Host
+		node.XHTTPMode = rawStream.XHTTPSettings.Mode
+	} else if rawStream.SplitHTTPSettings != nil {
+		node.XHTTPPath = rawStream.SplitHTTPSettings.Path
+		node.XHTTPHost = rawStream.SplitHTTPSettings.Host
+		node.XHTTPMode = rawStream.SplitHTTPSettings.Mode
+	}
+
+	// Security details
+	if rawStream.TLSSettings != nil {
+		node.SNI = rawStream.TLSSettings.ServerName
+		node.ALPN = rawStream.TLSSettings.ALPN
+		if rawStream.TLSSettings.Settings != nil {
+			node.Fingerprint = rawStream.TLSSettings.Settings.Fingerprint
+			node.AllowInsecure = rawStream.TLSSettings.Settings.AllowInsecure
+		}
+	}
+	if rawStream.RealitySettings != nil {
+		if len(rawStream.RealitySettings.ServerNames) > 0 {
+			node.SNI = rawStream.RealitySettings.ServerNames[0]
+		}
+		if len(rawStream.RealitySettings.ShortIDs) > 0 {
+			node.RealityShort = rawStream.RealitySettings.ShortIDs[0]
+		}
+		if rawStream.RealitySettings.Settings != nil {
+			node.RealityPubKey = rawStream.RealitySettings.Settings.PublicKey
+			node.Fingerprint = rawStream.RealitySettings.Settings.Fingerprint
+			node.RealitySpider = rawStream.RealitySettings.Settings.SpiderX
+			if node.SNI == "" && rawStream.RealitySettings.Settings.ServerName != "" {
+				node.SNI = rawStream.RealitySettings.Settings.ServerName
+			}
+		}
+		if node.Fingerprint == "" {
+			node.Fingerprint = "chrome"
+		}
+	}
+
+	// Apply plan binding public overrides (CF preferred host / Nginx 443 reverse proxy, etc.)
+	if binding != nil {
+		if strings.TrimSpace(binding.Remark) != "" {
+			node.Name = strings.TrimSpace(binding.Remark)
+		}
+		if strings.TrimSpace(binding.PublicHost) != "" {
+			node.Host = strings.TrimSpace(binding.PublicHost)
+		}
+		if binding.PublicPort > 0 {
+			node.Port = binding.PublicPort
+		}
+		if strings.TrimSpace(binding.SNI) != "" {
+			node.SNI = strings.TrimSpace(binding.SNI)
+		}
+		if strings.TrimSpace(binding.WSHost) != "" {
+			if node.Network == "xhttp" {
+				node.XHTTPHost = strings.TrimSpace(binding.WSHost)
+			} else {
+				node.WSHost = strings.TrimSpace(binding.WSHost)
+			}
+		}
+		if strings.TrimSpace(binding.WSPath) != "" {
+			if node.Network == "xhttp" {
+				node.XHTTPPath = strings.TrimSpace(binding.WSPath)
+			} else {
+				node.WSPath = strings.TrimSpace(binding.WSPath)
+			}
+		}
+		if strings.TrimSpace(binding.Flow) != "" {
+			node.Flow = strings.TrimSpace(binding.Flow)
+		}
+		switch strings.ToLower(strings.TrimSpace(binding.TLSOverride)) {
+		case "tls":
+			node.Security = "tls"
+		case "none":
+			node.Security = "none"
+		}
+	}
+
+	// Ensure sensible defaults when TLS is enabled behind reverse proxy without explicit SNI
+	if node.Security == "tls" && node.SNI == "" {
+		if node.WSHost != "" {
+			node.SNI = node.WSHost
+		} else if node.XHTTPHost != "" {
+			node.SNI = node.XHTTPHost
+		} else {
+			node.SNI = node.Host
+		}
+	}
+	if node.Network == "ws" && node.WSPath == "" {
+		node.WSPath = "/"
+	}
+	if node.Network == "xhttp" && node.XHTTPPath == "" {
+		node.XHTTPPath = "/"
+	}
+
+	return node
+}
+
+func normalizeNetwork(net string) string {
+	switch strings.ToLower(strings.TrimSpace(net)) {
+	case "", "tcp", "raw":
+		return "tcp"
+	case "ws", "websocket":
+		return "ws"
+	case "grpc":
+		return "grpc"
+	case "xhttp", "splithttp":
+		return "xhttp"
+	default:
+		return strings.ToLower(strings.TrimSpace(net))
+	}
+}
+
+func resolveBaseHost(listen, defaultPublicHost, panelBaseURL string) string {
+	if h := strings.TrimSpace(defaultPublicHost); h != "" {
+		return h
+	}
+	l := strings.TrimSpace(listen)
+	if l != "" && l != "0.0.0.0" && l != "::" && l != "127.0.0.1" && l != "::1" && l != "localhost" {
+		return l
+	}
+	if u, err := url.Parse(panelBaseURL); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	if l != "" {
+		return l
+	}
+	return "127.0.0.1"
+}

@@ -1,0 +1,286 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
+	"github.com/SCIYYDy/3x-ui-portal/internal/config"
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
+	"github.com/SCIYYDy/3x-ui-portal/internal/webui"
+)
+
+type ctxKey string
+
+const ctxKeyUser ctxKey = "auth_user"
+
+type Server struct {
+	cfg          config.Config
+	store        *store.Store
+	auth         *auth.Manager
+	syncer       *syncer.Syncer
+	logger       *slog.Logger
+	loginLimiter *auth.RateLimiter
+	regLimiter   *auth.RateLimiter
+	router       chi.Router
+	nowFunc      func() time.Time
+}
+
+func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.Syncer, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		cfg:          cfg,
+		store:        st,
+		auth:         authMgr,
+		syncer:       sy,
+		logger:       logger,
+		loginLimiter: auth.NewRateLimiter(20, time.Minute),
+		regLimiter:   auth.NewRateLimiter(15, time.Minute),
+		nowFunc:      func() time.Time { return time.Now().UTC() },
+	}
+	s.setupRoutes()
+	return s
+}
+
+// SetRateLimits allows tests to customize rate limit thresholds.
+func (s *Server) SetRateLimits(loginLimit, regLimit int, window time.Duration) {
+	s.loginLimiter = auth.NewRateLimiter(loginLimit, window)
+	s.regLimiter = auth.NewRateLimiter(regLimit, window)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.router.ServeHTTP(w, r)
+}
+
+func (s *Server) setupRoutes() {
+	r := chi.NewRouter()
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Compress(5))
+
+	// Health & Subscription & Direct Download (unauthenticated)
+	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	r.Get("/sub/{token}", s.handleSubscription)
+	r.Get("/api/downloads/{id}/file", s.handleDownloadFile)
+	r.Get("/api/public/site", s.handlePublicSite)
+
+	// Setup & Auth
+	r.Get("/api/setup/status", s.handleSetupStatus)
+	r.Post("/api/setup", s.handleSetupAdmin)
+	r.Post("/api/auth/login", s.handleLogin)
+	r.Post("/api/auth/register", s.handleRegister)
+	r.Post("/api/auth/logout", s.handleLogout)
+
+	// Authenticated routes
+	r.Group(func(ar chi.Router) {
+		ar.Use(s.requireAuth)
+		ar.Get("/api/auth/me", s.handleMe)
+		ar.Post("/api/auth/password", s.handleChangePassword)
+
+		// Member routes
+		ar.Get("/api/member/dashboard", s.handleMemberDashboard)
+		ar.Post("/api/member/reset-sub", s.handleMemberResetSub)
+		ar.Get("/api/tutorials", s.handleMemberTutorials)
+		ar.Get("/api/downloads", s.handleMemberDownloads)
+
+		// Admin routes
+		ar.Route("/api/admin", func(adm chi.Router) {
+			adm.Use(s.requireAdmin)
+			adm.Get("/overview", s.handleAdminOverview)
+			adm.Get("/settings", s.handleAdminGetSettings)
+			adm.Put("/settings", s.handleAdminUpdateSettings)
+			adm.Post("/xui/test", s.handleAdminTestXUI)
+			adm.Get("/xui/inbounds", s.handleAdminListXUIInbounds)
+			adm.Post("/sync", s.handleAdminTriggerSync)
+
+			adm.Get("/plans", s.handleAdminListPlans)
+			adm.Post("/plans", s.handleAdminCreatePlan)
+			adm.Put("/plans/{id}", s.handleAdminUpdatePlan)
+			adm.Delete("/plans/{id}", s.handleAdminDeletePlan)
+
+			adm.Get("/invites", s.handleAdminListInvites)
+			adm.Post("/invites", s.handleAdminCreateInvites)
+			adm.Post("/invites/{id}/revoke", s.handleAdminRevokeInvite)
+			adm.Delete("/invites/{id}", s.handleAdminDeleteInvite)
+			adm.Get("/invites/{id}/usages", s.handleAdminListInviteUsages)
+
+			adm.Get("/users", s.handleAdminListUsers)
+			adm.Put("/users/{id}", s.handleAdminUpdateUser)
+			adm.Post("/users/{id}/reset-traffic", s.handleAdminResetUserTraffic)
+			adm.Post("/users/{id}/reset-sub", s.handleAdminResetUserSub)
+			adm.Post("/users/{id}/reset-password", s.handleAdminResetUserPassword)
+			adm.Delete("/users/{id}", s.handleAdminDeleteUser)
+
+			adm.Get("/tutorials", s.handleAdminListTutorials)
+			adm.Post("/tutorials", s.handleAdminCreateTutorial)
+			adm.Put("/tutorials/{id}", s.handleAdminUpdateTutorial)
+			adm.Delete("/tutorials/{id}", s.handleAdminDeleteTutorial)
+
+			adm.Get("/downloads", s.handleAdminListDownloads)
+			adm.Post("/downloads", s.handleAdminCreateDownload)
+			adm.Put("/downloads/{id}", s.handleAdminUpdateDownload)
+			adm.Delete("/downloads/{id}", s.handleAdminDeleteDownload)
+		})
+	})
+
+	// Embedded SPA static frontend
+	r.NotFound(s.handleSPA())
+	s.router = r
+}
+
+func (s *Server) handleSPA() http.HandlerFunc {
+	distFS, err := webui.DistFS()
+	if err != nil {
+		return func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}
+	}
+	fileServer := http.FileServer(http.FS(distFS))
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sub/") {
+			writeError(w, http.StatusNotFound, "接口不存在")
+			return
+		}
+
+		cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if cleanPath == "" || cleanPath == "." {
+			cleanPath = "index.html"
+		}
+
+		if f, err := distFS.Open(cleanPath); err == nil {
+			info, statErr := f.Stat()
+			_ = f.Close()
+			if statErr == nil && !info.IsDir() {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		// SPA history fallback -> index.html
+		indexBytes, err := fs.ReadFile(distFS, "index.html")
+		if err != nil {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><title>3x-ui-portal</title></head><body><h1>3x-ui-portal</h1><p>Frontend assets have not been built yet. Run <code>cd web && npm ci && npm run build</code>.</p></body></html>`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(indexBytes)
+	}
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := auth.ReadTokenFromRequest(r)
+		claims, err := s.auth.Verify(token)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		u, err := s.store.GetUserByID(r.Context(), claims.UserID)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "账号不存在或已失效")
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxKeyUser, u)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) requireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := currentUser(r)
+		if u.Role != model.RoleAdmin {
+			writeError(w, http.StatusForbidden, "需要管理员权限")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func currentUser(r *http.Request) model.User {
+	if u, ok := r.Context().Value(ctxKeyUser).(model.User); ok {
+		return u
+	}
+	return model.User{}
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseIDParam(r *http.Request, name string) (int64, error) {
+	raw := chi.URLParam(r, name)
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("invalid id")
+	}
+	return id, nil
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if s.cfg.TrustProxy {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			if ip := strings.TrimSpace(parts[0]); ip != "" {
+				return ip
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func (s *Server) resolvePublicBaseURL(r *http.Request, settings model.SiteSettings) string {
+	if base := strings.TrimRight(strings.TrimSpace(settings.PublicBaseURL), "/"); base != "" {
+		return base
+	}
+	if base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/"); base != "" {
+		return base
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}

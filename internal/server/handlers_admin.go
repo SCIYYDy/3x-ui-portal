@@ -1,0 +1,1019 @@
+package server
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
+)
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取成员列表失败")
+		return
+	}
+	invites, err := s.store.ListInvites(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取邀请码失败")
+		return
+	}
+	plans, _ := s.store.ListPlans(r.Context())
+	settings, _ := s.store.GetSiteSettings(r.Context())
+
+	var memberCount, activeCount, disabledCount, expiredCount, exceededCount int
+	var totalTrafficBytes int64
+	for _, u := range users {
+		if u.Role == model.RoleAdmin {
+			continue
+		}
+		memberCount++
+		totalTrafficBytes += u.TrafficUsedBytes
+		switch u.Status {
+		case model.UserStatusActive:
+			activeCount++
+		case model.UserStatusDisabled:
+			disabledCount++
+		case model.UserStatusExpired:
+			expiredCount++
+		case model.UserStatusTrafficExceeded:
+			exceededCount++
+		}
+	}
+
+	activeInvites := 0
+	now := s.nowFunc()
+	for _, inv := range invites {
+		if inv.Status != model.InviteStatusActive {
+			continue
+		}
+		if inv.ExpiresAt != nil && !now.Before(*inv.ExpiresAt) {
+			continue
+		}
+		if inv.MaxUses > 0 && inv.UsedCount >= inv.MaxUses {
+			continue
+		}
+		activeInvites++
+	}
+
+	xuiStatus := map[string]any{
+		"configured": settings.XUI.BaseURL != "",
+		"base_url":   settings.XUI.BaseURL,
+		"connected":  false,
+		"version":    settings.XUI.APIVersion,
+	}
+	if settings.XUI.BaseURL != "" {
+		if cli, err := xui.NewClient(settings.XUI); err == nil {
+			if inbounds, ver, testErr := cli.TestConnection(r.Context()); testErr == nil {
+				xuiStatus["connected"] = true
+				xuiStatus["version"] = ver
+				xuiStatus["inbound_count"] = len(inbounds)
+			} else {
+				xuiStatus["error"] = testErr.Error()
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"member_count":        memberCount,
+		"active_count":        activeCount,
+		"disabled_count":      disabledCount,
+		"expired_count":       expiredCount,
+		"exceeded_count":      exceededCount,
+		"active_invites":      activeInvites,
+		"plan_count":          len(plans),
+		"total_traffic_bytes": totalTrafficBytes,
+		"xui":                 xuiStatus,
+		"last_sync":           s.syncer.LastReport(),
+	})
+}
+
+func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取配置失败")
+		return
+	}
+	hasToken := cfg.XUI.APIToken != ""
+	hasPass := cfg.XUI.Password != ""
+	// Do not return raw secrets back to the browser
+	cfg.XUI.APIToken = ""
+	cfg.XUI.Password = ""
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings":           cfg,
+		"api_token_set":      hasToken,
+		"xui_password_set":   hasPass,
+	})
+}
+
+func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	existing, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取现有配置失败")
+		return
+	}
+	var req model.SiteSettings
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "配置格式错误")
+		return
+	}
+	// Preserve stored secrets if client leaves them blank
+	if req.XUI.APIToken == "" {
+		req.XUI.APIToken = existing.XUI.APIToken
+	}
+	if req.XUI.Password == "" {
+		req.XUI.Password = existing.XUI.Password
+	}
+	req.PublicBaseURL = strings.TrimRight(strings.TrimSpace(req.PublicBaseURL), "/")
+	req.XUI.BaseURL = strings.TrimRight(strings.TrimSpace(req.XUI.BaseURL), "/")
+
+	if err := s.store.SaveSiteSettings(r.Context(), req); err != nil {
+		writeError(w, http.StatusInternalServerError, "保存配置失败")
+		return
+	}
+	hasToken := req.XUI.APIToken != ""
+	hasPass := req.XUI.Password != ""
+	req.XUI.APIToken = ""
+	req.XUI.Password = ""
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings":         req,
+		"api_token_set":    hasToken,
+		"xui_password_set": hasPass,
+	})
+}
+
+func (s *Server) handleAdminTestXUI(w http.ResponseWriter, r *http.Request) {
+	existing, _ := s.store.GetSiteSettings(r.Context())
+	cfg := existing.XUI
+
+	var override model.XUIConfig
+	if r.Body != nil {
+		if err := decodeJSON(r, &override); err == nil && strings.TrimSpace(override.BaseURL) != "" {
+			if override.APIToken == "" {
+				override.APIToken = existing.XUI.APIToken
+			}
+			if override.Password == "" {
+				override.Password = existing.XUI.Password
+			}
+			cfg = override
+		}
+	}
+
+	cli, err := xui.NewClient(cfg)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connected": false,
+			"error":     err.Error(),
+		})
+		return
+	}
+	inbounds, ver, err := cli.TestConnection(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connected": false,
+			"error":     err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connected":     true,
+		"api_version":   ver,
+		"inbound_count": len(inbounds),
+		"inbounds":      summarizeInbounds(inbounds, existing.DefaultPublicHost, cfg.BaseURL),
+	})
+}
+
+func (s *Server) handleAdminListXUIInbounds(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取配置失败")
+		return
+	}
+	cli, err := xui.NewClient(settings.XUI)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "请先配置 3x-ui 连接信息")
+		return
+	}
+	inbounds, err := cli.ListInbounds(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "拉取 3x-ui 入站失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"inbounds": summarizeInbounds(inbounds, settings.DefaultPublicHost, settings.XUI.BaseURL),
+	})
+}
+
+func summarizeInbounds(list []xui.Inbound, defaultHost, panelURL string) []map[string]any {
+	out := make([]map[string]any, 0, len(list))
+	for _, in := range list {
+		parsed := xui.ParseInboundNode(in, nil, defaultHost, panelURL, "", "")
+		out = append(out, map[string]any{
+			"id":           in.ID,
+			"remark":       in.Remark,
+			"protocol":     in.Protocol,
+			"listen":       in.Listen,
+			"port":         in.Port,
+			"enable":       in.Enable,
+			"network":      parsed.Network,
+			"security":     parsed.Security,
+			"sni":          parsed.SNI,
+			"ws_path":      parsed.WSPath,
+			"ws_host":      parsed.WSHost,
+			"client_count": len(in.ClientStats),
+		})
+	}
+	return out
+}
+
+func (s *Server) handleAdminTriggerSync(w http.ResponseWriter, r *http.Request) {
+	report, err := s.syncer.SyncOnce(r.Context(), s.nowFunc())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":  err.Error(),
+			"report": report,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"report": report})
+}
+
+// --- Plans ---
+
+func (s *Server) handleAdminListPlans(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListPlans(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取套餐失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plans": list})
+}
+
+func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
+	var p model.Plan
+	if err := decodeJSON(r, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(p.Name) == "" {
+		writeError(w, http.StatusBadRequest, "套餐名称不能为空")
+		return
+	}
+	created, err := s.store.CreatePlan(r.Context(), p)
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "同名套餐已存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "创建套餐失败")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"plan": created})
+}
+
+func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的套餐 ID")
+		return
+	}
+	var p model.Plan
+	if err := decodeJSON(r, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	p.ID = id
+	if strings.TrimSpace(p.Name) == "" {
+		writeError(w, http.StatusBadRequest, "套餐名称不能为空")
+		return
+	}
+	updated, err := s.store.UpdatePlan(r.Context(), p)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "套餐不存在")
+		return
+	}
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "同名套餐已存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "更新套餐失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plan": updated})
+}
+
+func (s *Server) handleAdminDeletePlan(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的套餐 ID")
+		return
+	}
+	if err := s.store.DeletePlan(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "套餐不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "删除套餐失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// --- Invites ---
+
+func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListInvites(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取邀请码失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invites": list})
+}
+
+func (s *Server) handleAdminCreateInvites(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code       string     `json:"code"`
+		PlanID     int64      `json:"plan_id"`
+		MaxUses    int        `json:"max_uses"`
+		ExpiresAt  *time.Time `json:"expires_at"`
+		ExpireDays int        `json:"expire_days"`
+		Note       string     `json:"note"`
+		Count      int        `json:"count"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.PlanID <= 0 {
+		writeError(w, http.StatusBadRequest, "请选择绑定套餐")
+		return
+	}
+	if _, err := s.store.GetPlan(r.Context(), req.PlanID); err != nil {
+		writeError(w, http.StatusBadRequest, "绑定的套餐不存在")
+		return
+	}
+	if req.MaxUses < 0 {
+		req.MaxUses = 1
+	}
+	if req.Count <= 0 {
+		req.Count = 1
+	}
+	if req.Count > 50 {
+		req.Count = 50
+	}
+	exp := req.ExpiresAt
+	if exp == nil && req.ExpireDays > 0 {
+		t := s.nowFunc().Add(time.Duration(req.ExpireDays) * 24 * time.Hour)
+		exp = &t
+	}
+
+	var created []model.InviteCode
+	if strings.TrimSpace(req.Code) != "" {
+		inv, err := s.store.CreateInviteCode(r.Context(), model.InviteCode{
+			Code:      strings.TrimSpace(req.Code),
+			PlanID:    req.PlanID,
+			ExpiresAt: exp,
+			MaxUses:   req.MaxUses,
+			Status:    model.InviteStatusActive,
+			Note:      req.Note,
+		})
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "该邀请码已存在")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "创建邀请码失败")
+			return
+		}
+		created = append(created, inv)
+	} else {
+		for i := 0; i < req.Count; i++ {
+			code, err := auth.GenerateInviteCode(10)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "生成随机邀请码失败")
+				return
+			}
+			inv, err := s.store.CreateInviteCode(r.Context(), model.InviteCode{
+				Code:      code,
+				PlanID:    req.PlanID,
+				ExpiresAt: exp,
+				MaxUses:   req.MaxUses,
+				Status:    model.InviteStatusActive,
+				Note:      req.Note,
+			})
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "创建邀请码失败")
+				return
+			}
+			created = append(created, inv)
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{"invites": created})
+}
+
+func (s *Server) handleAdminRevokeInvite(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的邀请码 ID")
+		return
+	}
+	if err := s.store.RevokeInvite(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "邀请码不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "作废失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleAdminDeleteInvite(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的邀请码 ID")
+		return
+	}
+	if err := s.store.DeleteInvite(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "邀请码不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "删除失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleAdminListInviteUsages(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的邀请码 ID")
+		return
+	}
+	list, err := s.store.ListInviteUsages(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取使用记录失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"usages": list})
+}
+
+// --- Users ---
+
+func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取成员列表失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": list})
+}
+
+func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	existing, err := s.store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+
+	var req struct {
+		Status            *string    `json:"status"`
+		PlanID            *int64     `json:"plan_id"`
+		TrafficLimitGB    *float64   `json:"traffic_limit_gb"`
+		TrafficLimitBytes *int64     `json:"traffic_limit_bytes"`
+		DeviceLimit       *int       `json:"device_limit"`
+		ExpiresAt         *time.Time `json:"expires_at"`
+		ClearExpiry       bool       `json:"clear_expiry"`
+		ExtendDays        int        `json:"extend_days"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	var oldPlan, newPlan *model.Plan
+	if existing.PlanID != nil {
+		if p, err := s.store.GetPlan(r.Context(), *existing.PlanID); err == nil {
+			oldPlan = &p
+			newPlan = &p
+		}
+	}
+
+	updated := existing
+	if req.Status != nil && *req.Status != "" {
+		updated.Status = *req.Status
+	}
+	if req.PlanID != nil && *req.PlanID > 0 {
+		p, err := s.store.GetPlan(r.Context(), *req.PlanID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "目标套餐不存在")
+			return
+		}
+		pid := p.ID
+		updated.PlanID = &pid
+		newPlan = &p
+		// If switching to a different plan and caller did not override quotas, inherit plan defaults
+		if existing.PlanID == nil || *existing.PlanID != p.ID {
+			if req.TrafficLimitGB == nil && req.TrafficLimitBytes == nil {
+				updated.TrafficLimitBytes = p.TrafficLimitBytes()
+			}
+			if req.DeviceLimit == nil {
+				updated.DeviceLimit = p.DeviceLimit
+			}
+			updated.NextResetAt = model.ComputeNextReset(s.nowFunc(), p.ResetCycle)
+		}
+	}
+	if req.TrafficLimitBytes != nil {
+		updated.TrafficLimitBytes = *req.TrafficLimitBytes
+	} else if req.TrafficLimitGB != nil {
+		if *req.TrafficLimitGB <= 0 {
+			updated.TrafficLimitBytes = 0
+		} else {
+			updated.TrafficLimitBytes = int64(*req.TrafficLimitGB * 1024 * 1024 * 1024)
+		}
+	}
+	if req.DeviceLimit != nil {
+		updated.DeviceLimit = *req.DeviceLimit
+	}
+	if req.ClearExpiry {
+		updated.ExpiresAt = nil
+	} else if req.ExpiresAt != nil {
+		t := req.ExpiresAt.UTC()
+		updated.ExpiresAt = &t
+	} else if req.ExtendDays > 0 {
+		base := s.nowFunc()
+		if updated.ExpiresAt != nil && updated.ExpiresAt.After(base) {
+			base = *updated.ExpiresAt
+		}
+		t := base.Add(time.Duration(req.ExtendDays) * 24 * time.Hour)
+		updated.ExpiresAt = &t
+		if updated.Status == model.UserStatusExpired {
+			updated.Status = model.UserStatusActive
+		}
+	}
+
+	if err := s.syncer.SyncUserPlanChange(r.Context(), updated, oldPlan, newPlan); err != nil {
+		s.logger.Warn("sync user update to 3x-ui failed", "user", updated.Username, "error", err)
+		writeError(w, http.StatusBadGateway, "同步到 3x-ui 失败: "+err.Error())
+		return
+	}
+
+	saved, err := s.store.UpdateUserAdminFields(r.Context(), updated)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "更新用户失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": saved})
+}
+
+func (s *Server) handleAdminResetUserTraffic(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+
+	var plan *model.Plan
+	if u.PlanID != nil {
+		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
+			plan = &p
+			if err := s.syncer.ResetUserTrafficNow(r.Context(), u, p); err != nil {
+				writeError(w, http.StatusBadGateway, "重置 3x-ui 流量失败: "+err.Error())
+				return
+			}
+		}
+	}
+
+	newStatus := u.Status
+	if newStatus == model.UserStatusTrafficExceeded {
+		newStatus = model.UserStatusActive
+	}
+	if err := s.store.ResetUserTrafficAndSchedule(r.Context(), u.ID, u.NextResetAt, newStatus); err != nil {
+		writeError(w, http.StatusInternalServerError, "更新本地流量记录失败")
+		return
+	}
+	if u.Status == model.UserStatusTrafficExceeded && plan != nil {
+		u.Status = model.UserStatusActive
+		_ = s.syncer.SyncUserPlanChange(r.Context(), u, plan, plan)
+	}
+
+	fresh, _ := s.store.GetUserByID(r.Context(), u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"user": fresh})
+}
+
+func (s *Server) handleAdminResetUserSub(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+
+	newToken, err := auth.GenerateTokenHex(24)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "生成新订阅凭证失败")
+		return
+	}
+	newUUID := uuid.NewString()
+	oldUUID := u.ClientUUID
+	updated := u
+	updated.SubToken = newToken
+	updated.ClientUUID = newUUID
+
+	if u.PlanID != nil {
+		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil && len(p.InboundBindings) > 0 {
+			if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, p); err != nil {
+				writeError(w, http.StatusBadGateway, "同步 3x-ui UUID 失败: "+err.Error())
+				return
+			}
+		}
+	}
+
+	if err := s.store.UpdateUserSubCredentials(r.Context(), u.ID, newToken, newUUID); err != nil {
+		writeError(w, http.StatusInternalServerError, "更新订阅凭证失败")
+		return
+	}
+	fresh, _ := s.store.GetUserByID(r.Context(), u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"user": fresh})
+}
+
+func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	var req struct {
+		NewPassword string `json:"new_password"`
+	}
+	if err := decodeJSON(r, &req); err != nil || len(req.NewPassword) < 6 {
+		writeError(w, http.StatusBadRequest, "新密码长度至少 6 位")
+		return
+	}
+	hash, err := auth.HashPassword(req.NewPassword)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "密码加密失败")
+		return
+	}
+	if err := s.store.UpdateUserPassword(r.Context(), id, hash); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "重置密码失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	if id == currentUser(r).ID {
+		writeError(w, http.StatusBadRequest, "不能删除当前登录的管理员账号")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+	if u.PlanID != nil {
+		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
+			_ = s.syncer.DeleteUserClients(r.Context(), u, &p)
+		}
+	}
+	if err := s.store.DeleteUser(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, "删除用户失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// --- Tutorials ---
+
+func (s *Server) handleAdminListTutorials(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListTutorials(r.Context(), false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取教程失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tutorials": list})
+}
+
+func (s *Server) handleAdminCreateTutorial(w http.ResponseWriter, r *http.Request) {
+	var t model.Tutorial
+	if err := decodeJSON(r, &t); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(t.Title) == "" {
+		writeError(w, http.StatusBadRequest, "教程标题不能为空")
+		return
+	}
+	created, err := s.store.CreateTutorial(r.Context(), t)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "创建教程失败")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"tutorial": created})
+}
+
+func (s *Server) handleAdminUpdateTutorial(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的教程 ID")
+		return
+	}
+	var t model.Tutorial
+	if err := decodeJSON(r, &t); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	t.ID = id
+	if strings.TrimSpace(t.Title) == "" {
+		writeError(w, http.StatusBadRequest, "教程标题不能为空")
+		return
+	}
+	updated, err := s.store.UpdateTutorial(r.Context(), t)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "教程不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "更新教程失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tutorial": updated})
+}
+
+func (s *Server) handleAdminDeleteTutorial(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的教程 ID")
+		return
+	}
+	if err := s.store.DeleteTutorial(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "教程不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "删除教程失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// --- Downloads ---
+
+var safeFileRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+func sanitizeFileName(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "." || base == "/" || base == `\` {
+		return ""
+	}
+	clean := safeFileRe.ReplaceAllString(base, "_")
+	clean = strings.TrimLeft(clean, ".")
+	if len(clean) > 120 {
+		clean = clean[len(clean)-120:]
+	}
+	return clean
+}
+
+func (s *Server) handleAdminListDownloads(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListDownloads(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取下载列表失败")
+		return
+	}
+	out := make([]downloadDTO, 0, len(list))
+	for _, item := range list {
+		out = append(out, s.toDownloadDTO(item))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"downloads": out})
+}
+
+func (s *Server) handleAdminCreateDownload(w http.ResponseWriter, r *http.Request) {
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
+		s.handleAdminUploadLocalDownload(w, r)
+		return
+	}
+
+	var d model.DownloadItem
+	if err := decodeJSON(r, &d); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(d.Name) == "" {
+		writeError(w, http.StatusBadRequest, "软件名称不能为空")
+		return
+	}
+	d.StorageMode = model.StorageModeExternal
+	if strings.TrimSpace(d.ExternalURL) == "" {
+		writeError(w, http.StatusBadRequest, "请提供下载链接或上传本地安装包")
+		return
+	}
+	created, err := s.store.CreateDownload(r.Context(), d)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "保存下载项失败")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"download": s.toDownloadDTO(created)})
+}
+
+func (s *Server) handleAdminUploadLocalDownload(w http.ResponseWriter, r *http.Request) {
+	// Cap upload size at 512 MB
+	r.Body = http.MaxBytesReader(w, r.Body, 512<<20)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "解析上传文件失败: "+err.Error())
+		return
+	}
+
+	name := strings.TrimSpace(r.FormValue("name"))
+	platform := strings.TrimSpace(r.FormValue("platform"))
+	version := strings.TrimSpace(r.FormValue("version"))
+	description := strings.TrimSpace(r.FormValue("description"))
+	sortOrder, _ := strconv.Atoi(r.FormValue("sort_order"))
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "请选择要上传的安装包文件")
+		return
+	}
+	defer file.Close()
+
+	origName := sanitizeFileName(header.Filename)
+	if origName == "" {
+		writeError(w, http.StatusBadRequest, "文件名无效")
+		return
+	}
+	if name == "" {
+		name = origName
+	}
+
+	if err := os.MkdirAll(s.cfg.DownloadsDir, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "创建下载存储目录失败")
+		return
+	}
+
+	storedName := fmt.Sprintf("%s_%s", uuid.NewString()[:12], origName)
+	destPath, err := s.resolveSafeDownloadPath(storedName)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "非法文件名")
+		return
+	}
+
+	outFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "创建本地文件失败")
+		return
+	}
+
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher), file)
+	closeErr := outFile.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(destPath)
+		writeError(w, http.StatusInternalServerError, "写入文件失败")
+		return
+	}
+
+	created, err := s.store.CreateDownload(r.Context(), model.DownloadItem{
+		Name:        name,
+		Platform:    platform,
+		Version:     version,
+		Description: description,
+		StorageMode: model.StorageModeLocal,
+		FileName:    origName,
+		StoredName:  storedName,
+		FileSize:    written,
+		SHA256:      hex.EncodeToString(hasher.Sum(nil)),
+		SortOrder:   sortOrder,
+	})
+	if err != nil {
+		_ = os.Remove(destPath)
+		writeError(w, http.StatusInternalServerError, "保存下载记录失败")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"download": s.toDownloadDTO(created)})
+}
+
+func (s *Server) handleAdminUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的下载 ID")
+		return
+	}
+	existing, err := s.store.GetDownload(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "下载项不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询失败")
+		return
+	}
+
+	var req struct {
+		Name        string `json:"name"`
+		Platform    string `json:"platform"`
+		Version     string `json:"version"`
+		Description string `json:"description"`
+		ExternalURL string `json:"external_url"`
+		SortOrder   int    `json:"sort_order"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(req.Name) != "" {
+		existing.Name = strings.TrimSpace(req.Name)
+	}
+	if req.Platform != "" {
+		existing.Platform = req.Platform
+	}
+	existing.Version = req.Version
+	existing.Description = req.Description
+	existing.SortOrder = req.SortOrder
+	if existing.StorageMode == model.StorageModeExternal && req.ExternalURL != "" {
+		existing.ExternalURL = req.ExternalURL
+	}
+
+	updated, err := s.store.UpdateDownload(r.Context(), existing)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "更新失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"download": s.toDownloadDTO(updated)})
+}
+
+func (s *Server) handleAdminDeleteDownload(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的下载 ID")
+		return
+	}
+	deleted, err := s.store.DeleteDownload(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "下载项不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "删除失败")
+		return
+	}
+	if deleted.StorageMode == model.StorageModeLocal && deleted.StoredName != "" {
+		if p, err := s.resolveSafeDownloadPath(deleted.StoredName); err == nil {
+			_ = os.Remove(p)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
