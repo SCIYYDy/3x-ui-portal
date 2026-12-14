@@ -21,12 +21,27 @@
 
 ## 为什么选择 3x-ui-portal？
 
-专为已经部署 `3x-ui` 的 **10–50 人内部团队**设计，用最轻的方式补齐成员自助体验，彻底告别重型商业机场面板的复杂度：
+专为 **10–50 人内部团队**打造 — 无论你是要给现有 `3x-ui` 零侵入补齐成员自助门户，还是从 0 初始化一套全新 `3x-ui` + 门户，都能彻底告别重型商业机场面板的复杂度与维护负担。
 
-- **安装极简** — 编译后仅一个 **~12 MB** 静态单二进制文件，或 `docker compose up -d` 两条命令分钟级启动。
-- **零侵入兼容现有 3x-ui** — 原生对接 `3x-ui` v3.x / v2.x 官方 REST API，**绝不触碰 `x-ui.db`**、不影响任何在线代理节点，随时可无痕移除。
-- **便携轻量无包袱** — 内嵌 Vue 3 前端与纯 Go SQLite，零 MySQL / Redis / SMTP 外部依赖，**纯团队协作定位，不含任何支付、金额、充值或计费字段**。
-- **1:1 复刻 3X-UI v3.12.0 原生视觉** — 像素级对齐 `3X-UI v3.12.0` 的 Ant Design 5 科技蓝、侧边栏、全宽流式卡片与亮/暗双主题，管理员无缝上手。
+### 1. 极致轻量与零侵入底座
+
+| 单二进制体积 | Docker 镜像体积（完整 / gzip 传输） | 常驻内存占用（实测） | 空闲 CPU 占用（实测） |
+| :---: | :---: | :---: | :---: |
+| **12.0 MB** | **39.9 MB** *（gzip 10.4 MiB）* | **~4.6–4.8 MiB** | **0.00%** |
+
+<sub>数据基于本仓库 `Dockerfile`（`alpine:3.21` / `linux/arm64`）实测，启动后经 `/healthz` 与 Vue 3 前端资源预热并由 `docker stats --no-stream` 多次采样得出，全程无任何外部依赖。</sub>
+
+- **安装极简、零外部依赖** — 内嵌 Vue 3 前端与纯 Go SQLite，不需要 MySQL、Redis 或 SMTP 邮件服务；Docker Compose 或单二进制均可分钟级启动。
+- **零侵入、不修改原版 `3x-ui`** — 仅调用 `3x-ui` v3.x / v2.x 官方 REST API，**绝不触碰 `x-ui.db`**、不影响任何在线代理节点，随时可无痕移除。
+
+### 2. 开箱即用的核心特色功能
+
+- **一条链接兼容全端主流客户端** — 单个通用订阅端点（`/sub/:token`）自动识别客户端类型（Clash Verge Rev / Mihomo / v2rayN / Shadowrocket / v2rayNG / Hiddify 等），免手动格式转换。
+- **邀请码自助入组** — 带有效期与使用次数的邀请码机制，成员自助注册后自动在 `3x-ui` 开户，无需配置任何邮件服务。
+- **无金额团队套餐** — 自定义流量配额、有效期、自动重置周期以及对外域名/优选入口覆盖，彻底零支付、零计费、零充值字段。
+- **成员与多入站流量治理** — 自动聚合每位成员在全部绑定入站的总流量，超流或到期自动停用、到达周期自动重置并恢复可用。
+- **HWID 硬件设备管控与限频自助解绑** — 精准识别真实硬件设备，防止账号共享的同时支持成员滚动 7 天限频自助换机解绑，彻底解决套 CDN 或同 Wi-Fi 出口误判。
+- **原生 1:1 视觉与一站式自助闭环** — 像素级复刻 `3X-UI v3.12.0` 亮/暗双主题，内置管理后台入站管理（`/admin/inbounds`）、实时节点在线探活状态灯，以及裸网直连的客户端下载与图文教程中心。
 
 ---
 
@@ -72,19 +87,20 @@
 直接点击下方代码块右上角复制，粘贴发给 **Claude Code**、**Codex**、**Cursor**、**OpenClaw** 或 **Antigravity** 即可自动完成安全探测、部署、反代与验收：
 
 ```text
-请先读取并严格遵循 https://raw.githubusercontent.com/SCIYYDy/3x-ui-portal/main/docs/agent-install.zh-CN.md 完成 3x-ui-portal 的安全部署与验收。
+请先读取并严格遵循 https://raw.githubusercontent.com/SCIYYDy/3x-ui-portal/main/docs/agent-install.zh-CN.md 完成部署与验收。
+- 安装模式：[全新初始化 3x-ui + 门户 / 挂载已有 3x-ui，留空则先只读探测并确认]
 - 目标环境（SSH 别名 / user@host / local）：[留空则先执行只读环境盘点并向我确认]
 - 门户 HTTPS 域名：[例如 portal.example.com，可留空]
-- 已有 3x-ui 面板地址：[例如 http://127.0.0.1:2053/panel-path，可留空]
+- 已有 3x-ui 面板地址（仅挂载模式需要）：[例如 http://127.0.0.1:2053/panel-path，可留空]
 ```
 
 > 📄 **完整安装操作手册**：[在线预览（GitHub）](./docs/agent-install.zh-CN.md) · [Raw 原文下载（`docs/agent-install.zh-CN.md`）](https://raw.githubusercontent.com/SCIYYDy/3x-ui-portal/main/docs/agent-install.zh-CN.md) · [English Runbook](./docs/agent-install.md)
 >
-> **内置强制安全护栏**：
-> - 先执行**只读环境盘点**，参数留空或改动现有 Nginx/Caddy 前必先向你确认。
-> - **绝不修改、停止或重启**已有 `3x-ui` 服务、代理入站和 `x-ui.db` 数据库。
-> - 源站强制仅绑定 `127.0.0.1:8080`，自动生成强随机 `PORTAL_JWT_SECRET`，绝不回显明文凭据。
-> - 自动完成 `/healthz` 与 API 连通性验收，并附**一键无痕回滚命令**。
+> **双模式支持与内置强制安全护栏**：
+> - **同时支持两种模式**：**模式 A** 支持从 0 初始化全新 `3x-ui` + `3x-ui-portal`（推荐 Docker Compose 同网编排，兼容宿主机回退）；**模式 B** 支持零侵入挂载已有 `3x-ui`。
+> - 先执行**只读环境盘点**，在确认部署模式、缺失参数以及改动现有 Nginx/Caddy 前必先向你确认。
+> - 模式 B 下**绝不修改、停止或重启**已有 `3x-ui`、代理入站和 `x-ui.db`；模式 A 下自动初始化随机面板路径、强密码与非公网监听（绝不把默认 `admin/admin` 暴露到公网）。
+> - 门户源站强制仅绑定 `127.0.0.1:8080`，自动生成强随机 `PORTAL_JWT_SECRET`，绝不回显明文凭据，完成 `/healthz` 验收并附**按模式区分的一键回滚命令**。
 
 ---
 
@@ -105,7 +121,7 @@ docker compose up -d --build
 
 ```bash
 make all
-# 生成约 12 MB 单二进制文件 ./bin/3x-ui-portal（内置前端与纯 Go SQLite）
+# 生成 12.0 MB 单二进制文件 ./bin/3x-ui-portal（内置前端与纯 Go SQLite）
 PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 ```
 
@@ -118,6 +134,8 @@ PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 ---
 
 ## 完整功能一览
+
+以下为各模块的协议支持、订阅响应头、管控模式与技术参数明细：
 
 | 功能模块 | 核心能力说明 |
 | --- | --- |
@@ -139,7 +157,7 @@ PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 | --- | :---: | :---: | :---: |
 | **核心定位** | 10–50 人内部团队协作 | 单管理员节点运维 | 商业售卖与计费运营 |
 | **支付 / 金额 / 充值字段** | **彻底为零** | 无 | 重度内置商城与支付网关 |
-| **部署体量与依赖** | **单二进制（~12 MB）+ SQLite** | 单二进制 + Xray | PHP/Node + MySQL + Redis + 队列 + 计划任务 |
+| **部署体量与依赖** | **12.0 MB 单二进制 / 39.9 MB 镜像 / ~4.6–4.8 MiB 内存** *（实测）* | 单二进制 + Xray | PHP/Node + MySQL + Redis + 队列 + 计划任务 |
 | **成员自助能力** | 邀请注册、自适应订阅、二维码、HWID 解绑、节点状态灯 | 需管理员手动分发配置 | 完整商业用户中心与工单系统 |
 | **对现有 3x-ui 侵入度** | **零侵入（仅调官方 REST API）** | — | 往往需替换或深度耦合节点端 |
 | **与 3X-UI 视觉一致性** | **1:1 AntD 5 亮/暗双主题** | 原生一致 | 独立设计体系 |

@@ -21,12 +21,27 @@
 
 ## Why 3x-ui-portal?
 
-Built for internal teams of **10–50 members** who already run `3x-ui` and want a clean member self-service portal without the weight of a commercial panel:
+Built for **10–50 member internal teams** — whether attaching cleanly to an existing `3x-ui` node or spinning up a fresh `3x-ui` + portal stack from scratch — to deliver a polished member self-service experience without the bloat of commercial panels.
 
-- **Effortless Setup** — Ships as a single **~12 MB** static Go binary or a 3-step `docker compose up -d`. Ready in under two minutes.
-- **Zero-Intrusion 3x-ui Compatibility** — Talks exclusively through `3x-ui` v3.x / v2.x official REST APIs. Never touches `x-ui.db`, never disrupts running nodes, and can be removed cleanly anytime.
-- **Portable & Zero Bloat** — Embedded Vue 3 frontend + pure-Go SQLite. No MySQL, no Redis, no SMTP server, and **zero payment, billing, or recharge fields**.
-- **1:1 Native 3X-UI v3.12.0 UI** — Pixel-aligned with `3X-UI v3.12.0` Ant Design 5 tokens, sidebar, full-width fluid cards, and Light / Dark themes so admins feel right at home.
+### 1. Ultra-Lightweight & Zero-Intrusion Foundation
+
+| Single Static Binary | Docker Image (Full / gzip) | Resident Memory *(Measured)* | Idle CPU *(Measured)* |
+| :---: | :---: | :---: | :---: |
+| **12.0 MB** | **39.9 MB** *(10.4 MiB gzip)* | **~4.6–4.8 MiB** | **0.00%** |
+
+<sub>Measured from this repository's `Dockerfile` (`alpine:3.21`, `linux/arm64`) after `/healthz` and Vue 3 SPA warmup via `docker stats --no-stream`; no external services required.</sub>
+
+- **Effortless Setup, Zero External Dependencies** — Single static Go binary with embedded Vue 3 frontend and pure-Go SQLite. No MySQL, no Redis, and no SMTP server — deploy via Docker Compose or standalone binary in minutes.
+- **Zero-Intrusion `3x-ui` Compatibility** — Talks exclusively through `3x-ui` v3.x / v2.x official REST APIs. Never touches `x-ui.db`, never disrupts running proxy nodes, and can be removed cleanly anytime.
+
+### 2. Core Out-of-the-Box Features
+
+- **One Link for Every Major Client** — A single universal subscription endpoint (`/sub/:token`) auto-detects Clash Verge Rev, Mihomo, v2rayN, Shadowrocket, v2rayNG, Hiddify, and more — no manual format conversion needed.
+- **Invite-Code Self-Onboarding** — Issue invite codes with expiry and usage caps so members self-register and auto-provision accounts in `3x-ui` without any email/SMTP server.
+- **Zero-Payment Team Plans** — Configure traffic quotas, validity periods, automatic reset cycles, and public domain / preferred endpoint overrides — strictly zero payment, billing, or recharge fields.
+- **Member & Multi-Inbound Traffic Governance** — Aggregates each member's total traffic across bound inbounds, auto-disables on quota exhaustion or expiry, and auto-resets + re-enables on schedule.
+- **HWID Device Control & Rate-Limited Self-Unbind** — Identifies real hardware devices to prevent account sharing while giving members rolling 7-day self-service device swaps, eliminating false positives behind CDNs or shared office Wi-Fi.
+- **1:1 Native UI & End-to-End Self-Service** — Pixel-aligned with `3X-UI v3.12.0` Light & Dark themes, complete with built-in Admin Inbound Management (`/admin/inbounds`), real-time node online status lights, and bare-network direct client downloads & visual tutorials.
 
 ---
 
@@ -73,18 +88,19 @@ Copy the snippet below and paste it directly into **Claude Code**, **Codex**, **
 
 ```text
 Please read and strictly follow https://raw.githubusercontent.com/SCIYYDy/3x-ui-portal/main/docs/agent-install.md to deploy and verify 3x-ui-portal.
+- Deploy mode: [fresh 3x-ui + portal / attach to existing 3x-ui, or leave blank to auto-detect and confirm]
 - Target environment (SSH alias / user@host / local): [leave blank for read-only discovery first]
 - Portal HTTPS domain: [e.g. portal.example.com, or leave blank]
-- Existing 3x-ui panel URL: [e.g. http://127.0.0.1:2053/panel-path, or leave blank]
+- Existing 3x-ui panel URL (attach mode only): [e.g. http://127.0.0.1:2053/panel-path, or leave blank]
 ```
 
 > 📄 **Full Agent Runbook**: [Preview on GitHub](./docs/agent-install.md) · [Download Raw (`docs/agent-install.md`)](https://raw.githubusercontent.com/SCIYYDy/3x-ui-portal/main/docs/agent-install.md) · [中文版指南](./docs/agent-install.zh-CN.md)
 >
-> **Built-in Safety Guardrails**:
-> - Performs **read-only discovery first** and asks for confirmation whenever parameters are blank or before touching Nginx/Caddy.
-> - **Never modifies, stops, or restarts** your existing `3x-ui` service, proxy inbounds, or `x-ui.db`.
-> - Binds origin strictly to `127.0.0.1:8080`, generates a strong random `PORTAL_JWT_SECRET`, and never prints raw secrets.
-> - Verifies `/healthz` + API connectivity and outputs a **one-command clean rollback**.
+> **Dual-Mode Support & Built-in Safety Guardrails**:
+> - **Supports both workflows**: **Mode A** initializes a fresh `3x-ui` + `3x-ui-portal` stack from scratch (shared Docker Compose network or host fallback), while **Mode B** attaches zero-intrusively to an existing `3x-ui` instance.
+> - Performs **read-only discovery first** and asks for confirmation on mode selection, missing parameters, or reverse proxy changes before writing anything.
+> - In Mode B, **never modifies, stops, or restarts** existing `3x-ui`, proxy inbounds, or `x-ui.db`; in Mode A, locks down `3x-ui` with a random panel path, strong password, and non-public admin binding (never exposes default `admin/admin`).
+> - Binds portal origin strictly to `127.0.0.1:8080`, generates a strong random `PORTAL_JWT_SECRET`, never prints raw secrets, verifies `/healthz`, and outputs a **mode-aware one-command rollback**.
 
 ---
 
@@ -105,7 +121,7 @@ Requires **Go 1.26+** and **Node.js 22+**:
 
 ```bash
 make all
-# Produces a single ~12 MB binary at ./bin/3x-ui-portal with embedded frontend & SQLite
+# Produces a single 12.0 MB static binary at ./bin/3x-ui-portal with embedded frontend & SQLite
 PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 ```
 
@@ -118,6 +134,8 @@ PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 ---
 
 ## Full Feature Breakdown
+
+For protocol coverage, HTTP subscription headers, auth modes, and technical parameters behind the highlights above, see the detailed matrix below:
 
 | Module | Capabilities |
 | --- | --- |
@@ -139,7 +157,7 @@ PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 | --- | :---: | :---: | :---: |
 | **Target Audience** | 10–50 member internal teams | Single-admin node ops | Commercial proxy resellers |
 | **Payment / Billing / Recharge** | **Zero (strictly removed)** | None | Heavy built-in commerce stack |
-| **Deployment Footprint** | **1 binary (~12 MB) + SQLite** | 1 binary + Xray | PHP/Node + MySQL + Redis + Queue + Cron |
+| **Deployment Footprint** | **12.0 MB binary / 39.9 MB image / ~4.6–4.8 MiB RAM** *(measured)* | 1 binary + Xray | PHP/Node + MySQL + Redis + Queue + Cron |
 | **Member Self-Service** | Invite signup, adaptive sub, QR, HWID unbind, live status | Manual admin links only | Full storefront & ticket system |
 | **3x-ui Intrusion** | **Zero (official REST API only)** | — | Replaces or deeply couples node daemon |
 | **Visual Consistency with 3X-UI** | **1:1 AntD 5 Light/Dark** | Native | Separate UI stack |
