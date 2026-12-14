@@ -1,65 +1,116 @@
 <template>
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h3 class="card-title">成员管理</h3>
-        <div class="form-hint">支持启停账号、续期、切换套餐、管理已绑 HWID 设备、重置流量、重置订阅凭证与重置密码。</div>
+  <div>
+    <!-- 顶部紧凑统计摘要卡（对齐 3X-UI 入站页顶栏） -->
+    <div class="summary-strip cols-4">
+      <div class="summary-item">
+        <div class="summary-label">成员总数</div>
+        <div class="summary-value">{{ users.length }}</div>
       </div>
-      <input v-model="keyword" class="input" style="max-width: 240px;" placeholder="搜索用户名..." />
+      <div class="summary-item">
+        <div class="summary-label">正常活跃</div>
+        <div class="summary-value">{{ userStats.active }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">停用 / 异常</div>
+        <div class="summary-value">{{ userStats.inactive }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">总流量汇总</div>
+        <div class="summary-value">{{ formatBytes(userStats.totalTraffic) }}</div>
+      </div>
     </div>
 
-    <div class="table-wrap">
-      <table class="table">
-        <thead>
-          <tr>
-            <th>用户名</th>
-            <th>角色</th>
-            <th>状态</th>
-            <th>套餐</th>
-            <th>已绑设备</th>
-            <th>流量使用</th>
-            <th>到期时间</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="u in filteredUsers" :key="u.id">
-            <td><strong>{{ u.username }}</strong></td>
-            <td>
-              <span class="badge" :class="u.role === 'admin' ? 'badge-info' : 'badge-muted'">
-                {{ u.role === 'admin' ? '管理员' : '成员' }}
-              </span>
-            </td>
-            <td>
-              <span class="badge" :class="badgeForStatus(u.status)">{{ statusLabel(u.status) }}</span>
-            </td>
-            <td>{{ u.plan_name || '-' }}</td>
-            <td class="mono">
-              <span class="badge" :class="u.device_limit > 0 && u.device_count >= u.device_limit ? 'badge-warning' : 'badge-muted'">
-                {{ u.device_count }} / {{ u.device_limit > 0 ? u.device_limit : '不限' }}
-              </span>
-            </td>
-            <td class="mono">
-              {{ formatBytes(u.traffic_used_bytes) }} /
-              {{ u.traffic_limit_bytes > 0 ? formatBytes(u.traffic_limit_bytes) : '不限' }}
-            </td>
-            <td>{{ formatShortDate(u.expires_at) }}</td>
-            <td>
-              <div class="btn-group">
-                <button class="btn btn-sm" @click="openEdit(u)">编辑/续期</button>
-                <button class="btn btn-sm" @click="openDevices(u)">设备管理</button>
-                <button class="btn btn-sm" @click="onToggleStatus(u)">
-                  {{ u.status === 'active' ? '停用' : '启用' }}
-                </button>
-                <button class="btn btn-sm" @click="onResetTraffic(u)">重置流量</button>
-                <button class="btn btn-sm" @click="onResetSub(u)">重置订阅</button>
-                <button class="btn btn-sm" @click="openResetPw(u)">改密</button>
-                <button v-if="u.role !== 'admin'" class="btn btn-soft-danger btn-sm" @click="onDelete(u)">删除</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+    <!-- 主表格卡片 -->
+    <div class="card">
+      <div class="table-toolbar">
+        <div class="table-toolbar-left">
+          <button type="button" class="btn btn-primary" @click="load">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10" />
+              <polyline points="1 20 1 14 7 14" />
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+            </svg>
+            刷新列表
+          </button>
+          <div class="search-input-wrap">
+            <span class="search-input-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </span>
+            <input v-model="keyword" class="input search-input" placeholder="搜索用户名..." />
+          </div>
+          <select v-model="statusFilter" class="select" style="width: 130px;">
+            <option value="">全部状态</option>
+            <option value="active">正常</option>
+            <option value="disabled">停用</option>
+            <option value="expired">已到期</option>
+            <option value="traffic_exceeded">流量超限</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>用户名</th>
+              <th>角色</th>
+              <th>状态</th>
+              <th>套餐</th>
+              <th>已绑设备</th>
+              <th>流量使用</th>
+              <th>到期时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="u in filteredUsers" :key="u.id">
+              <td><strong>{{ u.username }}</strong></td>
+              <td>
+                <span class="badge" :class="u.role === 'admin' ? 'badge-info' : 'badge-muted'">
+                  {{ u.role === 'admin' ? '管理员' : '成员' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge" :class="badgeForStatus(u.status)">{{ statusLabel(u.status) }}</span>
+              </td>
+              <td>{{ u.plan_name || '-' }}</td>
+              <td>
+                <span class="badge mono" :class="u.device_limit > 0 && u.device_count >= u.device_limit ? 'badge-warning' : 'badge-muted'">
+                  {{ u.device_count }} / {{ u.device_limit > 0 ? u.device_limit : '∞' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge badge-purple mono">
+                  {{ formatBytes(u.traffic_used_bytes) }} /
+                  {{ u.traffic_limit_bytes > 0 ? formatBytes(u.traffic_limit_bytes) : '∞' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge badge-purple">{{ formatShortDate(u.expires_at) }}</span>
+              </td>
+              <td>
+                <div class="btn-group">
+                  <button class="btn btn-sm" @click="openEdit(u)">编辑/续期</button>
+                  <button class="btn btn-sm" @click="openDevices(u)">设备管理</button>
+                  <button class="btn btn-sm" @click="onToggleStatus(u)">
+                    {{ u.status === 'active' ? '停用' : '启用' }}
+                  </button>
+                  <button class="btn btn-sm" @click="onResetTraffic(u)">重置流量</button>
+                  <button class="btn btn-sm" @click="onResetSub(u)">重置订阅</button>
+                  <button class="btn btn-sm" @click="openResetPw(u)">改密</button>
+                  <button v-if="u.role !== 'admin'" class="btn btn-soft-danger btn-sm" @click="onDelete(u)">删除</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="filteredUsers.length === 0">
+              <td colspan="8" style="text-align: center; color: var(--text-muted);">暂无匹配成员</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 编辑成员弹窗 -->
@@ -105,8 +156,8 @@
               <label class="form-label">快捷续期（增加天数）</label>
               <input v-model.number="editForm.extend_days" type="number" min="0" class="input" placeholder="例如 30" />
             </div>
-            <div class="form-group" style="display: flex; align-items: flex-end; padding-bottom: 8px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+            <div class="form-group" style="display: flex; align-items: flex-end; padding-bottom: 6px;">
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px;">
                 <input v-model="editForm.clear_expiry" type="checkbox" />
                 设为长期有效（清除到期时间）
               </label>
@@ -128,7 +179,7 @@
           <div>
             <h3 class="modal-title">
               设备管理：{{ devicesModal.username }}
-              <span class="badge badge-info" style="margin-left: 6px;">
+              <span class="badge badge-purple" style="margin-left: 6px;">
                 {{ devicesModal.devices.length }} / {{ devicesModal.deviceLimit > 0 ? `${devicesModal.deviceLimit} 台` : '不限' }}
               </span>
             </h3>
@@ -187,7 +238,7 @@
             </table>
           </div>
 
-          <div style="border-top: 1px solid var(--border); padding-top: 14px;">
+          <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;">
             <h4 style="margin: 0 0 10px; font-size: 14px;">近期解绑日志（最近 50 条）</h4>
             <div v-if="devicesModal.logs.length === 0" style="color: var(--text-muted); font-size: 13px;">
               暂无解绑记录。
@@ -253,6 +304,7 @@ import { formatBytes, formatShortDate, formatTimeShort, shortHWID, statusLabel }
 const users = ref<User[]>([])
 const plans = ref<Plan[]>([])
 const keyword = ref('')
+const statusFilter = ref('')
 const saving = ref(false)
 
 const editModal = reactive({ visible: false, userId: 0, username: '' })
@@ -287,10 +339,25 @@ const devicesModal = reactive<{
 
 const pwModal = reactive({ visible: false, userId: 0, username: '', password: '' })
 
+const userStats = computed(() => {
+  let active = 0
+  let inactive = 0
+  let totalTraffic = 0
+  for (const u of users.value) {
+    if (u.status === 'active') active++
+    else inactive++
+    totalTraffic += u.traffic_used_bytes || 0
+  }
+  return { active, inactive, totalTraffic }
+})
+
 const filteredUsers = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return users.value
-  return users.value.filter((u) => u.username.toLowerCase().includes(kw))
+  return users.value.filter((u) => {
+    if (statusFilter.value && u.status !== statusFilter.value) return false
+    if (kw && !u.username.toLowerCase().includes(kw)) return false
+    return true
+  })
 })
 
 function badgeForStatus(st: string) {

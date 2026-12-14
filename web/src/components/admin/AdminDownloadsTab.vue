@@ -1,60 +1,84 @@
 <template>
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h3 class="card-title">软件安装包管理</h3>
-        <div class="form-hint">支持直接上传客户端安装包到本地目录托管（成员裸网可直连下载，自动计算 SHA256），也可添加外部镜像链接。</div>
+  <div>
+    <!-- 顶部紧凑统计摘要卡 -->
+    <div class="summary-strip cols-3">
+      <div class="summary-item">
+        <div class="summary-label">安装包总数</div>
+        <div class="summary-value">{{ items.length }}</div>
       </div>
-      <div class="btn-group">
-        <button class="btn btn-primary btn-sm" @click="openModal('local')">上传本地安装包</button>
-        <button class="btn btn-sm" @click="openModal('external')">添加外链下载</button>
+      <div class="summary-item">
+        <div class="summary-label">本地直连托管</div>
+        <div class="summary-value">{{ downloadStats.local }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">外部下载源</div>
+        <div class="summary-value">{{ downloadStats.external }}</div>
       </div>
     </div>
 
-    <div class="table-wrap">
-      <table class="table">
-        <thead>
-          <tr>
-            <th>软件名称</th>
-            <th>平台</th>
-            <th>版本</th>
-            <th>存储模式</th>
-            <th>大小 / SHA256</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="item in items" :key="item.id">
-            <td>
-              <strong>{{ item.name }}</strong>
-              <div v-if="item.description" class="form-hint" style="margin: 0;">{{ item.description }}</div>
-            </td>
-            <td><span class="badge badge-info">{{ platformLabel(item.platform) }}</span></td>
-            <td class="mono">{{ item.version || '-' }}</td>
-            <td>
-              <span class="badge" :class="item.storage_mode === 'local' ? 'badge-success' : 'badge-muted'">
-                {{ item.storage_mode === 'local' ? '本地托管' : '外部链接' }}
-              </span>
-            </td>
-            <td class="mono" style="font-size: 11px;">
-              <div v-if="item.file_size > 0">{{ formatBytes(item.file_size) }} ({{ item.file_name }})</div>
-              <div v-if="item.sha256" style="color: var(--text-muted);">{{ item.sha256.slice(0, 16) }}...</div>
-              <div v-if="item.storage_mode === 'external'" style="color: var(--text-muted); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                {{ item.external_url }}
-              </div>
-            </td>
-            <td>
-              <div class="btn-group">
-                <a class="btn btn-sm" :href="item.download_url" target="_blank" rel="noopener noreferrer">下载</a>
-                <button class="btn btn-soft-danger btn-sm" @click="onDelete(item)">删除</button>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="items.length === 0">
-            <td colspan="6" style="text-align: center; color: var(--text-muted);">暂无安装包记录</td>
-          </tr>
-        </tbody>
-      </table>
+    <!-- 主表格卡片 -->
+    <div class="card">
+      <div class="table-toolbar">
+        <div class="table-toolbar-left">
+          <button class="btn btn-primary" @click="openModal('local')">+ 上传本地安装包</button>
+          <button class="btn" @click="openModal('external')">添加外链下载</button>
+          <div class="search-input-wrap">
+            <span class="search-input-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </span>
+            <input v-model="keyword" class="input search-input" placeholder="搜索软件名称..." />
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>软件名称</th>
+              <th>平台</th>
+              <th>版本</th>
+              <th>存储模式</th>
+              <th>大小 / SHA256</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in filteredItems" :key="item.id">
+              <td>
+                <strong>{{ item.name }}</strong>
+                <div v-if="item.description" class="form-hint" style="margin: 0;">{{ item.description }}</div>
+              </td>
+              <td><span class="badge badge-purple">{{ platformLabel(item.platform) }}</span></td>
+              <td class="mono">{{ item.version || '-' }}</td>
+              <td>
+                <span class="badge" :class="item.storage_mode === 'local' ? 'badge-success' : 'badge-info'">
+                  {{ item.storage_mode === 'local' ? '本地托管' : '外部链接' }}
+                </span>
+              </td>
+              <td class="mono" style="font-size: 11px;">
+                <div v-if="item.file_size > 0">{{ formatBytes(item.file_size) }} ({{ item.file_name }})</div>
+                <div v-if="item.sha256" style="color: var(--text-muted);">{{ item.sha256.slice(0, 16) }}...</div>
+                <div v-if="item.storage_mode === 'external'" style="color: var(--text-muted); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                  {{ item.external_url }}
+                </div>
+              </td>
+              <td>
+                <div class="btn-group">
+                  <a class="btn btn-sm" :href="item.download_url" target="_blank" rel="noopener noreferrer">下载</a>
+                  <button class="btn btn-soft-danger btn-sm" @click="onDelete(item)">删除</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="filteredItems.length === 0">
+              <td colspan="6" style="text-align: center; color: var(--text-muted);">暂无安装包记录</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 上传/添加弹窗 -->
@@ -121,17 +145,36 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, apiUpload } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { DownloadItem } from '../../types'
 import { formatBytes, platformLabel } from '../../utils/format'
 
 const items = ref<DownloadItem[]>([])
+const keyword = ref('')
 const showModal = ref(false)
 const mode = ref<'local' | 'external'>('local')
 const submitting = ref(false)
 const selectedFile = ref<File | null>(null)
+
+const downloadStats = computed(() => {
+  let local = 0
+  let external = 0
+  for (const i of items.value) {
+    if (i.storage_mode === 'local') local++
+    else external++
+  }
+  return { local, external }
+})
+
+const filteredItems = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  if (!kw) return items.value
+  return items.value.filter(
+    (i) => i.name.toLowerCase().includes(kw) || (i.description || '').toLowerCase().includes(kw),
+  )
+})
 
 const form = reactive({
   name: '',

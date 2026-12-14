@@ -1,11 +1,15 @@
 <template>
   <AppShell>
-    <!-- 顶部快捷复制订阅栏，方便边看教程边复制 -->
-    <div v-if="subUrl" class="card" style="padding: 14px 18px;">
-      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-        <div style="font-size: 13px; color: var(--text-secondary);">
-          <strong>快捷复制通用订阅链接：</strong>一条链接自动适配主流客户端，配置时直接复制即可。
-        </div>
+    <!-- 顶部快捷复制订阅条，边看教程边复制 -->
+    <div v-if="subUrl" class="status-bar-card">
+      <div class="status-bar-left">
+        <span class="status-pill">
+          <span class="status-pill-dot is-online" />
+          <span>通用订阅已就绪</span>
+        </span>
+        <span class="status-bar-meta">一条链接自动适配主流客户端，配置时直接复制即可</span>
+      </div>
+      <div class="status-bar-actions">
         <button type="button" class="btn btn-primary btn-sm" @click="copySub">
           复制订阅链接
         </button>
@@ -26,18 +30,18 @@
       </div>
 
       <div v-if="loading" style="color: var(--text-muted); padding: 16px 0;">加载教程中...</div>
-      <div v-else-if="filtered.length === 0" style="color: var(--text-muted); padding: 16px 0;">
+      <div v-else-if="filtered.length === 0" style="color: var(--text-muted); padding: 16px 0; font-size: 13px;">
         该分类暂无已发布教程。
       </div>
       <div v-else>
         <article
           v-for="tut in filtered"
           :key="tut.id"
-          style="padding-bottom: 24px; margin-bottom: 24px; border-bottom: 1px solid var(--border);"
+          style="padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--border-subtle);"
         >
-          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px;">
-            <h2 style="margin: 0; font-size: 19px;">{{ tut.title }}</h2>
-            <span class="badge badge-info">{{ platformLabel(tut.platform) }}</span>
+          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px;">
+            <h2 style="margin: 0; font-size: 17px;">{{ tut.title }}</h2>
+            <span class="badge badge-purple">{{ platformLabel(tut.platform) }}</span>
           </div>
           <div class="markdown-body" v-html="renderSafeMarkdown(tut.content)" />
         </article>

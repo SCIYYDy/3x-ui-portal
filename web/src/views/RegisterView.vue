@@ -9,32 +9,32 @@
       <svg
         v-if="uiState.theme === 'dark'"
         viewBox="0 0 24 24"
-        width="17"
-        height="17"
+        width="16"
+        height="16"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.9"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
-        <circle cx="12" cy="12" r="5" />
-        <line x1="12" y1="1" x2="12" y2="3" />
-        <line x1="12" y1="21" x2="12" y2="23" />
-        <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-        <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-        <line x1="1" y1="12" x2="3" y2="12" />
-        <line x1="21" y1="12" x2="23" y2="12" />
-        <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-        <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+        <circle cx="12" cy="12" r="4.5" />
+        <line x1="12" y1="2" x2="12" y2="4" />
+        <line x1="12" y1="20" x2="12" y2="22" />
+        <line x1="4.93" y1="4.93" x2="6.34" y2="6.34" />
+        <line x1="17.66" y1="17.66" x2="19.07" y2="19.07" />
+        <line x1="2" y1="12" x2="4" y2="12" />
+        <line x1="20" y1="12" x2="22" y2="12" />
+        <line x1="4.93" y1="19.07" x2="6.34" y2="17.66" />
+        <line x1="17.66" y1="6.34" x2="19.07" y2="4.93" />
       </svg>
       <svg
         v-else
         viewBox="0 0 24 24"
-        width="17"
-        height="17"
+        width="16"
+        height="16"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.9"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -43,16 +43,7 @@
     </button>
 
     <div class="auth-card">
-      <div class="brand auth-brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z" />
-            <path d="M12 22V12" />
-            <path d="M21 7l-9 5-9-5" />
-          </svg>
-        </span>
-        <span>{{ authState.siteName }}</span>
-      </div>
+      <div class="auth-brand">{{ displayBrandName }}</div>
       <h1 class="auth-title">邀请码注册</h1>
       <p class="auth-subtitle">无需邮箱验证，凭团队邀请码即可自助开通节点订阅</p>
 
@@ -88,7 +79,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiPost } from '../api/client'
 import { authState, showToast } from '../stores/auth'
@@ -97,6 +88,12 @@ import type { User } from '../types'
 
 const route = useRoute()
 const router = useRouter()
+
+const displayBrandName = computed(() => {
+  const name = (authState.siteName || '').trim()
+  if (!name || name === '3x-ui 团队门户') return '3X-UI Portal'
+  return name
+})
 
 const form = reactive({
   invite_code: '',

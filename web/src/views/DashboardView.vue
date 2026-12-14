@@ -1,7 +1,14 @@
 <template>
   <AppShell>
     <div v-if="data?.announcement" class="banner">
-      <strong>公告：</strong>{{ data.announcement }}
+      <span class="banner-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="16" x2="12" y2="12" />
+          <line x1="12" y1="8" x2="12.01" y2="8" />
+        </svg>
+      </span>
+      <div><strong>公告：</strong>{{ data.announcement }}</div>
     </div>
 
     <div v-if="loading" class="card" style="text-align: center; color: var(--text-muted);">
@@ -13,26 +20,24 @@
         当前账号状态为 <strong>{{ statusLabel(data.user.status) }}</strong>，订阅链接已暂停服务。如有疑问请联系管理员。
       </div>
 
-      <!-- 概览统计卡片 -->
-      <div class="grid-4" style="margin-bottom: 16px;">
-        <div class="stat-card">
-          <div class="stat-label">当前套餐</div>
-          <div class="stat-value" style="font-size: 18px;">
-            {{ data.plan?.name || (data.user.role === 'admin' ? '管理员账号' : '未分配') }}
-          </div>
-          <div class="stat-sub">
-            状态：
+      <!-- 首行：紧凑白色全宽摘要卡片（对齐 3X-UI 顶部 4 列汇总条） -->
+      <div class="summary-strip cols-4">
+        <div class="summary-item">
+          <div class="summary-label">当前套餐 & 状态</div>
+          <div class="summary-value">
+            <span>{{ data.plan?.name || (data.user.role === 'admin' ? '管理员账号' : '未分配') }}</span>
             <span class="badge" :class="statusBadgeClass(data.user.status)">
               {{ statusLabel(data.user.status) }}
             </span>
           </div>
+          <div class="summary-sub">账号：{{ data.user.username }}</div>
         </div>
 
-        <div class="stat-card">
-          <div class="stat-label">流量使用（多节点汇总）</div>
-          <div class="stat-value" style="font-size: 18px;">
-            {{ formatBytes(data.user.traffic_used_bytes) }}
-            <span style="font-size: 13px; font-weight: 500; color: var(--text-muted);">
+        <div class="summary-item">
+          <div class="summary-label">总流量使用</div>
+          <div class="summary-value">
+            <span>{{ formatBytes(data.user.traffic_used_bytes) }}</span>
+            <span class="summary-value-unit">
               / {{ data.user.traffic_limit_bytes > 0 ? formatBytes(data.user.traffic_limit_bytes) : '不限' }}
             </span>
           </div>
@@ -43,34 +48,34 @@
               :style="{ width: `${Math.min(100, trafficPercent)}%` }"
             />
           </div>
-          <div class="stat-sub">
+          <div class="summary-sub">
             ↑ {{ formatBytes(data.user.traffic_up_bytes) }} · ↓ {{ formatBytes(data.user.traffic_down_bytes) }}
           </div>
         </div>
 
-        <div class="stat-card">
-          <div class="stat-label">到期时间 & 下次重置</div>
-          <div class="stat-value" style="font-size: 17px;">{{ formatShortDate(data.user.expires_at) }}</div>
-          <div class="stat-sub">
+        <div class="summary-item">
+          <div class="summary-label">到期时间 & 下次重置</div>
+          <div class="summary-value">{{ formatShortDate(data.user.expires_at) }}</div>
+          <div class="summary-sub">
             下次重置：{{ data.user.next_reset_at ? formatShortDate(data.user.next_reset_at) : '不自动重置' }}
           </div>
         </div>
 
-        <div class="stat-card">
-          <div class="stat-label">已绑设备 / 上限</div>
-          <div class="stat-value" style="font-size: 18px;">
-            {{ devicesData ? devicesData.devices.length : data.user.device_count }}
-            <span style="font-size: 13px; font-weight: 500; color: var(--text-muted);">
+        <div class="summary-item">
+          <div class="summary-label">已绑设备 / 节点数</div>
+          <div class="summary-value">
+            <span>{{ devicesData ? devicesData.devices.length : data.user.device_count }}</span>
+            <span class="summary-value-unit">
               / {{ data.user.device_limit > 0 ? `${data.user.device_limit} 台` : '不限' }}
             </span>
           </div>
-          <div class="stat-sub">可用入站节点：{{ data.node_count }} 个</div>
+          <div class="summary-sub">可用入站节点：{{ data.node_count }} 个</div>
         </div>
       </div>
 
-      <!-- 订阅卡片 -->
+      <!-- 第二行：全宽通用订阅地址卡片 -->
       <div class="card">
-        <div class="card-header" style="margin-bottom: 10px;">
+        <div class="card-header" style="margin-bottom: 8px;">
           <div>
             <h2 class="card-title">通用订阅地址</h2>
             <div class="form-hint">
@@ -86,14 +91,14 @@
         <div class="sub-actions-row">
           <div class="btn-group">
             <button type="button" class="btn btn-primary" @click="copySub(data.sub_url, '订阅链接')">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
               </svg>
               复制订阅链接
             </button>
             <button type="button" class="btn" @click="openQr('通用订阅二维码', data.sub_url)">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="3" width="7" height="7" rx="1" />
                 <rect x="14" y="3" width="7" height="7" rx="1" />
                 <rect x="3" y="14" width="7" height="7" rx="1" />
@@ -125,7 +130,7 @@
         </details>
       </div>
 
-      <!-- 节点在线状态卡片 -->
+      <!-- 第三行：节点在线状态与我的设备（HWID） -->
       <div class="card">
         <div class="card-header">
           <div>
@@ -155,7 +160,11 @@
               </span>
             </div>
             <div class="node-status-meta">
-              <span class="mono">{{ node.protocol.toUpperCase() }} · {{ node.network.toUpperCase() }}<template v-if="node.security && node.security !== 'none'"> · {{ node.security.toUpperCase() }}</template></span>
+              <div style="display: flex; align-items: center; gap: 4px; flex-wrap: wrap;">
+                <span class="badge badge-purple">{{ node.protocol }}</span>
+                <span class="badge badge-success">{{ node.network.toUpperCase() }}</span>
+                <span v-if="node.security && node.security !== 'none'" class="badge badge-info">{{ node.security.toUpperCase() }}</span>
+              </div>
               <span class="mono">
                 <template v-if="node.status === 'online' || node.status === 'degraded'">
                   {{ node.latency_ms }} ms
@@ -172,13 +181,12 @@
         </div>
       </div>
 
-      <!-- 我的设备（HWID）卡片 -->
       <div class="card">
         <div class="card-header">
           <div>
             <h3 class="card-title">
               我的设备（HWID）
-              <span v-if="devicesData" class="badge badge-info" style="margin-left: 6px;">
+              <span v-if="devicesData" class="badge badge-purple">
                 {{ devicesData.devices.length }} / {{ devicesData.device_limit > 0 ? `${devicesData.device_limit} 台` : '不限' }}
               </span>
             </h3>
@@ -245,13 +253,13 @@
         </div>
       </div>
 
-      <!-- 快捷入口 & 安全 -->
-      <div class="grid-2" style="margin-top: 16px;">
+      <!-- 底部两列：快速开始 & 账号安全 -->
+      <div class="grid-2" style="margin-top: 12px;">
         <div class="card">
           <div class="card-header">
             <h3 class="card-title">快速开始</h3>
           </div>
-          <p style="margin: 0 0 14px; color: var(--text-secondary);">
+          <p style="margin: 0 0 12px; font-size: 13px; color: var(--text-secondary);">
             初次使用请先下载对应系统的客户端，再按图文教程导入上方订阅链接即可连接。
           </p>
           <div class="btn-group">
@@ -291,10 +299,10 @@
           <h3 class="modal-title">确认重置订阅链接？</h3>
           <button class="btn btn-sm" @click="showResetModal = false">取消</button>
         </div>
-        <p style="color: var(--text-secondary); margin-top: 0;">
+        <p style="color: var(--text-secondary); margin-top: 0; font-size: 13.5px;">
           重置后，系统会立即生成新的订阅 Token、同步轮换 3x-ui 节点 UUID，并<strong>同步清空当前已绑定的全部 HWID 设备记录</strong>（避免旧设备或泄露端继续占用设备名额）。<strong>旧订阅链接和旧节点配置将立刻失效</strong>，您需要在客户端中重新导入新链接。
         </p>
-        <div class="btn-group" style="justify-content: flex-end; margin-top: 18px;">
+        <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
           <button class="btn" @click="showResetModal = false">取消</button>
           <button class="btn btn-danger" :disabled="resetting" @click="onConfirmResetSub">
             {{ resetting ? '正在重置...' : '确认重置并清空设备' }}
@@ -310,10 +318,10 @@
           <h3 class="modal-title">确认解绑设备？</h3>
           <button class="btn btn-sm" @click="unbindTarget = null">取消</button>
         </div>
-        <p style="color: var(--text-secondary); margin-top: 0;">
+        <p style="color: var(--text-secondary); margin-top: 0; font-size: 13.5px;">
           确定解绑设备 <strong>{{ unbindTarget.device_model || shortHWID(unbindTarget.hwid) }}</strong> 吗？解绑后会立即释放一个设备名额，并消耗 1 次近 7 天自助解绑额度（当前剩余 {{ devicesData?.self_unbind_remaining_7d ?? 0 }} 次）。
         </p>
-        <div class="btn-group" style="justify-content: flex-end; margin-top: 18px;">
+        <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
           <button class="btn" @click="unbindTarget = null">取消</button>
           <button class="btn btn-danger" :disabled="unbinding" @click="onConfirmUnbind">
             {{ unbinding ? '解绑中...' : '确认解绑' }}

@@ -2,61 +2,66 @@
   <div>
     <div v-if="loading" class="card" style="color: var(--text-muted);">加载统计概览中...</div>
     <template v-else-if="overview">
-      <div class="grid-4" style="margin-bottom: 16px;">
-        <div class="stat-card">
-          <div class="stat-label">团队成员总数</div>
-          <div class="stat-value">{{ overview.member_count }}</div>
-          <div class="stat-sub">活跃 {{ overview.active_count }} · 停用 {{ overview.disabled_count }}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">异常状态成员</div>
-          <div class="stat-value">{{ overview.expired_count + overview.exceeded_count }}</div>
-          <div class="stat-sub">到期 {{ overview.expired_count }} · 超流 {{ overview.exceeded_count }}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">有效邀请码 / 套餐</div>
-          <div class="stat-value">{{ overview.active_invites }} / {{ overview.plan_count }}</div>
-          <div class="stat-sub">当前可用邀请码与无金额套餐</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">全员已用总流量</div>
-          <div class="stat-value">{{ formatBytes(overview.total_traffic_bytes) }}</div>
-          <div class="stat-sub">多入站自动聚合统计</div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">3x-ui 后端状态与流量同步</h3>
-            <div class="form-hint">
-              面板地址：{{ overview.xui.base_url || '尚未配置（请前往「系统设置」配置）' }}
-            </div>
-          </div>
-          <div class="btn-group">
-            <button class="btn btn-sm" :disabled="testing" @click="onTestXUI">
-              {{ testing ? '测试中...' : '测试 3x-ui 连接' }}
-            </button>
-            <button class="btn btn-primary btn-sm" :disabled="syncing" @click="onSyncNow">
-              {{ syncing ? '同步中...' : '立即同步流量与状态' }}
-            </button>
-          </div>
-        </div>
-
-        <div style="display: flex; gap: 16px; flex-wrap: wrap; align-items: center;">
-          <span class="badge" :class="overview.xui.connected ? 'badge-success' : 'badge-danger'">
-            {{ overview.xui.connected ? '3x-ui 连接正常' : '3x-ui 未连接' }}
+      <!-- 首行：全宽 3X-UI 同款状态操作条卡片 -->
+      <div class="status-bar-card">
+        <div class="status-bar-left">
+          <span class="status-pill">
+            <span class="status-pill-dot" :class="overview.xui.connected ? 'is-online' : 'is-offline'" />
+            <span>
+              {{ overview.xui.connected ? `3x-ui 运行中 · ${overview.xui.version || 'v3'}` : '3x-ui 未连接' }}
+            </span>
           </span>
-          <span v-if="overview.xui.connected" style="font-size: 13px; color: var(--text-secondary);">
-            识别 API 版本：<strong>{{ overview.xui.version }}</strong> · 入站数：<strong>{{ overview.xui.inbound_count ?? 0 }}</strong>
+          <span v-if="overview.xui.connected" class="status-bar-meta mono">
+            入站 {{ overview.xui.inbound_count ?? 0 }}
           </span>
-          <span v-else-if="overview.xui.error" style="font-size: 13px; color: var(--danger);">
+          <span v-if="overview.xui.base_url" class="status-bar-meta mono">
+            {{ overview.xui.base_url }}
+          </span>
+          <span v-else class="status-bar-meta">
+            尚未配置 3x-ui 地址（请前往系统设置）
+          </span>
+          <span v-if="!overview.xui.connected && overview.xui.error" class="status-bar-meta" style="color: var(--danger);">
             {{ overview.xui.error }}
           </span>
         </div>
 
-        <div v-if="overview.last_sync" style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 13px; color: var(--text-secondary);">
-          上次同步：{{ formatDate(overview.last_sync.completed_at) }} ·
+        <div class="status-bar-actions">
+          <button class="btn btn-outline-primary btn-sm" :disabled="syncing" @click="onSyncNow">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10" />
+              <polyline points="1 20 1 14 7 14" />
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+            </svg>
+            {{ syncing ? '同步中...' : '同步流量' }}
+          </button>
+          <button class="btn btn-sm" :disabled="probing" @click="onProbeNow">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
+            {{ probing ? '探活中...' : '立即探活' }}
+          </button>
+          <button class="btn btn-sm" :disabled="testing" @click="onTestXUI">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12.55a11 11 0 0 1 14.08 0" />
+              <path d="M1.42 9a16 16 0 0 1 21.16 0" />
+              <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+              <line x1="12" y1="20" x2="12.01" y2="20" />
+            </svg>
+            {{ testing ? '测试中...' : '测试连接' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 最近同步信息轻提示条（如有） -->
+      <div v-if="overview.last_sync" class="banner" style="padding: 8px 16px;">
+        <span class="banner-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <polyline points="12 6 12 12 16 14" />
+          </svg>
+        </span>
+        <div style="font-size: 12.5px; color: var(--text-secondary);">
+          上次流量同步：<strong>{{ formatDate(overview.last_sync.completed_at) }}</strong> ·
           同步成员 {{ overview.last_sync.synced_users }} 人 ·
           超流停用 {{ overview.last_sync.disabled_exceeded }} ·
           到期停用 {{ overview.last_sync.disabled_expired }} ·
@@ -64,13 +69,75 @@
         </div>
       </div>
 
-      <!-- 单机节点探活状态一览 -->
+      <!-- 4 列等宽指标卡片（对齐 3X-UI 系统状态 4 卡） -->
+      <div class="grid-4" style="margin-bottom: 12px;">
+        <div class="stat-card">
+          <div class="stat-label">
+            <span class="stat-label-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+              </svg>
+            </span>
+            团队成员总数
+          </div>
+          <div class="stat-value">{{ overview.member_count }}</div>
+          <div class="stat-sub">活跃 {{ overview.active_count }} · 停用 {{ overview.disabled_count }}</div>
+        </div>
+
+        <div class="stat-card">
+          <div class="stat-label">
+            <span class="stat-label-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                <line x1="12" y1="9" x2="12" y2="13" />
+                <line x1="12" y1="17" x2="12.01" y2="17" />
+              </svg>
+            </span>
+            异常状态成员
+          </div>
+          <div class="stat-value">{{ overview.expired_count + overview.exceeded_count }}</div>
+          <div class="stat-sub">到期 {{ overview.expired_count }} · 超流 {{ overview.exceeded_count }}</div>
+        </div>
+
+        <div class="stat-card">
+          <div class="stat-label">
+            <span class="stat-label-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="12 2 2 7 12 12 22 7 12 2" />
+                <polyline points="2 17 12 22 22 17" />
+                <polyline points="2 12 12 17 22 12" />
+              </svg>
+            </span>
+            有效邀请码 / 套餐
+          </div>
+          <div class="stat-value">{{ overview.active_invites }} / {{ overview.plan_count }}</div>
+          <div class="stat-sub">当前可用邀请码与无金额套餐</div>
+        </div>
+
+        <div class="stat-card">
+          <div class="stat-label">
+            <span class="stat-label-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+              </svg>
+            </span>
+            全员已用总流量
+          </div>
+          <div class="stat-value">{{ formatBytes(overview.total_traffic_bytes) }}</div>
+          <div class="stat-sub">多入站自动聚合统计</div>
+        </div>
+      </div>
+
+      <!-- 全宽节点探活状态表格卡片 -->
       <div class="card">
         <div class="card-header">
           <div>
-            <h3 class="card-title">单机节点探活状态一览</h3>
+            <h3 class="card-title">单机节点探活状态</h3>
             <div class="form-hint">
-              自动每 {{ probeData.interval_seconds || 120 }} 秒探测入站/对外覆盖入口（优先探测 Public Host:Port）
+              每 {{ probeData.interval_seconds || 120 }} 秒自动探测入站/对外覆盖入口（优先探测 Public Host:Port）
               <span v-if="probeData.last_probed_at"> · 上次探活：{{ formatTimeShort(probeData.last_probed_at) }}</span>
             </div>
           </div>
@@ -115,18 +182,24 @@
                   <span v-if="n.plan_names && n.plan_names.length > 0">{{ n.plan_names.join('、') }}</span>
                   <span v-else style="color: var(--text-muted);">未绑定套餐</span>
                 </td>
-                <td class="mono">{{ n.protocol }} / {{ n.network }}<template v-if="n.security && n.security !== 'none'"> / {{ n.security }}</template></td>
+                <td>
+                  <div style="display: flex; align-items: center; gap: 4px; flex-wrap: wrap;">
+                    <span class="badge badge-purple">{{ n.protocol }}</span>
+                    <span class="badge badge-success">{{ n.network.toUpperCase() }}</span>
+                    <span v-if="n.security && n.security !== 'none'" class="badge badge-info">{{ n.security.toUpperCase() }}</span>
+                  </div>
+                </td>
                 <td class="mono">
                   {{ n.target }}
-                  <span class="badge badge-muted" style="margin-left: 4px; font-size: 11px;">{{ n.probe_mode.toUpperCase() }}</span>
+                  <span class="badge badge-muted" style="margin-left: 4px;">{{ n.probe_mode.toUpperCase() }}</span>
                 </td>
                 <td class="mono">
                   <template v-if="n.status === 'online' || n.status === 'degraded'">{{ n.latency_ms }} ms</template>
                   <template v-else>-</template>
                 </td>
-                <td class="mono">
-                  <template v-if="n.sample_count > 0">{{ n.uptime_pct }}% ({{ n.sample_count }}次)</template>
-                  <template v-else>-</template>
+                <td>
+                  <span v-if="n.sample_count > 0" class="badge badge-purple mono">{{ n.uptime_pct }}% ({{ n.sample_count }}次)</span>
+                  <span v-else>-</span>
                 </td>
                 <td>{{ formatTimeShort(n.checked_at) }}</td>
                 <td style="max-width: 240px; word-break: break-word; color: var(--danger); font-size: 12px;">

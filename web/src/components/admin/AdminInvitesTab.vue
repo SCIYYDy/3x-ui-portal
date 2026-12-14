@@ -1,52 +1,80 @@
 <template>
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h3 class="card-title">邀请码管理</h3>
-        <div class="form-hint">支持单个自定义或批量生成随机邀请码，一键复制附带邀请码的注册链接。</div>
+  <div>
+    <!-- 顶部紧凑统计摘要卡 -->
+    <div class="summary-strip cols-3">
+      <div class="summary-item">
+        <div class="summary-label">邀请码总数</div>
+        <div class="summary-value">{{ invites.length }}</div>
       </div>
-      <button class="btn btn-primary btn-sm" @click="openCreate">生成邀请码</button>
+      <div class="summary-item">
+        <div class="summary-label">当前有效</div>
+        <div class="summary-value">{{ inviteStats.active }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">累计使用次数</div>
+        <div class="summary-value">{{ inviteStats.totalUsed }}</div>
+      </div>
     </div>
 
-    <div class="table-wrap">
-      <table class="table">
-        <thead>
-          <tr>
-            <th>邀请码</th>
-            <th>绑定套餐</th>
-            <th>已用 / 上限</th>
-            <th>过期时间</th>
-            <th>状态</th>
-            <th>备注</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="inv in invites" :key="inv.id">
-            <td class="mono"><strong>{{ inv.code }}</strong></td>
-            <td>{{ inv.plan_name || `#${inv.plan_id}` }}</td>
-            <td>{{ inv.used_count }} / {{ inv.max_uses === 0 ? '不限' : inv.max_uses }}</td>
-            <td>{{ formatDate(inv.expires_at) }}</td>
-            <td>
-              <span class="badge" :class="inv.status === 'active' ? 'badge-success' : 'badge-danger'">
-                {{ inv.status === 'active' ? '有效' : '已作废' }}
-              </span>
-            </td>
-            <td>{{ inv.note || '-' }}</td>
-            <td>
-              <div class="btn-group">
-                <button class="btn btn-sm" @click="copyInviteLink(inv.code)">复制注册链接</button>
-                <button class="btn btn-sm" @click="viewUsages(inv)">使用记录</button>
-                <button v-if="inv.status === 'active'" class="btn btn-soft-danger btn-sm" @click="onRevoke(inv)">作废</button>
-                <button class="btn btn-sm" @click="onDelete(inv)">删除</button>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="invites.length === 0">
-            <td colspan="7" style="text-align: center; color: var(--text-muted);">暂无邀请码</td>
-          </tr>
-        </tbody>
-      </table>
+    <!-- 主表格卡片 -->
+    <div class="card">
+      <div class="table-toolbar">
+        <div class="table-toolbar-left">
+          <button class="btn btn-primary" @click="openCreate">+ 生成邀请码</button>
+          <div class="search-input-wrap">
+            <span class="search-input-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </span>
+            <input v-model="keyword" class="input search-input" placeholder="搜索邀请码或备注..." />
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>邀请码</th>
+              <th>绑定套餐</th>
+              <th>已用 / 上限</th>
+              <th>过期时间</th>
+              <th>状态</th>
+              <th>备注</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="inv in filteredInvites" :key="inv.id">
+              <td class="mono"><strong>{{ inv.code }}</strong></td>
+              <td><span class="badge badge-info">{{ inv.plan_name || `#${inv.plan_id}` }}</span></td>
+              <td>
+                <span class="badge badge-purple mono">{{ inv.used_count }} / {{ inv.max_uses === 0 ? '∞' : inv.max_uses }}</span>
+              </td>
+              <td>{{ formatDate(inv.expires_at) }}</td>
+              <td>
+                <span class="badge" :class="inv.status === 'active' ? 'badge-success' : 'badge-danger'">
+                  {{ inv.status === 'active' ? '有效' : '已作废' }}
+                </span>
+              </td>
+              <td>{{ inv.note || '-' }}</td>
+              <td>
+                <div class="btn-group">
+                  <button class="btn btn-sm" @click="copyInviteLink(inv.code)">复制注册链接</button>
+                  <button class="btn btn-sm" @click="viewUsages(inv)">使用记录</button>
+                  <button v-if="inv.status === 'active'" class="btn btn-soft-danger btn-sm" @click="onRevoke(inv)">作废</button>
+                  <button class="btn btn-sm" @click="onDelete(inv)">删除</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="filteredInvites.length === 0">
+              <td colspan="7" style="text-align: center; color: var(--text-muted);">暂无邀请码</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 生成邀请码弹窗 -->
@@ -129,7 +157,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost } from '../../api/client'
 import { authState, showToast } from '../../stores/auth'
 import type { InviteCode, InviteUsage, Plan } from '../../types'
@@ -137,8 +165,27 @@ import { copyText, formatDate } from '../../utils/format'
 
 const invites = ref<InviteCode[]>([])
 const plans = ref<Plan[]>([])
+const keyword = ref('')
 const showCreate = ref(false)
 const creating = ref(false)
+
+const inviteStats = computed(() => {
+  let active = 0
+  let totalUsed = 0
+  for (const inv of invites.value) {
+    if (inv.status === 'active') active++
+    totalUsed += inv.used_count || 0
+  }
+  return { active, totalUsed }
+})
+
+const filteredInvites = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  if (!kw) return invites.value
+  return invites.value.filter(
+    (inv) => inv.code.toLowerCase().includes(kw) || (inv.note || '').toLowerCase().includes(kw),
+  )
+})
 
 const createForm = reactive({
   plan_id: 0,
