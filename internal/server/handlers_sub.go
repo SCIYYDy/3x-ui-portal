@@ -1,0 +1,100 @@
+package server
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
+	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
+)
+
+func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(chi.URLParam(r, "token"))
+	if token == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	u, err := s.store.GetUserBySubToken(r.Context(), token)
+	if errors.Is(err, store.ErrNotFound) {
+		http.Error(w, "subscription not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	now := s.nowFunc()
+	if u.Status != model.UserStatusActive {
+		http.Error(w, "subscription unavailable: "+u.Status, http.StatusForbidden)
+		return
+	}
+	if u.ExpiresAt != nil && !now.Before(*u.ExpiresAt) {
+		http.Error(w, "subscription expired", http.StatusForbidden)
+		return
+	}
+	if u.TrafficLimitBytes > 0 && u.TrafficUsedBytes >= u.TrafficLimitBytes {
+		http.Error(w, "traffic limit exceeded", http.StatusForbidden)
+		return
+	}
+
+	settings, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		http.Error(w, "settings unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	var nodes []xui.ParsedNode
+	if u.PlanID != nil {
+		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
+		if err == nil && len(plan.InboundBindings) > 0 {
+			cli, cliErr := xui.NewClient(settings.XUI)
+			if cliErr != nil {
+				http.Error(w, "3x-ui backend not configured", http.StatusServiceUnavailable)
+				return
+			}
+			inbounds, listErr := cli.ListInbounds(r.Context())
+			if listErr != nil {
+				s.logger.Error("fetch inbounds for subscription failed", "user", u.Username, "error", listErr)
+				http.Error(w, "failed to load upstream inbounds", http.StatusBadGateway)
+				return
+			}
+			inMap := make(map[int]xui.Inbound, len(inbounds))
+			for _, in := range inbounds {
+				inMap[in.ID] = in
+			}
+
+			for i := range plan.InboundBindings {
+				b := plan.InboundBindings[i]
+				in, ok := inMap[b.InboundID]
+				if !ok || !in.Enable {
+					continue
+				}
+				node := xui.ParseInboundNode(in, &b, settings.DefaultPublicHost, settings.XUI.BaseURL, u.ClientUUID, u.XUIEmail)
+				nodes = append(nodes, node)
+			}
+		}
+	}
+
+	format := sub.DetectFormat(r.URL.Query().Get("format"), r.Header.Get("User-Agent"))
+	var payload string
+	if format == sub.FormatClash {
+		payload, err = sub.GenerateClashYAML(nodes, settings.ClashRulesTemplate)
+	} else {
+		payload, err = sub.GenerateV2RayBase64(nodes)
+	}
+	if err != nil {
+		http.Error(w, "failed to render subscription", http.StatusInternalServerError)
+		return
+	}
+
+	sub.WriteSubscriptionHeaders(w, u, settings, format)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(payload))
+}

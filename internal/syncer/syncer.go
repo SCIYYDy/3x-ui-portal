@@ -1,0 +1,472 @@
+package syncer
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
+)
+
+type SyncReport struct {
+	Skipped           bool      `json:"skipped"`
+	SyncedUsers       int       `json:"synced_users"`
+	DisabledExpired   int       `json:"disabled_expired"`
+	DisabledExceeded  int       `json:"disabled_exceeded"`
+	ResetUsers        int       `json:"reset_users"`
+	Errors            []string  `json:"errors,omitempty"`
+	CompletedAt       time.Time `json:"completed_at"`
+}
+
+type Syncer struct {
+	store    *store.Store
+	interval time.Duration
+	logger   *slog.Logger
+
+	mu         sync.Mutex
+	lastReport *SyncReport
+}
+
+func New(st *store.Store, interval time.Duration, logger *slog.Logger) *Syncer {
+	if interval < 5*time.Second {
+		interval = 60 * time.Second
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Syncer{
+		store:    st,
+		interval: interval,
+		logger:   logger,
+	}
+}
+
+func (s *Syncer) LastReport() *SyncReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastReport == nil {
+		return nil
+	}
+	cp := *s.lastReport
+	return &cp
+}
+
+func (s *Syncer) Run(ctx context.Context) {
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+
+	// Initial sync shortly after startup.
+	if _, err := s.SyncOnce(ctx, time.Now().UTC()); err != nil {
+		s.logger.Warn("initial traffic sync finished with error", "error", err)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := s.SyncOnce(ctx, time.Now().UTC()); err != nil {
+				s.logger.Warn("periodic traffic sync error", "error", err)
+			}
+		}
+	}
+}
+
+func (s *Syncer) newXUIClient(ctx context.Context) (*xui.Client, model.SiteSettings, error) {
+	cfg, err := s.store.GetSiteSettings(ctx)
+	if err != nil {
+		return nil, cfg, err
+	}
+	if cfg.XUI.BaseURL == "" {
+		return nil, cfg, xui.ErrNotConfigured
+	}
+	cli, err := xui.NewClient(cfg.XUI)
+	if err != nil {
+		return nil, cfg, err
+	}
+	return cli, cfg, nil
+}
+
+// SyncOnce aggregates multi-inbound traffic from 3x-ui, enforces quota & expiry, and executes scheduled resets.
+func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	report := SyncReport{CompletedAt: now}
+
+	cli, _, err := s.newXUIClient(ctx)
+	if err != nil {
+		if err == xui.ErrNotConfigured {
+			report.Skipped = true
+			s.saveReport(report)
+			return report, nil
+		}
+		report.Errors = append(report.Errors, err.Error())
+		s.saveReport(report)
+		return report, err
+	}
+
+	inbounds, err := cli.ListInbounds(ctx)
+	if err != nil {
+		report.Errors = append(report.Errors, fmt.Sprintf("list inbounds: %v", err))
+		s.saveReport(report)
+		return report, err
+	}
+
+	inboundMap := make(map[int]xui.Inbound, len(inbounds))
+	// Map: inboundID -> email -> ClientTraffic, and global email -> ClientTraffic
+	statsByInboundEmail := make(map[int]map[string]xui.ClientTraffic, len(inbounds))
+	statsByEmail := make(map[string]xui.ClientTraffic)
+	for _, in := range inbounds {
+		inboundMap[in.ID] = in
+		em := make(map[string]xui.ClientTraffic, len(in.ClientStats))
+		for _, st := range in.ClientStats {
+			em[st.Email] = st
+			statsByEmail[st.Email] = st
+		}
+		statsByInboundEmail[in.ID] = em
+	}
+
+	plans, err := s.store.ListPlans(ctx)
+	if err != nil {
+		return report, err
+	}
+	planMap := make(map[int64]model.Plan, len(plans))
+	for _, p := range plans {
+		planMap[p.ID] = p
+	}
+
+	users, err := s.store.ListUsers(ctx)
+	if err != nil {
+		return report, err
+	}
+
+	for _, u := range users {
+		if u.PlanID == nil {
+			continue
+		}
+		plan, hasPlan := planMap[*u.PlanID]
+		if !hasPlan {
+			continue
+		}
+		report.SyncedUsers++
+
+		// 1. Check scheduled periodic reset (when not expired and not manually disabled)
+		expired := u.ExpiresAt != nil && !now.Before(*u.ExpiresAt)
+		if !expired && u.Status != model.UserStatusDisabled && u.NextResetAt != nil && !now.Before(*u.NextResetAt) {
+			resetErr := s.resetUserInbounds(ctx, cli, u, plan, inboundMap)
+			if resetErr != nil {
+				report.Errors = append(report.Errors, fmt.Sprintf("reset %s: %v", u.Username, resetErr))
+			} else {
+				nextReset := model.ComputeNextReset(now, plan.ResetCycle)
+				if err := s.store.ResetUserTrafficAndSchedule(ctx, u.ID, nextReset, model.UserStatusActive); err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("save reset %s: %v", u.Username, err))
+				} else {
+					if u.Status == model.UserStatusTrafficExceeded {
+						u.Status = model.UserStatusActive
+						if err := s.setUserEnabledInbounds(ctx, cli, u, plan, inboundMap, true); err != nil {
+							report.Errors = append(report.Errors, fmt.Sprintf("re-enable %s: %v", u.Username, err))
+						}
+					}
+					u.TrafficUpBytes = 0
+					u.TrafficDownBytes = 0
+					u.TrafficUsedBytes = 0
+					u.NextResetAt = nextReset
+					report.ResetUsers++
+					continue
+				}
+			}
+		}
+
+		// 2. Aggregate traffic across all bound inbounds
+		var totalUp, totalDown int64
+		seenEmails := make(map[string]bool)
+		for _, b := range plan.InboundBindings {
+			email := xui.ClientEmailForInbound(u.XUIEmail, b.InboundID)
+			if em, ok := statsByInboundEmail[b.InboundID]; ok {
+				if tr, found := em[email]; found {
+					totalUp += tr.Up
+					totalDown += tr.Down
+					seenEmails[email] = true
+					continue
+				}
+			}
+			if tr, found := statsByEmail[email]; found && !seenEmails[email] {
+				totalUp += tr.Up
+				totalDown += tr.Down
+				seenEmails[email] = true
+			}
+		}
+		// Fallback: also count plain u.XUIEmail if no per-inbound stats matched
+		if len(seenEmails) == 0 {
+			if tr, found := statsByEmail[u.XUIEmail]; found {
+				totalUp += tr.Up
+				totalDown += tr.Down
+			}
+		}
+
+		if err := s.store.UpdateUserTraffic(ctx, u.ID, totalUp, totalDown); err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("update traffic %s: %v", u.Username, err))
+		}
+		totalUsed := totalUp + totalDown
+
+		// 3. Enforce expiry
+		if expired {
+			if u.Status != model.UserStatusExpired {
+				if err := s.setUserEnabledInbounds(ctx, cli, u, plan, inboundMap, false); err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("disable expired %s: %v", u.Username, err))
+				}
+				if err := s.store.UpdateUserStatus(ctx, u.ID, model.UserStatusExpired); err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("mark expired %s: %v", u.Username, err))
+				} else {
+					report.DisabledExpired++
+				}
+			}
+			continue
+		}
+
+		// 4. Enforce traffic quota
+		if u.TrafficLimitBytes > 0 && totalUsed >= u.TrafficLimitBytes {
+			if u.Status != model.UserStatusTrafficExceeded && u.Status != model.UserStatusDisabled {
+				if err := s.setUserEnabledInbounds(ctx, cli, u, plan, inboundMap, false); err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("disable exceeded %s: %v", u.Username, err))
+				}
+				if err := s.store.UpdateUserStatus(ctx, u.ID, model.UserStatusTrafficExceeded); err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("mark exceeded %s: %v", u.Username, err))
+				} else {
+					report.DisabledExceeded++
+				}
+			}
+		}
+	}
+
+	s.saveReport(report)
+	return report, nil
+}
+
+func (s *Syncer) saveReport(r SyncReport) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := r
+	s.lastReport = &cp
+}
+
+func buildClientSpec(u model.User, b model.PlanInboundBinding, in xui.Inbound, enable bool) xui.ClientSpec {
+	var expMs int64
+	if u.ExpiresAt != nil {
+		expMs = u.ExpiresAt.UnixMilli()
+	}
+	return xui.ClientSpec{
+		InboundID:  b.InboundID,
+		UUID:       u.ClientUUID,
+		Password:   u.ClientUUID,
+		Email:      xui.ClientEmailForInbound(u.XUIEmail, b.InboundID),
+		Enable:     enable,
+		LimitIP:    u.DeviceLimit,
+		TotalGB:    u.TrafficLimitBytes,
+		ExpiryTime: expMs,
+		Flow:       b.Flow,
+		SubID:      u.SubToken,
+		Protocol:   in.Protocol,
+	}
+}
+
+func (s *Syncer) fetchInboundMap(ctx context.Context, cli *xui.Client) (map[int]xui.Inbound, error) {
+	list, err := cli.ListInbounds(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[int]xui.Inbound, len(list))
+	for _, in := range list {
+		m[in.ID] = in
+	}
+	return m, nil
+}
+
+// ProvisionUser adds the user's client across all inbounds bound to the plan.
+// If any inbound fails, previously added inbounds in this batch are rolled back.
+func (s *Syncer) ProvisionUser(ctx context.Context, u model.User, plan model.Plan) error {
+	if len(plan.InboundBindings) == 0 {
+		return nil
+	}
+	cli, _, err := s.newXUIClient(ctx)
+	if err != nil {
+		return err
+	}
+	inMap, err := s.fetchInboundMap(ctx, cli)
+	if err != nil {
+		return err
+	}
+
+	var created []xui.ClientSpec
+	for _, b := range plan.InboundBindings {
+		in := inMap[b.InboundID]
+		spec := buildClientSpec(u, b, in, u.Status == model.UserStatusActive)
+		if err := cli.AddClient(ctx, spec); err != nil {
+			// Best-effort rollback of already provisioned inbounds
+			for _, prev := range created {
+				_ = cli.DeleteClient(ctx, prev.InboundID, prev.Email, prev.ClientKey())
+			}
+			return fmt.Errorf("provision inbound %d: %w", b.InboundID, err)
+		}
+		created = append(created, spec)
+	}
+	return nil
+}
+
+// RotateUserUUID updates all bound inbound clients with the user's new ClientUUID & SubToken.
+func (s *Syncer) RotateUserUUID(ctx context.Context, u model.User, oldUUID string, plan model.Plan) error {
+	if len(plan.InboundBindings) == 0 {
+		return nil
+	}
+	cli, _, err := s.newXUIClient(ctx)
+	if err != nil {
+		if err == xui.ErrNotConfigured {
+			return nil
+		}
+		return err
+	}
+	inMap, err := s.fetchInboundMap(ctx, cli)
+	if err != nil {
+		return err
+	}
+	enabled := u.Status == model.UserStatusActive
+	for _, b := range plan.InboundBindings {
+		in := inMap[b.InboundID]
+		spec := buildClientSpec(u, b, in, enabled)
+		oldKey := oldUUID
+		if in.Protocol == "shadowsocks" {
+			oldKey = spec.Email
+		}
+		if err := cli.UpdateClient(ctx, oldKey, spec); err != nil {
+			return fmt.Errorf("update inbound %d: %w", b.InboundID, err)
+		}
+	}
+	return nil
+}
+
+// SyncUserPlanChange reconciles a user's 3x-ui clients when their plan/status/quota changes.
+func (s *Syncer) SyncUserPlanChange(ctx context.Context, u model.User, oldPlan, newPlan *model.Plan) error {
+	cli, _, err := s.newXUIClient(ctx)
+	if err != nil {
+		if err == xui.ErrNotConfigured {
+			return nil
+		}
+		return err
+	}
+	inMap, err := s.fetchInboundMap(ctx, cli)
+	if err != nil {
+		return err
+	}
+
+	oldBindings := make(map[int]model.PlanInboundBinding)
+	if oldPlan != nil {
+		for _, b := range oldPlan.InboundBindings {
+			oldBindings[b.InboundID] = b
+		}
+	}
+	newBindings := make(map[int]model.PlanInboundBinding)
+	if newPlan != nil {
+		for _, b := range newPlan.InboundBindings {
+			newBindings[b.InboundID] = b
+		}
+	}
+
+	// Remove inbounds that are no longer in newPlan
+	for id, b := range oldBindings {
+		if _, keep := newBindings[id]; !keep {
+			in := inMap[id]
+			spec := buildClientSpec(u, b, in, false)
+			_ = cli.DeleteClient(ctx, id, spec.Email, spec.ClientKey())
+		}
+	}
+
+	enabled := u.Status == model.UserStatusActive
+	if newPlan != nil {
+		for _, b := range newPlan.InboundBindings {
+			in := inMap[b.InboundID]
+			spec := buildClientSpec(u, b, in, enabled)
+			if _, existed := oldBindings[b.InboundID]; existed {
+				if err := cli.UpdateClient(ctx, spec.ClientKey(), spec); err != nil {
+					// Fallback: if client did not exist yet, try add
+					if addErr := cli.AddClient(ctx, spec); addErr != nil {
+						return fmt.Errorf("sync inbound %d: %w", b.InboundID, err)
+					}
+				}
+			} else {
+				if err := cli.AddClient(ctx, spec); err != nil {
+					return fmt.Errorf("add inbound %d: %w", b.InboundID, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// ResetUserTrafficNow resets the user's traffic in 3x-ui across all bound inbounds.
+func (s *Syncer) ResetUserTrafficNow(ctx context.Context, u model.User, plan model.Plan) error {
+	if len(plan.InboundBindings) == 0 {
+		return nil
+	}
+	cli, _, err := s.newXUIClient(ctx)
+	if err != nil {
+		if err == xui.ErrNotConfigured {
+			return nil
+		}
+		return err
+	}
+	inMap, err := s.fetchInboundMap(ctx, cli)
+	if err != nil {
+		return err
+	}
+	return s.resetUserInbounds(ctx, cli, u, plan, inMap)
+}
+
+// DeleteUserClients removes a user's clients from 3x-ui.
+func (s *Syncer) DeleteUserClients(ctx context.Context, u model.User, plan *model.Plan) error {
+	if plan == nil || len(plan.InboundBindings) == 0 {
+		return nil
+	}
+	cli, _, err := s.newXUIClient(ctx)
+	if err != nil {
+		if err == xui.ErrNotConfigured {
+			return nil
+		}
+		return err
+	}
+	inMap, err := s.fetchInboundMap(ctx, cli)
+	if err != nil {
+		return err
+	}
+	for _, b := range plan.InboundBindings {
+		in := inMap[b.InboundID]
+		spec := buildClientSpec(u, b, in, false)
+		_ = cli.DeleteClient(ctx, b.InboundID, spec.Email, spec.ClientKey())
+	}
+	return nil
+}
+
+func (s *Syncer) setUserEnabledInbounds(ctx context.Context, cli *xui.Client, u model.User, plan model.Plan, inMap map[int]xui.Inbound, enable bool) error {
+	for _, b := range plan.InboundBindings {
+		in := inMap[b.InboundID]
+		spec := buildClientSpec(u, b, in, enable)
+		if err := cli.UpdateClient(ctx, spec.ClientKey(), spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Syncer) resetUserInbounds(ctx context.Context, cli *xui.Client, u model.User, plan model.Plan, inMap map[int]xui.Inbound) error {
+	for _, b := range plan.InboundBindings {
+		email := xui.ClientEmailForInbound(u.XUIEmail, b.InboundID)
+		if err := cli.ResetClientTraffic(ctx, b.InboundID, email); err != nil {
+			return err
+		}
+	}
+	return nil
+}

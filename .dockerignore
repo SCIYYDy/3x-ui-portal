@@ -1,0 +1,15 @@
+.git
+.github
+bin/
+dist/
+data/
+downloads/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+web/node_modules/
+web/dist/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
