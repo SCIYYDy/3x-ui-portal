@@ -63,26 +63,133 @@
           周期重置 {{ overview.last_sync.reset_users }}
         </div>
       </div>
+
+      <!-- 单机节点探活状态一览 -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">单机节点探活状态一览</h3>
+            <div class="form-hint">
+              自动每 {{ probeData.interval_seconds || 120 }} 秒探测入站/对外覆盖入口（优先探测 Public Host:Port）
+              <span v-if="probeData.last_probed_at"> · 上次探活：{{ formatTimeShort(probeData.last_probed_at) }}</span>
+            </div>
+          </div>
+          <div class="btn-group">
+            <span class="badge badge-success">在线 {{ probeSummary.online }}</span>
+            <span v-if="probeSummary.degraded > 0" class="badge badge-warning">高延迟 {{ probeSummary.degraded }}</span>
+            <span v-if="probeSummary.offline > 0" class="badge badge-danger">离线 {{ probeSummary.offline }}</span>
+            <button class="btn btn-primary btn-sm" :disabled="probing" @click="onProbeNow">
+              {{ probing ? '探活中...' : '立即探活' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="probeData.nodes.length === 0" style="color: var(--text-muted); font-size: 13px;">
+          暂无可探活节点。配置 3x-ui 并绑定套餐入站后，点击「立即探活」即可查看各入口连通性。
+        </div>
+        <div v-else class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>节点名称</th>
+                <th>关联套餐</th>
+                <th>协议 / 传输</th>
+                <th>探活目标</th>
+                <th>延迟</th>
+                <th>近 10 次可用率</th>
+                <th>最近检测</th>
+                <th>错误信息</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="n in probeData.nodes" :key="`${n.inbound_id}-${n.target}`">
+                <td>
+                  <div style="display: flex; align-items: center; gap: 6px; white-space: nowrap;">
+                    <span class="status-dot" :class="`status-dot-${n.status}`" />
+                    <span class="badge" :class="probeBadgeClass(n.status)">{{ probeStatusLabel(n.status) }}</span>
+                  </div>
+                </td>
+                <td><strong>{{ n.name }}</strong></td>
+                <td>
+                  <span v-if="n.plan_names && n.plan_names.length > 0">{{ n.plan_names.join('、') }}</span>
+                  <span v-else style="color: var(--text-muted);">未绑定套餐</span>
+                </td>
+                <td class="mono">{{ n.protocol }} / {{ n.network }}<template v-if="n.security && n.security !== 'none'"> / {{ n.security }}</template></td>
+                <td class="mono">
+                  {{ n.target }}
+                  <span class="badge badge-muted" style="margin-left: 4px; font-size: 11px;">{{ n.probe_mode.toUpperCase() }}</span>
+                </td>
+                <td class="mono">
+                  <template v-if="n.status === 'online' || n.status === 'degraded'">{{ n.latency_ms }} ms</template>
+                  <template v-else>-</template>
+                </td>
+                <td class="mono">
+                  <template v-if="n.sample_count > 0">{{ n.uptime_pct }}% ({{ n.sample_count }}次)</template>
+                  <template v-else>-</template>
+                </td>
+                <td>{{ formatTimeShort(n.checked_at) }}</td>
+                <td style="max-width: 240px; word-break: break-word; color: var(--danger); font-size: 12px;">
+                  {{ n.error || '-' }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiGet, apiPost } from '../../api/client'
 import { showToast } from '../../stores/auth'
-import type { AdminOverview, SyncReport } from '../../types'
-import { formatBytes, formatDate } from '../../utils/format'
+import type { AdminNodesStatusResponse, AdminOverview, SyncReport } from '../../types'
+import { formatBytes, formatDate, formatTimeShort, probeStatusLabel } from '../../utils/format'
 
 const loading = ref(true)
 const testing = ref(false)
 const syncing = ref(false)
+const probing = ref(false)
 const overview = ref<AdminOverview | null>(null)
+
+const probeData = reactive<AdminNodesStatusResponse>({
+  nodes: [],
+  last_probed_at: null,
+  interval_seconds: 120,
+})
+
+const probeSummary = computed(() => {
+  let online = 0
+  let degraded = 0
+  let offline = 0
+  for (const n of probeData.nodes) {
+    if (n.status === 'online') online++
+    else if (n.status === 'degraded') degraded++
+    else if (n.status === 'offline') offline++
+  }
+  return { online, degraded, offline }
+})
+
+function probeBadgeClass(st: string) {
+  if (st === 'online') return 'badge-success'
+  if (st === 'degraded') return 'badge-warning'
+  if (st === 'offline') return 'badge-danger'
+  return 'badge-muted'
+}
 
 async function load() {
   loading.value = true
   try {
-    overview.value = await apiGet<AdminOverview>('/api/admin/overview')
+    const [ov, ps] = await Promise.all([
+      apiGet<AdminOverview>('/api/admin/overview'),
+      apiGet<AdminNodesStatusResponse>('/api/admin/nodes/status'),
+    ])
+    overview.value = ov
+    probeData.nodes = ps.nodes || []
+    probeData.last_probed_at = ps.last_probed_at || null
+    probeData.interval_seconds = ps.interval_seconds || 120
   } catch (err: any) {
     showToast(err?.message || '加载概览失败', 'error')
   } finally {
@@ -117,6 +224,21 @@ async function onSyncNow() {
     showToast(err?.message || '同步失败', 'error')
   } finally {
     syncing.value = false
+  }
+}
+
+async function onProbeNow() {
+  probing.value = true
+  try {
+    const res = await apiPost<AdminNodesStatusResponse>('/api/admin/nodes/probe')
+    probeData.nodes = res.nodes || []
+    probeData.last_probed_at = res.last_probed_at || null
+    probeData.interval_seconds = res.interval_seconds || 120
+    showToast(`探活完成：共检测 ${probeData.nodes.length} 个节点`)
+  } catch (err: any) {
+    showToast(err?.message || '探活失败', 'error')
+  } finally {
+    probing.value = false
   }
 }
 

@@ -65,6 +65,31 @@
             <input v-model="form.xui.insecure_skip_verify" type="checkbox" />
             跳过 3x-ui 自签 HTTPS 证书校验（insecure_skip_verify）
           </label>
+
+          <div style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);">
+            <h4 style="margin: 0 0 12px;">HWID 设备管控与节点探活</h4>
+            <div class="form-group">
+              <label class="form-label">HWID 设备校验模式</label>
+              <select v-model="form.hwid_enforce_mode" class="select">
+                <option value="off">关闭（不拦截，不强制校验）</option>
+                <option value="track">兼容记录（带 X-HWID 时按上限校验，老客户端放行）</option>
+                <option value="strict">严格强制（必须携带 X-HWID，未携带返回 403）</option>
+              </select>
+              <div class="form-hint">解决套 Cloudflare 或同公司 Wi-Fi 出口 IP 相同导致的设备计数不准问题。</div>
+            </div>
+            <div class="grid-2" style="gap: 10px;">
+              <div class="form-group">
+                <label class="form-label">成员每 7 天自助解绑上限</label>
+                <input v-model.number="form.self_unbind_weekly_limit" type="number" min="0" class="input" />
+                <div class="form-hint">默认 2 次；设为 0 则关闭成员自助解绑，仅管理员可操作。</div>
+              </div>
+              <div class="form-group">
+                <label class="form-label">单机节点探活间隔（秒）</label>
+                <input v-model.number="form.probe_interval_seconds" type="number" min="10" class="input" />
+                <div class="form-hint">默认 120 秒（最低 10 秒），下轮周期自动生效。</div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div>
@@ -156,6 +181,9 @@ const form = reactive<SiteSettings>({
   sub_update_interval: 24,
   default_public_host: '',
   clash_rules_template: '',
+  hwid_enforce_mode: 'track',
+  self_unbind_weekly_limit: 2,
+  probe_interval_seconds: 120,
   xui: {
     base_url: '',
     auth_mode: 'session',

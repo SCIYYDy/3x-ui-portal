@@ -8,6 +8,8 @@ export interface XUIConfig {
   api_version: 'auto' | 'v3' | 'v2'
 }
 
+export type HWIDEnforceMode = 'off' | 'track' | 'strict'
+
 export interface SiteSettings {
   site_name: string
   announcement: string
@@ -16,6 +18,9 @@ export interface SiteSettings {
   sub_update_interval: number
   default_public_host: string
   clash_rules_template: string
+  hwid_enforce_mode: HWIDEnforceMode
+  self_unbind_weekly_limit: number
+  probe_interval_seconds: number
   xui: XUIConfig
 }
 
@@ -59,6 +64,7 @@ export interface User {
   traffic_up_bytes: number
   traffic_down_bytes: number
   device_limit: number
+  device_count: number
   expires_at: string | null
   next_reset_at: string | null
   created_at: string
@@ -168,4 +174,85 @@ export interface AdminOverview {
     error?: string
   }
   last_sync: SyncReport | null
+}
+
+export interface UserDevice {
+  id: number
+  user_id: number
+  hwid: string
+  device_model: string
+  device_os: string
+  os_version: string
+  app_version: string
+  user_agent: string
+  first_seen_at: string
+  last_seen_at: string
+  last_ip: string
+}
+
+export interface DeviceUnbindLog {
+  id: number
+  user_id: number
+  hwid: string
+  device_model: string
+  actor: 'member' | 'admin'
+  created_at: string
+}
+
+export interface MemberDevicesResponse {
+  devices: UserDevice[]
+  device_limit: number
+  hwid_enforce_mode: HWIDEnforceMode
+  self_unbind_weekly_limit: number
+  self_unbind_used_7d: number
+  self_unbind_remaining_7d: number
+}
+
+export interface AdminUserDevicesResponse {
+  user: User
+  devices: UserDevice[]
+  unbind_logs: DeviceUnbindLog[]
+  device_limit: number
+}
+
+export type ProbeStatus = 'online' | 'degraded' | 'offline' | 'unknown'
+
+export interface MemberNodeStatus {
+  inbound_id: number
+  name: string
+  protocol: string
+  network: string
+  security: string
+  status: ProbeStatus
+  latency_ms: number
+  uptime_pct: number
+  checked_at: string | null
+}
+
+export interface MemberNodesStatusResponse {
+  nodes: MemberNodeStatus[]
+  last_probed_at: string | null
+}
+
+export interface AdminNodeStatus {
+  inbound_id: number
+  name: string
+  plan_names?: string[]
+  protocol: string
+  network: string
+  security: string
+  target: string
+  probe_mode: 'tcp' | 'tls'
+  status: ProbeStatus
+  latency_ms: number
+  uptime_pct: number
+  sample_count: number
+  error?: string
+  checked_at: string | null
+}
+
+export interface AdminNodesStatusResponse {
+  nodes: AdminNodeStatus[]
+  last_probed_at: string | null
+  interval_seconds: number
 }
