@@ -39,10 +39,13 @@ func (s *Store) SetRawSetting(ctx context.Context, key, val string) error {
 
 func DefaultSiteSettings() model.SiteSettings {
 	return model.SiteSettings{
-		SiteName:          "3x-ui 团队门户",
-		Announcement:      "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
-		SubTitle:          "团队节点订阅",
-		SubUpdateInterval: 24,
+		SiteName:              "3x-ui 团队门户",
+		Announcement:          "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
+		SubTitle:              "团队节点订阅",
+		SubUpdateInterval:     24,
+		HWIDEnforceMode:       model.HWIDModeTrack,
+		SelfUnbindWeeklyLimit: 2,
+		ProbeIntervalSeconds:  120,
 		XUI: model.XUIConfig{
 			AuthMode:   model.XUIAuthSession,
 			APIVersion: model.XUIAPIVersionAuto,
@@ -50,40 +53,10 @@ func DefaultSiteSettings() model.SiteSettings {
 	}
 }
 
-func (s *Store) GetSiteSettings(ctx context.Context) (model.SiteSettings, error) {
+func normalizeSiteSettings(cfg *model.SiteSettings) {
 	def := DefaultSiteSettings()
-	raw, ok, err := s.GetRawSetting(ctx, settingKeySiteSettings)
-	if err != nil {
-		return def, err
-	}
-	if !ok || raw == "" {
-		return def, nil
-	}
-	var out model.SiteSettings
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		return def, err
-	}
-	if out.SiteName == "" {
-		out.SiteName = def.SiteName
-	}
-	if out.SubTitle == "" {
-		out.SubTitle = out.SiteName
-	}
-	if out.SubUpdateInterval <= 0 {
-		out.SubUpdateInterval = 24
-	}
-	if out.XUI.AuthMode == "" {
-		out.XUI.AuthMode = model.XUIAuthSession
-	}
-	if out.XUI.APIVersion == "" {
-		out.XUI.APIVersion = model.XUIAPIVersionAuto
-	}
-	return out, nil
-}
-
-func (s *Store) SaveSiteSettings(ctx context.Context, cfg model.SiteSettings) error {
 	if cfg.SiteName == "" {
-		cfg.SiteName = "3x-ui 团队门户"
+		cfg.SiteName = def.SiteName
 	}
 	if cfg.SubTitle == "" {
 		cfg.SubTitle = cfg.SiteName
@@ -91,12 +64,47 @@ func (s *Store) SaveSiteSettings(ctx context.Context, cfg model.SiteSettings) er
 	if cfg.SubUpdateInterval <= 0 {
 		cfg.SubUpdateInterval = 24
 	}
+	switch cfg.HWIDEnforceMode {
+	case model.HWIDModeOff, model.HWIDModeTrack, model.HWIDModeStrict:
+	default:
+		cfg.HWIDEnforceMode = model.HWIDModeTrack
+	}
+	if cfg.SelfUnbindWeeklyLimit < 0 {
+		cfg.SelfUnbindWeeklyLimit = 0
+	}
+	if cfg.ProbeIntervalSeconds <= 0 {
+		cfg.ProbeIntervalSeconds = 120
+	} else if cfg.ProbeIntervalSeconds < 10 {
+		cfg.ProbeIntervalSeconds = 10
+	}
 	if cfg.XUI.AuthMode == "" {
 		cfg.XUI.AuthMode = model.XUIAuthSession
 	}
 	if cfg.XUI.APIVersion == "" {
 		cfg.XUI.APIVersion = model.XUIAPIVersionAuto
 	}
+}
+
+func (s *Store) GetSiteSettings(ctx context.Context) (model.SiteSettings, error) {
+	// Pre-populate defaults so Stage 1 JSON without new Stage 2 keys preserves Stage 2 defaults
+	// (e.g., SelfUnbindWeeklyLimit = 2 while explicit 0 in JSON still overrides to 0).
+	out := DefaultSiteSettings()
+	raw, ok, err := s.GetRawSetting(ctx, settingKeySiteSettings)
+	if err != nil {
+		return out, err
+	}
+	if !ok || raw == "" {
+		return out, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return DefaultSiteSettings(), err
+	}
+	normalizeSiteSettings(&out)
+	return out, nil
+}
+
+func (s *Store) SaveSiteSettings(ctx context.Context, cfg model.SiteSettings) error {
+	normalizeSiteSettings(&cfg)
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return err

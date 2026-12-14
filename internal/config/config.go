@@ -17,8 +17,10 @@ type Config struct {
 	JWTSecret     string
 	AdminUser     string
 	AdminPass     string
-	SyncInterval  time.Duration
-	PublicBaseURL string
+	SyncInterval       time.Duration
+	ProbeInterval      time.Duration
+	ProbeIntervalSet   bool
+	PublicBaseURL      string
 	CookieSecure  bool
 	TrustProxy    bool
 
@@ -42,6 +44,12 @@ func Load() Config {
 		syncSec = 5
 	}
 
+	probeEnvRaw := strings.TrimSpace(os.Getenv("PORTAL_PROBE_INTERVAL"))
+	probeSec := getEnvInt("PORTAL_PROBE_INTERVAL", 120)
+	if probeSec < 10 {
+		probeSec = 10
+	}
+
 	return Config{
 		ListenAddr:            getEnv("PORTAL_LISTEN", ":8080"),
 		DataDir:               dataDir,
@@ -51,6 +59,8 @@ func Load() Config {
 		AdminUser:             strings.TrimSpace(os.Getenv("PORTAL_ADMIN_USER")),
 		AdminPass:             os.Getenv("PORTAL_ADMIN_PASS"),
 		SyncInterval:          time.Duration(syncSec) * time.Second,
+		ProbeInterval:         time.Duration(probeSec) * time.Second,
+		ProbeIntervalSet:      probeEnvRaw != "",
 		PublicBaseURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_PUBLIC_BASE_URL")), "/"),
 		CookieSecure:          getEnvBool("PORTAL_COOKIE_SECURE", false),
 		TrustProxy:            getEnvBool("PORTAL_TRUST_PROXY", true),

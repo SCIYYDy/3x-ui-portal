@@ -210,7 +210,8 @@ const userSelectCols = `
 	u.id, u.username, u.password_hash, u.role, u.status, u.plan_id, COALESCE(p.name, ''),
 	u.sub_token, u.client_uuid, u.xui_email,
 	u.traffic_limit_bytes, u.traffic_used_bytes, u.traffic_up_bytes, u.traffic_down_bytes,
-	u.device_limit, u.devices_json, u.expires_at, u.next_reset_at, u.created_at, u.updated_at
+	u.device_limit, COALESCE((SELECT COUNT(*) FROM user_devices ud WHERE ud.user_id = u.id), 0),
+	u.devices_json, u.expires_at, u.next_reset_at, u.created_at, u.updated_at
 `
 
 func (s *Store) GetUserByID(ctx context.Context, id int64) (model.User, error) {
@@ -357,7 +358,7 @@ func scanUser(r rowScanner) (model.User, error) {
 		&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status, &planID, &u.PlanName,
 		&u.SubToken, &u.ClientUUID, &u.XUIEmail,
 		&u.TrafficLimitBytes, &u.TrafficUsedBytes, &u.TrafficUpBytes, &u.TrafficDownBytes,
-		&u.DeviceLimit, &devJSON, &exp, &nextReset, &createdRaw, &updatedRaw,
+		&u.DeviceLimit, &u.DeviceCount, &devJSON, &exp, &nextReset, &createdRaw, &updatedRaw,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.User{}, ErrNotFound

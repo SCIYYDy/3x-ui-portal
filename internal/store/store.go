@@ -13,13 +13,16 @@ import (
 )
 
 var (
-	ErrNotFound         = errors.New("record not found")
-	ErrConflict         = errors.New("record already exists")
-	ErrInviteInvalid    = errors.New("invite code not found")
-	ErrInviteRevoked    = errors.New("invite code revoked")
-	ErrInviteExpired    = errors.New("invite code expired")
-	ErrInviteExhausted  = errors.New("invite code usage limit reached")
-	ErrUsernameExists   = errors.New("username already exists")
+	ErrNotFound               = errors.New("record not found")
+	ErrConflict               = errors.New("record already exists")
+	ErrInviteInvalid          = errors.New("invite code not found")
+	ErrInviteRevoked          = errors.New("invite code revoked")
+	ErrInviteExpired          = errors.New("invite code expired")
+	ErrInviteExhausted        = errors.New("invite code usage limit reached")
+	ErrUsernameExists         = errors.New("username already exists")
+	ErrDeviceLimitReached     = errors.New("device limit reached")
+	ErrSelfUnbindDisabled     = errors.New("self unbind disabled")
+	ErrSelfUnbindLimitReached = errors.New("self unbind weekly limit reached")
 )
 
 type Store struct {
@@ -169,6 +172,34 @@ CREATE TABLE IF NOT EXISTS downloads (
 	created_at DATETIME NOT NULL,
 	updated_at DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS user_devices (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	hwid TEXT NOT NULL,
+	device_model TEXT NOT NULL DEFAULT '',
+	device_os TEXT NOT NULL DEFAULT '',
+	os_version TEXT NOT NULL DEFAULT '',
+	app_version TEXT NOT NULL DEFAULT '',
+	user_agent TEXT NOT NULL DEFAULT '',
+	first_seen_at DATETIME NOT NULL,
+	last_seen_at DATETIME NOT NULL,
+	last_ip TEXT NOT NULL DEFAULT '',
+	UNIQUE(user_id, hwid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_devices_user_id ON user_devices(user_id);
+
+CREATE TABLE IF NOT EXISTS device_unbind_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	hwid TEXT NOT NULL,
+	device_model TEXT NOT NULL DEFAULT '',
+	actor TEXT NOT NULL,
+	created_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_unbind_logs_user_created ON device_unbind_logs(user_id, actor, created_at);
 `
 	_, err := s.db.ExecContext(ctx, schema)
 	return err
