@@ -50,6 +50,59 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// HWID hardware device enforcement & tracking
+	hwid := truncateHeader(r.Header.Get("X-HWID"), 128)
+	switch settings.HWIDEnforceMode {
+	case model.HWIDModeStrict:
+		if hwid == "" {
+			http.Error(w, "当前站点要求使用支持设备标识（HWID）的客户端，请更换推荐客户端", http.StatusForbidden)
+			return
+		}
+		if _, _, bindErr := s.store.TouchOrBindDevice(r.Context(), store.TouchDeviceParams{
+			UserID:      u.ID,
+			HWID:        hwid,
+			DeviceModel: truncateHeader(r.Header.Get("X-Device-Model"), 128),
+			DeviceOS:    truncateHeader(r.Header.Get("X-Device-OS"), 64),
+			OSVersion:   truncateHeader(r.Header.Get("X-Ver-OS"), 64),
+			AppVersion:  truncateHeader(r.Header.Get("X-App-Version"), 64),
+			UserAgent:   truncateHeader(r.Header.Get("User-Agent"), 512),
+			LastIP:      s.clientIP(r),
+			DeviceLimit: u.DeviceLimit,
+			Now:         now,
+		}); errors.Is(bindErr, store.ErrDeviceLimitReached) {
+			http.Error(w, "已达设备上限，请登录门户解绑旧设备", http.StatusForbidden)
+			return
+		} else if bindErr != nil {
+			s.logger.Error("touch/bind hwid device failed", "user", u.Username, "error", bindErr)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	case model.HWIDModeTrack, "":
+		if hwid != "" {
+			if _, _, bindErr := s.store.TouchOrBindDevice(r.Context(), store.TouchDeviceParams{
+				UserID:      u.ID,
+				HWID:        hwid,
+				DeviceModel: truncateHeader(r.Header.Get("X-Device-Model"), 128),
+				DeviceOS:    truncateHeader(r.Header.Get("X-Device-OS"), 64),
+				OSVersion:   truncateHeader(r.Header.Get("X-Ver-OS"), 64),
+				AppVersion:  truncateHeader(r.Header.Get("X-App-Version"), 64),
+				UserAgent:   truncateHeader(r.Header.Get("User-Agent"), 512),
+				LastIP:      s.clientIP(r),
+				DeviceLimit: u.DeviceLimit,
+				Now:         now,
+			}); errors.Is(bindErr, store.ErrDeviceLimitReached) {
+				http.Error(w, "已达设备上限，请登录门户解绑旧设备", http.StatusForbidden)
+				return
+			} else if bindErr != nil {
+				s.logger.Error("touch/bind hwid device failed", "user", u.Username, "error", bindErr)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+		}
+	case model.HWIDModeOff:
+		// Enforcement disabled; allow all requests without blocking.
+	}
+
 	var nodes []xui.ParsedNode
 	if u.PlanID != nil {
 		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
@@ -97,4 +150,12 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	sub.WriteSubscriptionHeaders(w, u, settings, format)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(payload))
+}
+
+func truncateHeader(raw string, maxLen int) string {
+	s := strings.TrimSpace(raw)
+	if maxLen > 0 && len(s) > maxLen {
+		return s[:maxLen]
+	}
+	return s
 }

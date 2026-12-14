@@ -87,6 +87,51 @@ export function resetCycleLabel(c: string): string {
   }
 }
 
+export function hwidModeLabel(mode: string): string {
+  switch (mode) {
+    case 'off':
+      return '已关闭'
+    case 'track':
+      return '兼容记录'
+    case 'strict':
+      return '严格强制'
+    default:
+      return mode
+  }
+}
+
+export function probeStatusLabel(status: string): string {
+  switch (status) {
+    case 'online':
+      return '在线'
+    case 'degraded':
+      return '高延迟'
+    case 'offline':
+      return '离线'
+    default:
+      return '待检测'
+  }
+}
+
+export function formatTimeShort(iso: string | null | undefined): string {
+  if (!iso) return '尚未检测'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '-'
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+export function shortHWID(hwid: string): string {
+  if (!hwid) return '-'
+  if (hwid.length <= 16) return hwid
+  return `${hwid.slice(0, 8)}…${hwid.slice(-6)}`
+}
+
 export function renderSafeMarkdown(md: string): string {
   const rawHtml = marked.parse(md || '', { async: false }) as string
   return DOMPurify.sanitize(rawHtml, {

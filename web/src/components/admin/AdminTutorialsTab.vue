@@ -1,43 +1,80 @@
 <template>
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h3 class="card-title">教程管理</h3>
-        <div class="form-hint">支持 Markdown 编辑与实时安全预览，系统首次启动已内置各平台中文教程。</div>
+  <div>
+    <!-- 顶部紧凑统计摘要卡 -->
+    <div class="summary-strip cols-3">
+      <div class="summary-item">
+        <div class="summary-label">教程总数</div>
+        <div class="summary-value">{{ tutorials.length }}</div>
       </div>
-      <button class="btn btn-primary btn-sm" @click="openCreate">新建教程</button>
+      <div class="summary-item">
+        <div class="summary-label">已发布</div>
+        <div class="summary-value">{{ tutorialStats.published }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">草稿</div>
+        <div class="summary-value">{{ tutorialStats.draft }}</div>
+      </div>
     </div>
 
-    <div class="table-wrap">
-      <table class="table">
-        <thead>
-          <tr>
-            <th>排序</th>
-            <th>标题</th>
-            <th>平台分类</th>
-            <th>状态</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="t in tutorials" :key="t.id">
-            <td class="mono">{{ t.sort_order }}</td>
-            <td><strong>{{ t.title }}</strong></td>
-            <td><span class="badge badge-info">{{ platformLabel(t.platform) }}</span></td>
-            <td>
-              <span class="badge" :class="t.published ? 'badge-success' : 'badge-muted'">
-                {{ t.published ? '已发布' : '草稿' }}
-              </span>
-            </td>
-            <td>
-              <div class="btn-group">
-                <button class="btn btn-sm" @click="openEdit(t)">编辑</button>
-                <button class="btn btn-soft-danger btn-sm" @click="onDelete(t)">删除</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+    <!-- 主表格卡片 -->
+    <div class="card">
+      <div class="table-toolbar">
+        <div class="table-toolbar-left">
+          <button class="btn btn-primary" @click="openCreate">+ 新建教程</button>
+          <div class="search-input-wrap">
+            <span class="search-input-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </span>
+            <input v-model="keyword" class="input search-input" placeholder="搜索教程标题..." />
+          </div>
+          <select v-model="platformFilter" class="select" style="width: 130px;">
+            <option value="">全部平台</option>
+            <option value="windows">Windows</option>
+            <option value="macos">macOS</option>
+            <option value="ios">iOS</option>
+            <option value="android">Android</option>
+            <option value="general">通用说明</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>排序</th>
+              <th>标题</th>
+              <th>平台分类</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="t in filteredTutorials" :key="t.id">
+              <td class="mono">{{ t.sort_order }}</td>
+              <td><strong>{{ t.title }}</strong></td>
+              <td><span class="badge badge-purple">{{ platformLabel(t.platform) }}</span></td>
+              <td>
+                <span class="badge" :class="t.published ? 'badge-success' : 'badge-muted'">
+                  {{ t.published ? '已发布' : '草稿' }}
+                </span>
+              </td>
+              <td>
+                <div class="btn-group">
+                  <button class="btn btn-sm" @click="openEdit(t)">编辑</button>
+                  <button class="btn btn-soft-danger btn-sm" @click="onDelete(t)">删除</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="filteredTutorials.length === 0">
+              <td colspan="5" style="text-align: center; color: var(--text-muted);">暂无匹配教程</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 编辑/新建教程弹窗（带 Markdown 实时预览） -->
@@ -68,7 +105,7 @@
               <label class="form-label">排序权重（越小越靠前）</label>
               <div style="display: flex; gap: 10px; align-items: center;">
                 <input v-model.number="draft.sort_order" type="number" class="input" style="max-width: 100px;" />
-                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px;">
                   <input v-model="draft.published" type="checkbox" /> 已发布
                 </label>
               </div>
@@ -84,7 +121,7 @@
               <label class="form-label">实时预览（XSS 安全渲染）</label>
               <div
                 class="markdown-body"
-                style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-height: 300px; max-height: 360px; overflow-y: auto; background: #fafcff;"
+                style="border: 1px solid var(--border); border-radius: 6px; padding: 12px; min-height: 300px; max-height: 360px; overflow-y: auto; background: var(--surface-subtle);"
                 v-html="renderSafeMarkdown(draft.content)"
               />
             </div>
@@ -101,16 +138,37 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Tutorial } from '../../types'
 import { platformLabel, renderSafeMarkdown } from '../../utils/format'
 
 const tutorials = ref<Tutorial[]>([])
+const keyword = ref('')
+const platformFilter = ref('')
 const showModal = ref(false)
 const editingId = ref<number | null>(null)
 const saving = ref(false)
+
+const tutorialStats = computed(() => {
+  let published = 0
+  let draftCount = 0
+  for (const t of tutorials.value) {
+    if (t.published) published++
+    else draftCount++
+  }
+  return { published, draft: draftCount }
+})
+
+const filteredTutorials = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  return tutorials.value.filter((t) => {
+    if (platformFilter.value && t.platform !== platformFilter.value) return false
+    if (kw && !t.title.toLowerCase().includes(kw)) return false
+    return true
+  })
+})
 
 const draft = reactive({
   title: '',

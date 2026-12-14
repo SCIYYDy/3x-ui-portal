@@ -33,11 +33,16 @@ type mockXUIServer struct {
 	username      string
 	password      string
 	sessionCookie string
-	expireOnce    bool
-	expiredDone   bool
-	loginCalls    int
-	inbounds      []xui.Inbound
-	clients       map[string]*mockClient // email -> client
+	expireOnce     bool
+	expiredDone    bool
+	loginCalls     int
+	nextInboundID  int
+	v3SetEnableHit bool
+	v2UpdateHit    bool
+	v3ResetHit     bool
+	v2ResetHit     bool
+	inbounds       []xui.Inbound
+	clients        map[string]*mockClient // email -> client
 }
 
 func newMockXUI(mode, subPath string) *mockXUIServer {
@@ -48,10 +53,13 @@ func newMockXUI(mode, subPath string) *mockXUIServer {
 		username:      "paneladmin",
 		password:      "panelpass",
 		sessionCookie: "sid-valid-1",
+		nextInboundID: 2,
 		clients:       make(map[string]*mockClient),
 		inbounds: []xui.Inbound{
 			{
 				ID:             1,
+				Up:             1024,
+				Down:           2048,
 				Remark:         "HK-WS",
 				Enable:         true,
 				Listen:         "127.0.0.1",
@@ -59,6 +67,7 @@ func newMockXUI(mode, subPath string) *mockXUIServer {
 				Protocol:       "vless",
 				Settings:       `{"clients":[],"decryption":"none"}`,
 				StreamSettings: `{"network":"ws","security":"none","wsSettings":{"path":"/ws","host":"ws.example.com"}}`,
+				Sniffing:       `{"enabled":true,"destOverride":["http","tls"]}`,
 			},
 		},
 	}
@@ -123,7 +132,36 @@ func (m *mockXUIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out[i].ClientStats = stats
 		}
 		m.mu.Unlock()
+		if m.mode == "v3" {
+			// Real 3x-ui v3.x returns settings and streamSettings as JSON objects.
+			v3Out := make([]map[string]any, 0, len(out))
+			for _, ib := range out {
+				v3Out = append(v3Out, map[string]any{
+					"id":             ib.ID,
+					"up":             ib.Up,
+					"down":           ib.Down,
+					"total":          ib.Total,
+					"remark":         ib.Remark,
+					"enable":         ib.Enable,
+					"expiryTime":     ib.ExpiryTime,
+					"listen":         ib.Listen,
+					"port":           ib.Port,
+					"protocol":       ib.Protocol,
+					"settings":       json.RawMessage(ib.Settings),
+					"streamSettings": json.RawMessage(ib.StreamSettings),
+					"sniffing":       json.RawMessage(ib.Sniffing),
+					"tag":            ib.Tag,
+					"clientStats":    ib.ClientStats,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": v3Out})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": out})
+		return
+	}
+
+	if m.handleCommonInboundMutations(w, r, path) {
 		return
 	}
 
@@ -132,6 +170,100 @@ func (m *mockXUIServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.handleV2(w, r, path)
+}
+
+func (m *mockXUIServer) handleCommonInboundMutations(w http.ResponseWriter, r *http.Request, path string) bool {
+	switch {
+	case path == "/panel/api/inbounds/add" && r.Method == http.MethodPost:
+		var mut xui.InboundMutation
+		if err := json.NewDecoder(r.Body).Decode(&mut); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return true
+		}
+		m.mu.Lock()
+		id := m.nextInboundID
+		m.nextInboundID++
+		created := xui.Inbound{
+			ID:             id,
+			Up:             mut.Up,
+			Down:           mut.Down,
+			Total:          mut.Total,
+			Remark:         mut.Remark,
+			Enable:         mut.Enable,
+			ExpiryTime:     mut.ExpiryTime,
+			Listen:         mut.Listen,
+			Port:           mut.Port,
+			Protocol:       mut.Protocol,
+			Settings:       mut.Settings,
+			StreamSettings: mut.StreamSettings,
+			Sniffing:       mut.Sniffing,
+			Tag:            "inbound-" + strconv.Itoa(mut.Port),
+		}
+		m.inbounds = append(m.inbounds, created)
+		m.mu.Unlock()
+		if mut.Remark == "RETURN-NULL-OBJ" {
+			_, _ = w.Write([]byte(`{"success":true,"msg":"added","obj":null}`))
+			return true
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "msg": "added", "obj": created})
+		return true
+
+	case strings.HasPrefix(path, "/panel/api/inbounds/update/") && r.Method == http.MethodPost:
+		idStr := strings.TrimPrefix(path, "/panel/api/inbounds/update/")
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return true
+		}
+		var mut xui.InboundMutation
+		if err := json.NewDecoder(r.Body).Decode(&mut); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return true
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.v2UpdateHit = true
+		for i := range m.inbounds {
+			if m.inbounds[i].ID == id {
+				m.inbounds[i].Up = mut.Up
+				m.inbounds[i].Down = mut.Down
+				m.inbounds[i].Total = mut.Total
+				m.inbounds[i].Remark = mut.Remark
+				m.inbounds[i].Enable = mut.Enable
+				m.inbounds[i].ExpiryTime = mut.ExpiryTime
+				m.inbounds[i].Listen = mut.Listen
+				m.inbounds[i].Port = mut.Port
+				m.inbounds[i].Protocol = mut.Protocol
+				m.inbounds[i].Settings = mut.Settings
+				m.inbounds[i].StreamSettings = mut.StreamSettings
+				m.inbounds[i].Sniffing = mut.Sniffing
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "msg": "updated", "obj": m.inbounds[i]})
+				return true
+			}
+		}
+		_, _ = w.Write([]byte(`{"success":false,"msg":"not found"}`))
+		return true
+
+	case strings.HasPrefix(path, "/panel/api/inbounds/del/") && r.Method == http.MethodPost:
+		idStr := strings.TrimPrefix(path, "/panel/api/inbounds/del/")
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			http.Error(w, "bad id", http.StatusBadRequest)
+			return true
+		}
+		m.mu.Lock()
+		next := make([]xui.Inbound, 0, len(m.inbounds))
+		for _, ib := range m.inbounds {
+			if ib.ID != id {
+				next = append(next, ib)
+			}
+		}
+		m.inbounds = next
+		m.mu.Unlock()
+		_, _ = w.Write([]byte(`{"success":true,"msg":"deleted"}`))
+		return true
+	}
+	return false
 }
 
 func (m *mockXUIServer) checkAuth(r *http.Request) bool {
@@ -171,11 +303,16 @@ func (m *mockXUIServer) parseIncomingClient(r *http.Request) (int, map[string]an
 func (m *mockXUIServer) handleV3(w http.ResponseWriter, r *http.Request, path string) {
 	switch {
 	case path == "/panel/api/clients/add" && r.Method == http.MethodPost:
-		inID, cl, err := m.parseIncomingClient(r)
-		if err != nil {
+		var body struct {
+			Client     map[string]any `json:"client"`
+			InboundIds []int          `json:"inboundIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.InboundIds) == 0 || body.Client == nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
+		cl := body.Client
+		inID := body.InboundIds[0]
 		email, _ := cl["email"].(string)
 		uuidStr, _ := cl["id"].(string)
 		enable, _ := cl["enable"].(bool)
@@ -187,8 +324,8 @@ func (m *mockXUIServer) handleV3(w http.ResponseWriter, r *http.Request, path st
 
 	case strings.HasPrefix(path, "/panel/api/clients/update/") && r.Method == http.MethodPost:
 		email := strings.TrimPrefix(path, "/panel/api/clients/update/")
-		_, cl, err := m.parseIncomingClient(r)
-		if err != nil {
+		var cl map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&cl); err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -245,6 +382,37 @@ func (m *mockXUIServer) handleV3(w http.ResponseWriter, r *http.Request, path st
 		if cl, ok := m.clients[email]; ok {
 			cl.Up = 0
 			cl.Down = 0
+		}
+		m.mu.Unlock()
+		_, _ = w.Write([]byte(`{"success":true,"msg":"reset"}`))
+
+	case strings.HasPrefix(path, "/panel/api/inbounds/setEnable/") && r.Method == http.MethodPost:
+		idStr := strings.TrimPrefix(path, "/panel/api/inbounds/setEnable/")
+		id, _ := strconv.Atoi(idStr)
+		var body struct {
+			Enable bool `json:"enable"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		m.mu.Lock()
+		m.v3SetEnableHit = true
+		for i := range m.inbounds {
+			if m.inbounds[i].ID == id {
+				m.inbounds[i].Enable = body.Enable
+			}
+		}
+		m.mu.Unlock()
+		_, _ = w.Write([]byte(`{"success":true,"msg":"ok"}`))
+
+	case strings.HasPrefix(path, "/panel/api/inbounds/") && strings.HasSuffix(path, "/resetTraffic") && r.Method == http.MethodPost:
+		mid := strings.TrimSuffix(strings.TrimPrefix(path, "/panel/api/inbounds/"), "/resetTraffic")
+		id, _ := strconv.Atoi(mid)
+		m.mu.Lock()
+		m.v3ResetHit = true
+		for i := range m.inbounds {
+			if m.inbounds[i].ID == id {
+				m.inbounds[i].Up = 0
+				m.inbounds[i].Down = 0
+			}
 		}
 		m.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true,"msg":"reset"}`))
@@ -343,6 +511,20 @@ func (m *mockXUIServer) handleV2(w http.ResponseWriter, r *http.Request, path st
 		if cl, ok := m.clients[email]; ok {
 			cl.Up = 0
 			cl.Down = 0
+		}
+		m.mu.Unlock()
+		_, _ = w.Write([]byte(`{"success":true,"msg":"reset"}`))
+
+	case strings.HasPrefix(path, "/panel/api/inbounds/resetAllClientTraffics/") && r.Method == http.MethodPost:
+		idStr := strings.TrimPrefix(path, "/panel/api/inbounds/resetAllClientTraffics/")
+		id, _ := strconv.Atoi(idStr)
+		m.mu.Lock()
+		m.v2ResetHit = true
+		for i := range m.inbounds {
+			if m.inbounds[i].ID == id {
+				m.inbounds[i].Up = 0
+				m.inbounds[i].Down = 0
+			}
 		}
 		m.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true,"msg":"reset"}`))
@@ -499,5 +681,165 @@ func TestXUIClientV2SessionAutoDetectAndRelogin(t *testing.T) {
 
 	if err := cli.DeleteClient(ctx, 1, "bob-in1", spec.UUID); err != nil {
 		t.Fatalf("v2 delete client: %v", err)
+	}
+}
+
+func TestXUIClientInboundManagementV3(t *testing.T) {
+	mock := newMockXUI("v3", "/secret-panel")
+	// Pre-populate inbound 1 with existing clients to ensure UpdateInbound preserves them.
+	mock.inbounds[0].Settings = `{"clients":[{"id":"keep-me-uuid","email":"keep@team"}],"decryption":"none"}`
+	ts := httptest.NewServer(mock)
+	defer ts.Close()
+
+	cli, err := xui.NewClient(model.XUIConfig{
+		BaseURL:    ts.URL + "/secret-panel",
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   "mock-v3-token-123",
+		APIVersion: model.XUIAPIVersionAuto,
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. AddInbound returning inbound object
+	added, err := cli.AddInbound(ctx, xui.InboundMutation{
+		Remark:         "SG-GRPC",
+		Enable:         true,
+		Listen:         "127.0.0.1",
+		Port:           28443,
+		Protocol:       "vless",
+		Settings:       `{"clients":[],"decryption":"none"}`,
+		StreamSettings: `{"network":"grpc","security":"none","grpcSettings":{"serviceName":"svc"}}`,
+	})
+	if err != nil || added == nil || added.ID != 2 || added.Remark != "SG-GRPC" {
+		t.Fatalf("AddInbound failed: added=%+v err=%v", added, err)
+	}
+
+	// 2. AddInbound returning null obj should still succeed without error
+	addedNull, err := cli.AddInbound(ctx, xui.InboundMutation{
+		Remark:         "RETURN-NULL-OBJ",
+		Enable:         true,
+		Port:           28444,
+		Protocol:       "vless",
+		Settings:       `{"clients":[],"decryption":"none"}`,
+		StreamSettings: `{"network":"tcp","security":"none"}`,
+	})
+	if err != nil || addedNull != nil {
+		t.Fatalf("AddInbound null obj failed: added=%+v err=%v", addedNull, err)
+	}
+
+	// 3. UpdateInbound MUST preserve existing settings.clients on inbound 1
+	updated, err := cli.UpdateInbound(ctx, 1, xui.InboundMutation{
+		Remark:         "HK-WS-Edited",
+		Enable:         true,
+		Listen:         "127.0.0.1",
+		Port:           19443,
+		Protocol:       "vless",
+		Settings:       `{"clients":[],"decryption":"none"}`,
+		StreamSettings: `{"network":"ws","security":"none","wsSettings":{"path":"/ws2","host":"ws2.example.com"}}`,
+	})
+	if err != nil || updated == nil || updated.Remark != "HK-WS-Edited" || updated.Port != 19443 {
+		t.Fatalf("UpdateInbound failed: updated=%+v err=%v", updated, err)
+	}
+	if !strings.Contains(updated.Settings, "keep-me-uuid") {
+		t.Fatalf("UpdateInbound lost existing settings.clients: %s", updated.Settings)
+	}
+
+	// 4. SetInboundEnable (v3 native route)
+	if err := cli.SetInboundEnable(ctx, 1, false); err != nil {
+		t.Fatalf("SetInboundEnable v3 failed: %v", err)
+	}
+	mock.mu.Lock()
+	if !mock.v3SetEnableHit || mock.inbounds[0].Enable {
+		mock.mu.Unlock()
+		t.Fatalf("expected v3 setEnable hit and enable=false")
+	}
+	mock.mu.Unlock()
+
+	// 5. ResetInboundTraffic (v3 native route)
+	if err := cli.ResetInboundTraffic(ctx, 1); err != nil {
+		t.Fatalf("ResetInboundTraffic v3 failed: %v", err)
+	}
+	mock.mu.Lock()
+	if !mock.v3ResetHit || mock.inbounds[0].Up != 0 || mock.inbounds[0].Down != 0 {
+		mock.mu.Unlock()
+		t.Fatalf("expected v3 resetTraffic hit and zero counters")
+	}
+	mock.mu.Unlock()
+
+	// 6. DeleteInbound
+	if err := cli.DeleteInbound(ctx, added.ID); err != nil {
+		t.Fatalf("DeleteInbound failed: %v", err)
+	}
+	list, err := cli.ListInbounds(ctx)
+	if err != nil {
+		t.Fatalf("ListInbounds after delete: %v", err)
+	}
+	for _, ib := range list {
+		if ib.ID == added.ID {
+			t.Fatalf("expected inbound %d to be deleted", added.ID)
+		}
+	}
+}
+
+func TestXUIClientInboundManagementV2Fallback(t *testing.T) {
+	mock := newMockXUI("v2", "/panel")
+	mock.inbounds[0].Settings = `{"clients":[{"id":"v2-keep-uuid","email":"v2@team"}],"decryption":"none"}`
+	ts := httptest.NewServer(mock)
+	defer ts.Close()
+
+	cli, err := xui.NewClient(model.XUIConfig{
+		BaseURL:    ts.URL + "/panel",
+		AuthMode:   model.XUIAuthSession,
+		Username:   "paneladmin",
+		Password:   "panelpass",
+		APIVersion: model.XUIAPIVersionAuto,
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ctx := context.Background()
+
+	// SetInboundEnable should try v3 setEnable (404) and fall back to v2 update/:id preserving clients
+	if err := cli.SetInboundEnable(ctx, 1, false); err != nil {
+		t.Fatalf("SetInboundEnable v2 fallback failed: %v", err)
+	}
+	mock.mu.Lock()
+	if !mock.v2UpdateHit || mock.inbounds[0].Enable {
+		mock.mu.Unlock()
+		t.Fatalf("expected v2 update fallback and enable=false")
+	}
+	if !strings.Contains(mock.inbounds[0].Settings, "v2-keep-uuid") {
+		mock.mu.Unlock()
+		t.Fatalf("v2 SetInboundEnable fallback lost clients: %s", mock.inbounds[0].Settings)
+	}
+	mock.mu.Unlock()
+
+	// ResetInboundTraffic should fall back to /panel/api/inbounds/resetAllClientTraffics/:id
+	if err := cli.ResetInboundTraffic(ctx, 1); err != nil {
+		t.Fatalf("ResetInboundTraffic v2 fallback failed: %v", err)
+	}
+	mock.mu.Lock()
+	if !mock.v2ResetHit || mock.inbounds[0].Up != 0 || mock.inbounds[0].Down != 0 {
+		mock.mu.Unlock()
+		t.Fatalf("expected v2 resetAllClientTraffics fallback and zero counters")
+	}
+	mock.mu.Unlock()
+
+	// Add & Delete on v2
+	added, err := cli.AddInbound(ctx, xui.InboundMutation{
+		Remark:         "V2-TCP",
+		Enable:         true,
+		Port:           29443,
+		Protocol:       "vmess",
+		Settings:       `{"clients":[]}`,
+		StreamSettings: `{"network":"tcp","security":"none"}`,
+	})
+	if err != nil || added == nil {
+		t.Fatalf("v2 AddInbound failed: added=%+v err=%v", added, err)
+	}
+	if err := cli.DeleteInbound(ctx, added.ID); err != nil {
+		t.Fatalf("v2 DeleteInbound failed: %v", err)
 	}
 }

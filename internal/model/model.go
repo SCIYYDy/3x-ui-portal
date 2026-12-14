@@ -27,6 +27,13 @@ const (
 	XUIAPIVersionAuto = "auto"
 	XUIAPIVersionV3   = "v3"
 	XUIAPIVersionV2   = "v2"
+
+	HWIDModeOff    = "off"
+	HWIDModeTrack  = "track"
+	HWIDModeStrict = "strict"
+
+	DeviceUnbindActorMember = "member"
+	DeviceUnbindActorAdmin  = "admin"
 )
 
 type XUIConfig struct {
@@ -40,14 +47,17 @@ type XUIConfig struct {
 }
 
 type SiteSettings struct {
-	SiteName           string    `json:"site_name"`
-	Announcement       string    `json:"announcement"`
-	PublicBaseURL      string    `json:"public_base_url"`
-	SubTitle           string    `json:"sub_title"`
-	SubUpdateInterval  int       `json:"sub_update_interval"` // hours
-	DefaultPublicHost  string    `json:"default_public_host"`
-	ClashRulesTemplate string    `json:"clash_rules_template"`
-	XUI                XUIConfig `json:"xui"`
+	SiteName              string    `json:"site_name"`
+	Announcement          string    `json:"announcement"`
+	PublicBaseURL         string    `json:"public_base_url"`
+	SubTitle              string    `json:"sub_title"`
+	SubUpdateInterval     int       `json:"sub_update_interval"` // hours
+	DefaultPublicHost     string    `json:"default_public_host"`
+	ClashRulesTemplate    string    `json:"clash_rules_template"`
+	HWIDEnforceMode       string    `json:"hwid_enforce_mode"`        // "off" | "track" | "strict"
+	SelfUnbindWeeklyLimit int       `json:"self_unbind_weekly_limit"` // 0 = disabled, default 2
+	ProbeIntervalSeconds  int       `json:"probe_interval_seconds"`   // default 120, min 10
+	XUI                   XUIConfig `json:"xui"`
 }
 
 // PlanInboundBinding maps a 3x-ui inbound into a plan with optional public endpoint overrides
@@ -84,7 +94,32 @@ func (p Plan) TrafficLimitBytes() int64 {
 	return int64(p.TrafficLimitGB * 1024 * 1024 * 1024)
 }
 
-// DeviceRecord is reserved for Stage 2 subscription-layer HWID device tracking & self-unbind.
+// UserDevice records a hardware device bound to a user via the X-HWID subscription header.
+type UserDevice struct {
+	ID          int64     `json:"id"`
+	UserID      int64     `json:"user_id"`
+	HWID        string    `json:"hwid"`
+	DeviceModel string    `json:"device_model"`
+	DeviceOS    string    `json:"device_os"`
+	OSVersion   string    `json:"os_version"`
+	AppVersion  string    `json:"app_version"`
+	UserAgent   string    `json:"user_agent"`
+	FirstSeenAt time.Time `json:"first_seen_at"`
+	LastSeenAt  time.Time `json:"last_seen_at"`
+	LastIP      string    `json:"last_ip"`
+}
+
+// DeviceUnbindLog records device unbind operations for member weekly quota checks and admin audits.
+type DeviceUnbindLog struct {
+	ID          int64     `json:"id"`
+	UserID      int64     `json:"user_id"`
+	HWID        string    `json:"hwid"`
+	DeviceModel string    `json:"device_model"`
+	Actor       string    `json:"actor"` // "member" | "admin"
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// DeviceRecord is retained for backwards-compatible JSON deserialization of legacy users.devices_json.
 type DeviceRecord struct {
 	HWID       string    `json:"hwid"`
 	Name       string    `json:"name"`
@@ -108,7 +143,8 @@ type User struct {
 	TrafficUpBytes    int64          `json:"traffic_up_bytes"`
 	TrafficDownBytes  int64          `json:"traffic_down_bytes"`
 	DeviceLimit       int            `json:"device_limit"`
-	Devices           []DeviceRecord `json:"devices,omitempty"` // reserved for Stage 2 HWID
+	DeviceCount       int            `json:"device_count"`
+	Devices           []DeviceRecord `json:"devices,omitempty"`
 	ExpiresAt         *time.Time     `json:"expires_at"`
 	NextResetAt       *time.Time     `json:"next_reset_at"`
 	CreatedAt         time.Time      `json:"created_at"`

@@ -19,6 +19,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
 	"github.com/SCIYYDy/3x-ui-portal/internal/webui"
@@ -33,6 +34,7 @@ type Server struct {
 	store        *store.Store
 	auth         *auth.Manager
 	syncer       *syncer.Syncer
+	prober       *probe.Prober
 	logger       *slog.Logger
 	loginLimiter *auth.RateLimiter
 	regLimiter   *auth.RateLimiter
@@ -40,15 +42,19 @@ type Server struct {
 	nowFunc      func() time.Time
 }
 
-func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.Syncer, logger *slog.Logger) *Server {
+func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.Syncer, pr *probe.Prober, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if pr == nil {
+		pr = probe.New(st, cfg.ProbeInterval, logger)
 	}
 	s := &Server{
 		cfg:          cfg,
 		store:        st,
 		auth:         authMgr,
 		syncer:       sy,
+		prober:       pr,
 		logger:       logger,
 		loginLimiter: auth.NewRateLimiter(20, time.Minute),
 		regLimiter:   auth.NewRateLimiter(15, time.Minute),
@@ -56,6 +62,13 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 	}
 	s.setupRoutes()
 	return s
+}
+
+// SetNowFunc overrides the server clock (primarily for tests).
+func (s *Server) SetNowFunc(fn func() time.Time) {
+	if fn != nil {
+		s.nowFunc = fn
+	}
 }
 
 // SetRateLimits allows tests to customize rate limit thresholds.
@@ -98,6 +111,9 @@ func (s *Server) setupRoutes() {
 		// Member routes
 		ar.Get("/api/member/dashboard", s.handleMemberDashboard)
 		ar.Post("/api/member/reset-sub", s.handleMemberResetSub)
+		ar.Get("/api/member/devices", s.handleMemberListDevices)
+		ar.Delete("/api/member/devices/{id}", s.handleMemberUnbindDevice)
+		ar.Get("/api/member/nodes/status", s.handleMemberNodesStatus)
 		ar.Get("/api/tutorials", s.handleMemberTutorials)
 		ar.Get("/api/downloads", s.handleMemberDownloads)
 
@@ -109,7 +125,14 @@ func (s *Server) setupRoutes() {
 			adm.Put("/settings", s.handleAdminUpdateSettings)
 			adm.Post("/xui/test", s.handleAdminTestXUI)
 			adm.Get("/xui/inbounds", s.handleAdminListXUIInbounds)
+			adm.Post("/xui/inbounds", s.handleAdminCreateXUIInbound)
+			adm.Put("/xui/inbounds/{id}", s.handleAdminUpdateXUIInbound)
+			adm.Post("/xui/inbounds/{id}/enable", s.handleAdminSetXUIInboundEnable)
+			adm.Post("/xui/inbounds/{id}/reset-traffic", s.handleAdminResetXUIInboundTraffic)
+			adm.Delete("/xui/inbounds/{id}", s.handleAdminDeleteXUIInbound)
 			adm.Post("/sync", s.handleAdminTriggerSync)
+			adm.Get("/nodes/status", s.handleAdminNodesStatus)
+			adm.Post("/nodes/probe", s.handleAdminTriggerProbe)
 
 			adm.Get("/plans", s.handleAdminListPlans)
 			adm.Post("/plans", s.handleAdminCreatePlan)
@@ -128,6 +151,9 @@ func (s *Server) setupRoutes() {
 			adm.Post("/users/{id}/reset-sub", s.handleAdminResetUserSub)
 			adm.Post("/users/{id}/reset-password", s.handleAdminResetUserPassword)
 			adm.Delete("/users/{id}", s.handleAdminDeleteUser)
+			adm.Get("/users/{id}/devices", s.handleAdminListUserDevices)
+			adm.Delete("/users/{id}/devices/{deviceId}", s.handleAdminUnbindUserDevice)
+			adm.Delete("/users/{id}/devices", s.handleAdminClearUserDevices)
 
 			adm.Get("/tutorials", s.handleAdminListTutorials)
 			adm.Post("/tutorials", s.handleAdminCreateTutorial)
@@ -254,6 +280,9 @@ func parseIDParam(r *http.Request, name string) (int64, error) {
 
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustProxy {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			return cf
+		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
 			if ip := strings.TrimSpace(parts[0]); ip != "" {

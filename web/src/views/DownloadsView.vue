@@ -1,13 +1,22 @@
 <template>
   <AppShell>
-    <div class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">客户端软件下载中心</h2>
-          <div class="form-hint">本地托管安装包支持直连下载，下载后可核对 SHA256 校验值。</div>
-        </div>
+    <!-- 顶部紧凑统计摘要卡 -->
+    <div class="summary-strip cols-3">
+      <div class="summary-item">
+        <div class="summary-label">可用客户端总数</div>
+        <div class="summary-value">{{ items.length }}</div>
       </div>
+      <div class="summary-item">
+        <div class="summary-label">本地直连托管</div>
+        <div class="summary-value">{{ localCount }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">支持平台数</div>
+        <div class="summary-value">{{ coveredPlatformCount }}</div>
+      </div>
+    </div>
 
+    <div class="card">
       <div class="tabs">
         <button
           v-for="p in platforms"
@@ -20,16 +29,16 @@
         </button>
       </div>
 
-      <div v-if="loading" style="color: var(--text-muted); padding: 20px 0;">加载中...</div>
-      <div v-else-if="filtered.length === 0" style="color: var(--text-muted); padding: 20px 0;">
+      <div v-if="loading" style="color: var(--text-muted); padding: 16px 0;">加载中...</div>
+      <div v-else-if="filtered.length === 0" style="color: var(--text-muted); padding: 16px 0; font-size: 13px;">
         当前平台暂无可用安装包，请联系管理员在后台上传或添加外链。
       </div>
-      <div v-else class="grid-2">
-        <div v-for="item in filtered" :key="item.id" class="stat-card" style="display: flex; flex-direction: column; justify-content: space-between; gap: 10px;">
+      <div v-else class="grid-3">
+        <div v-for="item in filtered" :key="item.id" class="download-card">
           <div>
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;">
-              <strong style="font-size: 15px;">{{ item.name }}</strong>
-              <span class="badge badge-info">{{ platformLabel(item.platform) }}</span>
+              <strong style="font-size: 14.5px;">{{ item.name }}</strong>
+              <span class="badge badge-purple">{{ platformLabel(item.platform) }}</span>
             </div>
             <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">
               <span v-if="item.version">版本：{{ item.version }}</span>
@@ -80,6 +89,9 @@ const platforms = [
 const activePlatform = ref('all')
 const loading = ref(true)
 const items = ref<DownloadItem[]>([])
+
+const localCount = computed(() => items.value.filter((i) => i.storage_mode === 'local').length)
+const coveredPlatformCount = computed(() => new Set(items.value.map((i) => i.platform)).size)
 
 const filtered = computed(() => {
   if (activePlatform.value === 'all') return items.value

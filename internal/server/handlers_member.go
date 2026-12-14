@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -78,16 +79,108 @@ func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clearedDevices, clearErr := s.store.ClearUserDevices(r.Context(), u.ID, false, s.nowFunc())
+	if clearErr != nil {
+		s.logger.Warn("clear user devices on member reset-sub failed", "user", u.Username, "error", clearErr)
+	}
+
 	settings, _ := s.store.GetSiteSettings(r.Context())
 	baseURL := s.resolvePublicBaseURL(r, settings)
 	subURL := fmt.Sprintf("%s/sub/%s", baseURL, newToken)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sub_token":     newToken,
-		"client_uuid":   newUUID,
-		"sub_url":       subURL,
-		"v2ray_sub_url": subURL + "?format=v2ray",
-		"clash_sub_url": subURL + "?format=clash",
+		"sub_token":       newToken,
+		"client_uuid":     newUUID,
+		"sub_url":         subURL,
+		"v2ray_sub_url":   subURL + "?format=v2ray",
+		"clash_sub_url":   subURL + "?format=clash",
+		"cleared_devices": clearedDevices,
+	})
+}
+
+func (s *Server) handleMemberListDevices(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	settings, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取站点配置失败")
+		return
+	}
+	devices, err := s.store.ListUserDevices(r.Context(), u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取设备列表失败")
+		return
+	}
+	since := s.nowFunc().Add(-7 * 24 * time.Hour)
+	used7d, err := s.store.CountMemberUnbindsSince(r.Context(), u.ID, since)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取解绑记录失败")
+		return
+	}
+	remaining := 0
+	if settings.SelfUnbindWeeklyLimit > used7d {
+		remaining = settings.SelfUnbindWeeklyLimit - used7d
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices":                  devices,
+		"device_limit":             u.DeviceLimit,
+		"hwid_enforce_mode":        settings.HWIDEnforceMode,
+		"self_unbind_weekly_limit": settings.SelfUnbindWeeklyLimit,
+		"self_unbind_used_7d":      used7d,
+		"self_unbind_remaining_7d": remaining,
+	})
+}
+
+func (s *Server) handleMemberUnbindDevice(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	deviceID, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的设备 ID")
+		return
+	}
+	settings, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取站点配置失败")
+		return
+	}
+
+	now := s.nowFunc()
+	removed, err := s.store.MemberUnbindDevice(r.Context(), u.ID, deviceID, settings.SelfUnbindWeeklyLimit, now)
+	switch {
+	case errors.Is(err, store.ErrSelfUnbindDisabled):
+		writeError(w, http.StatusForbidden, "当前站点未开启成员自助解绑，请联系管理员处理")
+		return
+	case errors.Is(err, store.ErrSelfUnbindLimitReached):
+		writeError(w, http.StatusTooManyRequests, "最近 7 天内自助解绑次数已达上限，请稍后再试或联系管理员")
+		return
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "设备不存在或不属于当前账号")
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "解绑设备失败")
+		return
+	}
+
+	used7d, _ := s.store.CountMemberUnbindsSince(r.Context(), u.ID, now.Add(-7*24*time.Hour))
+	remaining := 0
+	if settings.SelfUnbindWeeklyLimit > used7d {
+		remaining = settings.SelfUnbindWeeklyLimit - used7d
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                   "ok",
+		"device":                   removed,
+		"self_unbind_used_7d":      used7d,
+		"self_unbind_remaining_7d": remaining,
+	})
+}
+
+func (s *Server) handleMemberNodesStatus(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	nodes := s.prober.MemberStatus(r.Context(), u.PlanID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodes":          nodes,
+		"last_probed_at": s.prober.LastProbedAt(),
 	})
 }
 

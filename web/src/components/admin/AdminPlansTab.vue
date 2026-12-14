@@ -1,49 +1,83 @@
 <template>
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h3 class="card-title">无金额套餐管理</h3>
-        <div class="form-hint">配置流量配额、有效期、设备数、重置周期，以及每个入站的对外展示域名/端口覆盖（适配 CF 优选或 Nginx 443 反代）。</div>
+  <div>
+    <!-- 顶部紧凑统计摘要卡 -->
+    <div class="summary-strip cols-3">
+      <div class="summary-item">
+        <div class="summary-label">套餐总数</div>
+        <div class="summary-value">{{ plans.length }}</div>
       </div>
-      <button class="btn btn-primary btn-sm" @click="openCreate">新建套餐</button>
+      <div class="summary-item">
+        <div class="summary-label">累计绑定入站</div>
+        <div class="summary-value">{{ planStats.totalBindings }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">启用自动重置</div>
+        <div class="summary-value">{{ planStats.autoResetCount }}</div>
+      </div>
     </div>
 
-    <div class="table-wrap">
-      <table class="table">
-        <thead>
-          <tr>
-            <th>名称</th>
-            <th>流量上限</th>
-            <th>有效天数</th>
-            <th>设备数</th>
-            <th>重置周期</th>
-            <th>绑定入站数</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="p in plans" :key="p.id">
-            <td>
-              <strong>{{ p.name }}</strong>
-              <div v-if="p.description" class="form-hint" style="margin: 0;">{{ p.description }}</div>
-            </td>
-            <td>{{ p.traffic_limit_gb > 0 ? `${p.traffic_limit_gb} GB` : '不限' }}</td>
-            <td>{{ p.valid_days > 0 ? `${p.valid_days} 天` : '长期' }}</td>
-            <td>{{ p.device_limit > 0 ? `${p.device_limit} 台` : '不限' }}</td>
-            <td>{{ resetCycleLabel(p.reset_cycle) }}</td>
-            <td>{{ p.inbound_bindings?.length || 0 }} 个</td>
-            <td>
-              <div class="btn-group">
-                <button class="btn btn-sm" @click="openEdit(p)">编辑</button>
-                <button class="btn btn-soft-danger btn-sm" @click="onDelete(p)">删除</button>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="plans.length === 0">
-            <td colspan="7" style="text-align: center; color: var(--text-muted);">暂无套餐，请点击右上角「新建套餐」。</td>
-          </tr>
-        </tbody>
-      </table>
+    <!-- 主表格卡片 -->
+    <div class="card">
+      <div class="table-toolbar">
+        <div class="table-toolbar-left">
+          <button class="btn btn-primary" @click="openCreate">+ 新建套餐</button>
+          <div class="search-input-wrap">
+            <span class="search-input-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </span>
+            <input v-model="keyword" class="input search-input" placeholder="搜索套餐名称..." />
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>流量上限</th>
+              <th>有效天数</th>
+              <th>设备数</th>
+              <th>重置周期</th>
+              <th>绑定入站数</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in filteredPlans" :key="p.id">
+              <td>
+                <strong>{{ p.name }}</strong>
+                <div v-if="p.description" class="form-hint" style="margin: 0;">{{ p.description }}</div>
+              </td>
+              <td>
+                <span class="badge badge-purple mono">{{ p.traffic_limit_gb > 0 ? `${p.traffic_limit_gb} GB` : '不限' }}</span>
+              </td>
+              <td>
+                <span class="badge badge-purple">{{ p.valid_days > 0 ? `${p.valid_days} 天` : '长期' }}</span>
+              </td>
+              <td class="mono">{{ p.device_limit > 0 ? `${p.device_limit} 台` : '不限' }}</td>
+              <td>
+                <span class="badge badge-info">{{ resetCycleLabel(p.reset_cycle) }}</span>
+              </td>
+              <td>
+                <span class="badge badge-success">{{ p.inbound_bindings?.length || 0 }} 个</span>
+              </td>
+              <td>
+                <div class="btn-group">
+                  <button class="btn btn-sm" @click="openEdit(p)">编辑</button>
+                  <button class="btn btn-soft-danger btn-sm" @click="onDelete(p)">删除</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="filteredPlans.length === 0">
+              <td colspan="7" style="text-align: center; color: var(--text-muted);">暂无套餐，请点击左上角「+ 新建套餐」。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 新建/编辑套餐弹窗 -->
@@ -90,7 +124,7 @@
             <input v-model="draft.description" class="input" placeholder="例如：适用日常办公与研发拉取依赖" />
           </div>
 
-          <div style="border-top: 1px solid var(--border); padding-top: 14px; margin-top: 10px;">
+          <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px; margin-top: 10px;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 8px; flex-wrap: wrap;">
               <strong>绑定 3x-ui 入站与对外入口覆盖</strong>
               <div class="btn-group">
@@ -114,7 +148,7 @@
             <div
               v-for="(b, idx) in draft.inbound_bindings"
               :key="idx"
-              style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #fafcff;"
+              style="border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: var(--surface-subtle);"
             >
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                 <strong style="font-size: 13px;">入站绑定 #{{ idx + 1 }}</strong>
@@ -170,7 +204,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Plan, PlanInboundBinding, XUIInboundSummary } from '../../types'
@@ -178,9 +212,28 @@ import { resetCycleLabel } from '../../utils/format'
 
 const plans = ref<Plan[]>([])
 const xuiInbounds = ref<XUIInboundSummary[]>([])
+const keyword = ref('')
 const showModal = ref(false)
 const editingId = ref<number | null>(null)
 const saving = ref(false)
+
+const planStats = computed(() => {
+  let totalBindings = 0
+  let autoResetCount = 0
+  for (const p of plans.value) {
+    totalBindings += p.inbound_bindings?.length || 0
+    if (p.reset_cycle && p.reset_cycle !== 'none') autoResetCount++
+  }
+  return { totalBindings, autoResetCount }
+})
+
+const filteredPlans = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  if (!kw) return plans.value
+  return plans.value.filter(
+    (p) => p.name.toLowerCase().includes(kw) || (p.description || '').toLowerCase().includes(kw),
+  )
+})
 
 const draft = reactive<{
   name: string

@@ -15,6 +15,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
 	"github.com/SCIYYDy/3x-ui-portal/internal/server"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
@@ -48,11 +49,13 @@ func main() {
 
 	authMgr := auth.NewManager(jwtSecret, cfg.CookieSecure)
 	sy := syncer.New(st, cfg.SyncInterval, logger)
-	srv := server.New(cfg, st, authMgr, sy, logger)
+	pr := probe.New(st, cfg.ProbeInterval, logger)
+	srv := server.New(cfg, st, authMgr, sy, pr, logger)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go sy.Run(runCtx)
+	go pr.Run(runCtx)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -135,6 +138,13 @@ func bootstrapInitialData(ctx context.Context, cfg config.Config, st *store.Stor
 	if settings.PublicBaseURL == "" && cfg.PublicBaseURL != "" {
 		settings.PublicBaseURL = cfg.PublicBaseURL
 		changed = true
+	}
+	if cfg.ProbeIntervalSet {
+		envSec := int(cfg.ProbeInterval.Seconds())
+		if envSec >= 10 && settings.ProbeIntervalSeconds == 120 && envSec != 120 {
+			settings.ProbeIntervalSeconds = envSec
+			changed = true
+		}
 	}
 	if changed {
 		if err := st.SaveSiteSettings(ctx, settings); err != nil {

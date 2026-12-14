@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -127,7 +129,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "读取现有配置失败")
 		return
 	}
-	var req model.SiteSettings
+	req := existing
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "配置格式错误")
 		return
@@ -146,12 +148,16 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, "保存配置失败")
 		return
 	}
-	hasToken := req.XUI.APIToken != ""
-	hasPass := req.XUI.Password != ""
-	req.XUI.APIToken = ""
-	req.XUI.Password = ""
+	saved, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		saved = req
+	}
+	hasToken := saved.XUI.APIToken != ""
+	hasPass := saved.XUI.Password != ""
+	saved.XUI.APIToken = ""
+	saved.XUI.Password = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":         req,
+		"settings":         saved,
 		"api_token_set":    hasToken,
 		"xui_password_set": hasPass,
 	})
@@ -219,26 +225,495 @@ func (s *Server) handleAdminListXUIInbounds(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+func summarizeInbound(in xui.Inbound, defaultHost, panelURL string) map[string]any {
+	parsed := xui.ParseInboundNode(in, nil, defaultHost, panelURL, "", "")
+	clientCount := len(in.ClientStats)
+	if parsed.SettingsClients > clientCount {
+		clientCount = parsed.SettingsClients
+	}
+	realityServerNames := parsed.RealityServerNames
+	if realityServerNames == nil {
+		realityServerNames = []string{}
+	}
+	realityShortIDs := parsed.RealityShortIDs
+	if realityShortIDs == nil {
+		realityShortIDs = []string{}
+	}
+	return map[string]any{
+		"id":                   in.ID,
+		"remark":               in.Remark,
+		"protocol":             in.Protocol,
+		"listen":               in.Listen,
+		"port":                 in.Port,
+		"enable":               in.Enable,
+		"up":                   in.Up,
+		"down":                 in.Down,
+		"total":                in.Total,
+		"expiry_time":          in.ExpiryTime,
+		"tag":                  in.Tag,
+		"network":              parsed.Network,
+		"security":             parsed.Security,
+		"sni":                  parsed.SNI,
+		"cert_file":            parsed.CertFile,
+		"key_file":             parsed.KeyFile,
+		"ws_path":              parsed.WSPath,
+		"ws_host":              parsed.WSHost,
+		"grpc_service_name":    parsed.GRPCServiceName,
+		"xhttp_path":           parsed.XHTTPPath,
+		"xhttp_host":           parsed.XHTTPHost,
+		"xhttp_mode":           parsed.XHTTPMode,
+		"reality_dest":         parsed.RealityDest,
+		"reality_server_names": realityServerNames,
+		"reality_private_key":  parsed.RealityPrivateKey,
+		"reality_short_ids":    realityShortIDs,
+		"ss_method":            parsed.SSMethod,
+		"ss_password":          parsed.SSServerPW,
+		"raw_settings":         in.Settings,
+		"raw_stream_settings":  in.StreamSettings,
+		"raw_sniffing":         in.Sniffing,
+		"client_count":         clientCount,
+	}
+}
+
 func summarizeInbounds(list []xui.Inbound, defaultHost, panelURL string) []map[string]any {
 	out := make([]map[string]any, 0, len(list))
 	for _, in := range list {
-		parsed := xui.ParseInboundNode(in, nil, defaultHost, panelURL, "", "")
-		out = append(out, map[string]any{
-			"id":           in.ID,
-			"remark":       in.Remark,
-			"protocol":     in.Protocol,
-			"listen":       in.Listen,
-			"port":         in.Port,
-			"enable":       in.Enable,
-			"network":      parsed.Network,
-			"security":     parsed.Security,
-			"sni":          parsed.SNI,
-			"ws_path":      parsed.WSPath,
-			"ws_host":      parsed.WSHost,
-			"client_count": len(in.ClientStats),
-		})
+		out = append(out, summarizeInbound(in, defaultHost, panelURL))
 	}
 	return out
+}
+
+type adminInboundRequest struct {
+	Remark             string   `json:"remark"`
+	Enable             *bool    `json:"enable"`
+	Listen             string   `json:"listen"`
+	Port               int      `json:"port"`
+	Protocol           string   `json:"protocol"`
+	Total              int64    `json:"total"`
+	ExpiryTime         int64    `json:"expiry_time"`
+	Network            string   `json:"network"`
+	Security           string   `json:"security"`
+	WSPath             string   `json:"ws_path"`
+	WSHost             string   `json:"ws_host"`
+	GRPCServiceName    string   `json:"grpc_service_name"`
+	XHTTPPath          string   `json:"xhttp_path"`
+	XHTTPHost          string   `json:"xhttp_host"`
+	XHTTPMode          string   `json:"xhttp_mode"`
+	SNI                string   `json:"sni"`
+	CertFile           string   `json:"cert_file"`
+	KeyFile            string   `json:"key_file"`
+	RealityDest        string   `json:"reality_dest"`
+	RealityServerNames []string `json:"reality_server_names"`
+	RealityPrivateKey  string   `json:"reality_private_key"`
+	RealityShortIDs    []string `json:"reality_short_ids"`
+	SSMethod           string   `json:"ss_method"`
+	SSPassword         string   `json:"ss_password"`
+	RawSettings        string   `json:"raw_settings"`
+	RawStreamSettings  string   `json:"raw_stream_settings"`
+	RawSniffing        string   `json:"raw_sniffing"`
+}
+
+func validateJSONObject(raw, fieldLabel string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+		return "", fmt.Errorf("%s 必须是合法的 JSON 对象", fieldLabel)
+	}
+	return trimmed, nil
+}
+
+func cleanStringList(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s := strings.TrimSpace(item); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func buildInboundMutation(req adminInboundRequest, defaultEnable bool) (xui.InboundMutation, error) {
+	if req.Port < 1 || req.Port > 65535 {
+		return xui.InboundMutation{}, errors.New("端口必须在 1-65535 之间")
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
+	switch proto {
+	case "vless", "vmess", "trojan", "shadowsocks":
+	default:
+		return xui.InboundMutation{}, errors.New("协议仅支持 vless、vmess、trojan、shadowsocks")
+	}
+
+	network := strings.ToLower(strings.TrimSpace(req.Network))
+	if network == "" {
+		network = "tcp"
+	}
+	switch network {
+	case "tcp", "ws", "grpc", "xhttp":
+	default:
+		return xui.InboundMutation{}, errors.New("传输方式仅支持 tcp、ws、grpc、xhttp")
+	}
+
+	security := strings.ToLower(strings.TrimSpace(req.Security))
+	if security == "" {
+		security = "none"
+	}
+	switch security {
+	case "none", "tls", "reality":
+	default:
+		return xui.InboundMutation{}, errors.New("安全模式仅支持 none、tls、reality")
+	}
+
+	enable := defaultEnable
+	if req.Enable != nil {
+		enable = *req.Enable
+	}
+
+	settingsJSON, err := validateJSONObject(req.RawSettings, "raw_settings")
+	if err != nil {
+		return xui.InboundMutation{}, err
+	}
+	if settingsJSON == "" {
+		settingsObj := map[string]any{
+			"clients": []any{},
+		}
+		switch proto {
+		case "vless":
+			settingsObj["decryption"] = "none"
+			settingsObj["fallbacks"] = []any{}
+		case "trojan":
+			settingsObj["fallbacks"] = []any{}
+		case "shadowsocks":
+			method := strings.TrimSpace(req.SSMethod)
+			if method == "" {
+				method = "aes-256-gcm"
+			}
+			settingsObj["method"] = method
+			settingsObj["password"] = strings.TrimSpace(req.SSPassword)
+			settingsObj["network"] = "tcp,udp"
+		}
+		b, err := json.Marshal(settingsObj)
+		if err != nil {
+			return xui.InboundMutation{}, err
+		}
+		settingsJSON = string(b)
+	}
+
+	streamJSON, err := validateJSONObject(req.RawStreamSettings, "raw_stream_settings")
+	if err != nil {
+		return xui.InboundMutation{}, err
+	}
+	if streamJSON == "" {
+		streamObj := map[string]any{
+			"network":  network,
+			"security": security,
+		}
+		switch network {
+		case "tcp":
+			streamObj["tcpSettings"] = map[string]any{
+				"acceptProxyProtocol": false,
+				"header":              map[string]any{"type": "none"},
+			}
+		case "ws":
+			wsPath := strings.TrimSpace(req.WSPath)
+			if wsPath == "" {
+				wsPath = "/"
+			}
+			wsHost := strings.TrimSpace(req.WSHost)
+			headers := map[string]string{}
+			if wsHost != "" {
+				headers["Host"] = wsHost
+			}
+			streamObj["wsSettings"] = map[string]any{
+				"acceptProxyProtocol": false,
+				"path":                wsPath,
+				"host":                wsHost,
+				"headers":             headers,
+			}
+		case "grpc":
+			streamObj["grpcSettings"] = map[string]any{
+				"serviceName": strings.TrimSpace(req.GRPCServiceName),
+			}
+		case "xhttp":
+			xhttpPath := strings.TrimSpace(req.XHTTPPath)
+			if xhttpPath == "" {
+				xhttpPath = "/"
+			}
+			xhttpMode := strings.TrimSpace(req.XHTTPMode)
+			if xhttpMode == "" {
+				xhttpMode = "auto"
+			}
+			streamObj["xhttpSettings"] = map[string]any{
+				"path": xhttpPath,
+				"host": strings.TrimSpace(req.XHTTPHost),
+				"mode": xhttpMode,
+			}
+		}
+
+		switch security {
+		case "tls":
+			certs := []map[string]string{}
+			if strings.TrimSpace(req.CertFile) != "" || strings.TrimSpace(req.KeyFile) != "" {
+				certs = append(certs, map[string]string{
+					"certificateFile": strings.TrimSpace(req.CertFile),
+					"keyFile":         strings.TrimSpace(req.KeyFile),
+				})
+			}
+			streamObj["tlsSettings"] = map[string]any{
+				"serverName":   strings.TrimSpace(req.SNI),
+				"alpn":         []string{"h2", "http/1.1"},
+				"certificates": certs,
+			}
+		case "reality":
+			dest := strings.TrimSpace(req.RealityDest)
+			serverNames := cleanStringList(req.RealityServerNames)
+			if len(serverNames) == 0 && strings.TrimSpace(req.SNI) != "" {
+				serverNames = []string{strings.TrimSpace(req.SNI)}
+			}
+			shortIDs := cleanStringList(req.RealityShortIDs)
+			streamObj["realitySettings"] = map[string]any{
+				"show":        false,
+				"xver":        0,
+				"dest":        dest,
+				"target":      dest,
+				"serverNames": serverNames,
+				"privateKey":  strings.TrimSpace(req.RealityPrivateKey),
+				"shortIds":    shortIDs,
+			}
+		}
+
+		b, err := json.Marshal(streamObj)
+		if err != nil {
+			return xui.InboundMutation{}, err
+		}
+		streamJSON = string(b)
+	}
+
+	sniffingJSON, err := validateJSONObject(req.RawSniffing, "raw_sniffing")
+	if err != nil {
+		return xui.InboundMutation{}, err
+	}
+	if sniffingJSON == "" {
+		sniffingJSON = `{"enabled":true,"destOverride":["http","tls","quic","fakedns"],"metadataOnly":false,"routeOnly":false}`
+	}
+
+	return xui.InboundMutation{
+		Total:          req.Total,
+		Remark:         strings.TrimSpace(req.Remark),
+		Enable:         enable,
+		ExpiryTime:     req.ExpiryTime,
+		Listen:         strings.TrimSpace(req.Listen),
+		Port:           req.Port,
+		Protocol:       proto,
+		Settings:       settingsJSON,
+		StreamSettings: streamJSON,
+		Sniffing:       sniffingJSON,
+	}, nil
+}
+
+func (s *Server) triggerProbeAsync() {
+	if s.prober == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_, _ = s.prober.TryProbeOnce(ctx)
+	}()
+}
+
+func (s *Server) newAdminXUIClient(r *http.Request) (*xui.Client, model.SiteSettings, int, string) {
+	settings, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		return nil, settings, http.StatusInternalServerError, "读取配置失败"
+	}
+	cli, err := xui.NewClient(settings.XUI)
+	if err != nil {
+		return nil, settings, http.StatusBadRequest, "请先配置 3x-ui 连接信息"
+	}
+	return cli, settings, 0, ""
+}
+
+func (s *Server) handleAdminCreateXUIInbound(w http.ResponseWriter, r *http.Request) {
+	cli, settings, status, msg := s.newAdminXUIClient(r)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	var req adminInboundRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	mut, err := buildInboundMutation(req, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	created, err := cli.AddInbound(r.Context(), mut)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "创建 3x-ui 入站失败: "+err.Error())
+		return
+	}
+	s.triggerProbeAsync()
+
+	resp := map[string]any{"status": "ok"}
+	if created != nil {
+		resp["inbound"] = summarizeInbound(*created, settings.DefaultPublicHost, settings.XUI.BaseURL)
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleAdminUpdateXUIInbound(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的入站 ID")
+		return
+	}
+	cli, settings, status, msg := s.newAdminXUIClient(r)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	var req adminInboundRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	mut, err := buildInboundMutation(req, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := cli.UpdateInbound(r.Context(), int(id), mut)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "更新 3x-ui 入站失败: "+err.Error())
+		return
+	}
+	s.triggerProbeAsync()
+
+	resp := map[string]any{"status": "ok"}
+	if updated != nil {
+		resp["inbound"] = summarizeInbound(*updated, settings.DefaultPublicHost, settings.XUI.BaseURL)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAdminSetXUIInboundEnable(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的入站 ID")
+		return
+	}
+	cli, _, status, msg := s.newAdminXUIClient(r)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	var req struct {
+		Enable bool `json:"enable"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := cli.SetInboundEnable(r.Context(), int(id), req.Enable); err != nil {
+		writeError(w, http.StatusBadGateway, "切换入站启停状态失败: "+err.Error())
+		return
+	}
+	s.triggerProbeAsync()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "enable": req.Enable})
+}
+
+func (s *Server) handleAdminResetXUIInboundTraffic(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的入站 ID")
+		return
+	}
+	cli, _, status, msg := s.newAdminXUIClient(r)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+	if err := cli.ResetInboundTraffic(r.Context(), int(id)); err != nil {
+		writeError(w, http.StatusBadGateway, "重置入站流量失败: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleAdminDeleteXUIInbound(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的入站 ID")
+		return
+	}
+	cli, _, status, msg := s.newAdminXUIClient(r)
+	if status != 0 {
+		writeError(w, status, msg)
+		return
+	}
+
+	plans, err := s.store.ListPlans(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询套餐引用失败")
+		return
+	}
+
+	inboundID := int(id)
+	var referencingPlans []model.Plan
+	var referencingNames []string
+	for _, p := range plans {
+		for _, b := range p.InboundBindings {
+			if b.InboundID == inboundID {
+				referencingPlans = append(referencingPlans, p)
+				referencingNames = append(referencingNames, p.Name)
+				break
+			}
+		}
+	}
+
+	force := strings.EqualFold(r.URL.Query().Get("force"), "true") || r.URL.Query().Get("force") == "1"
+	if len(referencingPlans) > 0 && !force {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":       fmt.Sprintf("该入站正被套餐 %s 绑定，请先从套餐解绑或传 force=true 确认删除", strings.Join(referencingNames, "、")),
+			"bound_plans": referencingNames,
+		})
+		return
+	}
+
+	if err := cli.DeleteInbound(r.Context(), inboundID); err != nil {
+		writeError(w, http.StatusBadGateway, "删除 3x-ui 入站失败: "+err.Error())
+		return
+	}
+
+	cleanedNames := make([]string, 0, len(referencingPlans))
+	if len(referencingPlans) > 0 && force {
+		for _, p := range referencingPlans {
+			filtered := make([]model.PlanInboundBinding, 0, len(p.InboundBindings))
+			for _, b := range p.InboundBindings {
+				if b.InboundID != inboundID {
+					filtered = append(filtered, b)
+				}
+			}
+			p.InboundBindings = filtered
+			if _, upErr := s.store.UpdatePlan(r.Context(), p); upErr != nil {
+				s.logger.Warn("clean deleted inbound binding from plan failed", "plan", p.Name, "inbound_id", inboundID, "error", upErr)
+			} else {
+				cleanedNames = append(cleanedNames, p.Name)
+			}
+		}
+	}
+
+	s.triggerProbeAsync()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"cleaned_plans": cleanedNames,
+	})
 }
 
 func (s *Server) handleAdminTriggerSync(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +726,35 @@ func (s *Server) handleAdminTriggerSync(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"report": report})
+}
+
+func (s *Server) handleAdminNodesStatus(w http.ResponseWriter, r *http.Request) {
+	settings, _ := s.store.GetSiteSettings(r.Context())
+	nodes := s.prober.AdminStatus(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodes":            nodes,
+		"last_probed_at":   s.prober.LastProbedAt(),
+		"interval_seconds": settings.ProbeIntervalSeconds,
+	})
+}
+
+func (s *Server) handleAdminTriggerProbe(w http.ResponseWriter, r *http.Request) {
+	settings, _ := s.store.GetSiteSettings(r.Context())
+	nodes, err := s.prober.ProbeOnce(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":            err.Error(),
+			"nodes":            nodes,
+			"last_probed_at":   s.prober.LastProbedAt(),
+			"interval_seconds": settings.ProbeIntervalSeconds,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodes":            nodes,
+		"last_probed_at":   s.prober.LastProbedAt(),
+		"interval_seconds": settings.ProbeIntervalSeconds,
+	})
 }
 
 // --- Plans ---
@@ -674,8 +1178,98 @@ func (s *Server) handleAdminResetUserSub(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "更新订阅凭证失败")
 		return
 	}
+	clearedDevices, clearErr := s.store.ClearUserDevices(r.Context(), u.ID, true, s.nowFunc())
+	if clearErr != nil {
+		s.logger.Warn("clear user devices on admin reset-sub failed", "user", u.Username, "error", clearErr)
+	}
 	fresh, _ := s.store.GetUserByID(r.Context(), u.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"user": fresh})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":            fresh,
+		"cleared_devices": clearedDevices,
+	})
+}
+
+func (s *Server) handleAdminListUserDevices(w http.ResponseWriter, r *http.Request) {
+	id, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	u, err := s.store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+	devices, err := s.store.ListUserDevices(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取用户设备列表失败")
+		return
+	}
+	logs, err := s.store.ListDeviceUnbindLogs(r.Context(), id, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取解绑日志失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":         u,
+		"devices":      devices,
+		"unbind_logs":  logs,
+		"device_limit": u.DeviceLimit,
+	})
+}
+
+func (s *Server) handleAdminUnbindUserDevice(w http.ResponseWriter, r *http.Request) {
+	userID, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	deviceID, err := parseIDParam(r, "deviceId")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的设备 ID")
+		return
+	}
+	removed, err := s.store.AdminUnbindDevice(r.Context(), userID, deviceID, s.nowFunc())
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "设备不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "解绑设备失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"device": removed,
+	})
+}
+
+func (s *Server) handleAdminClearUserDevices(w http.ResponseWriter, r *http.Request) {
+	userID, err := parseIDParam(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的用户 ID")
+		return
+	}
+	if _, err := s.store.GetUserByID(r.Context(), userID); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
+		return
+	}
+	cleared, err := s.store.ClearUserDevices(r.Context(), userID, true, s.nowFunc())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "清空设备失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"cleared": cleared,
+	})
 }
 
 func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Request) {

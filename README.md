@@ -20,6 +20,13 @@
   - 成员可在个人中心一键复制、一键导入 Clash / Shadowrocket、浏览器本地生成二维码（不调第三方外链），并支持**一键重置订阅链接**（同步轮换 3x-ui UUID 并立即作废旧链）。
 - **多入站总流量汇总与周期重置守护**：
   - 后台定时拉取并汇总成员跨入站上传/下载流量；触发流量上限或到期后自动在 3x-ui 停用该成员全部入站客户端；到达重置周期且未到期时自动在 3x-ui 重置流量、清零本地记录并重新启用。
+- **订阅层 HWID 硬件设备管理与成员限频自助解绑**：
+  - 订阅端点自动提取 `X-HWID`、`X-Device-Model`、`X-Device-OS`、`X-Ver-OS`、`X-App-Version`、`User-Agent` 及真实客户端 IP（兼容 `CF-Connecting-IP` / `X-Forwarded-For`），彻底解决套 Cloudflare 或同公司 Wi-Fi 出口 IP 相同导致的设备计数失准问题。
+  - 后台可灵活切换三种 HWID 校验模式：`off`（关闭）、`track`（默认，携带 `X-HWID` 时按设备上限严格原子校验，老客户端兼容放行）、`strict`（强制要求支持 HWID 的客户端，未携带返回 `403`）。
+  - 成员可在个人中心查看已绑设备并按 **7 天限频额度** 自助解绑旧设备（默认每 7 天 2 次，设为 `0` 可关闭成员自助解绑）；管理员在成员管理中可查看设备与解绑审计日志、不受限频约束强制踢出单台或一键清空；重置订阅链接时自动清空旧设备绑定记录。
+- **单机节点实时在线探活状态灯**：
+  - 后台定时探活当前单机 3x-ui 套餐绑定入站（自动按 `target_host:target_port` 去重，优先探活覆盖配置中的 `public_host:public_port`，未覆盖且监听 `0.0.0.0` / `::` 时自动探测 `127.0.0.1:<port>`）；支持 TCP 与 TCP+TLS（带 SNI、允许自签证书）探活，实时分级为 `online`（`<1500ms`）/ `degraded`（`>=1500ms`）/ `offline` / `unknown`，并在内存中维护最近 10 次可用率。
+  - 成员端个人中心展示脱敏后的套餐节点状态灯、协议标签、实时延迟与可用率（绝不暴露内网地址或真实源站信息）；管理员概览页可查看全部节点详情与错误信息并支持一键「立即探活」。
 - **客户端安装包本地托管 & 内置中文教程**：
   - 管理员可在后台直接上传客户端安装包到本地 `downloads/` 目录（自动防目录穿越并计算 SHA256），提供无需登录即可裸网直连下载的 `/api/downloads/:id/file` 接口，也支持外部镜像链接。
   - 首次启动自动预置覆盖 `v2rayN`、`Clash Verge Rev`、`Shadowrocket`、`v2rayNG` / `Hiddify` 的中文入门教程，后台支持 Markdown 实时预览编辑。
@@ -60,6 +67,7 @@ PORTAL_LISTEN=:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 | `PORTAL_JWT_SECRET` | *(首次自动生成并持久化)* | JWT 会话签名密钥 |
 | `PORTAL_COOKIE_SECURE` | `false` | HTTPS 部署时建议设为 `true` |
 | `PORTAL_SYNC_INTERVAL` | `60` | 多入站流量汇总与状态检查周期（秒） |
+| `PORTAL_PROBE_INTERVAL` | `120` | 单机节点实时探活周期（秒，最低 `10`，亦可在管理后台动态修改） |
 | `PORTAL_ADMIN_USER` / `PORTAL_ADMIN_PASS` | *(空)* | 首次启动自动初始化管理员；留空则通过网页 `/setup` 初始化 |
 | `PORTAL_XUI_BASE_URL` | *(空)* | 可选：首次启动预填 3x-ui 地址（如 `http://127.0.0.1:2053/panel-path`） |
 

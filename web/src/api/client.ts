@@ -1,8 +1,10 @@
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  data?: any
+  constructor(status: number, message: string, data?: any) {
     super(message)
     this.status = status
+    this.data = data
   }
 }
 
@@ -16,7 +18,7 @@ async function handleResponse<T>(res: Response): Promise<T> {
     data = text ? { error: text } : null
   }
   if (!res.ok) {
-    throw new ApiError(res.status, data?.error || `请求失败 (${res.status})`)
+    throw new ApiError(res.status, data?.error || `请求失败 (${res.status})`, data)
   }
   return data as T
 }

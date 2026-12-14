@@ -1,11 +1,12 @@
 <template>
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h3 class="card-title">3x-ui 后端连接与站点设置</h3>
-        <div class="form-hint">同时兼容 3x-ui v3.x（Bearer Token / Session）与 v2.x（Session Cookie），支持带子路径的面板地址。</div>
+  <div>
+    <!-- 顶部状态操作条 -->
+    <div class="status-bar-card">
+      <div class="status-bar-left">
+        <strong style="font-size: 14px;">3x-ui 后端连接与站点设置</strong>
+        <span class="status-bar-meta">兼容 3x-ui v3.x（Bearer Token / Session）与 v2.x，支持带子路径面板地址</span>
       </div>
-      <div class="btn-group">
+      <div class="status-bar-actions">
         <button class="btn btn-sm" :disabled="testing" @click="onTest">
           {{ testing ? '测试中...' : '测试连通并拉取入站' }}
         </button>
@@ -15,11 +16,13 @@
       </div>
     </div>
 
-    <div v-if="loading" style="color: var(--text-muted);">加载设置中...</div>
+    <div v-if="loading" class="card" style="color: var(--text-muted);">加载设置中...</div>
     <template v-else>
       <div class="grid-2">
-        <div>
-          <h4 style="margin: 0 0 12px;">3x-ui 连接配置</h4>
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">3x-ui 连接与安全策略</h3>
+          </div>
           <div class="form-group">
             <label class="form-label">3x-ui Base URL（支持子路径）</label>
             <input v-model="form.xui.base_url" class="input mono" placeholder="http://127.0.0.1:2053/panel-path" />
@@ -65,14 +68,41 @@
             <input v-model="form.xui.insecure_skip_verify" type="checkbox" />
             跳过 3x-ui 自签 HTTPS 证书校验（insecure_skip_verify）
           </label>
+
+          <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-subtle);">
+            <h4 style="margin: 0 0 10px; font-size: 14px;">HWID 设备管控与节点探活</h4>
+            <div class="form-group">
+              <label class="form-label">HWID 设备校验模式</label>
+              <select v-model="form.hwid_enforce_mode" class="select">
+                <option value="off">关闭（不拦截，不强制校验）</option>
+                <option value="track">兼容记录（带 X-HWID 时按上限校验，老客户端放行）</option>
+                <option value="strict">严格强制（必须携带 X-HWID，未携带返回 403）</option>
+              </select>
+              <div class="form-hint">解决套 Cloudflare 或同公司 Wi-Fi 出口 IP 相同导致的设备计数不准问题。</div>
+            </div>
+            <div class="grid-2" style="gap: 10px;">
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label">成员每 7 天自助解绑上限</label>
+                <input v-model.number="form.self_unbind_weekly_limit" type="number" min="0" class="input" />
+                <div class="form-hint">默认 2 次；设为 0 仅管理员可操作。</div>
+              </div>
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label">单机节点探活间隔（秒）</label>
+                <input v-model.number="form.probe_interval_seconds" type="number" min="10" class="input" />
+                <div class="form-hint">默认 120 秒（最低 10 秒）。</div>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div>
-          <h4 style="margin: 0 0 12px;">门户与订阅外观</h4>
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">门户与订阅外观</h3>
+          </div>
           <div class="grid-2" style="gap: 10px;">
             <div class="form-group">
               <label class="form-label">站点名称</label>
-              <input v-model="form.site_name" class="input" placeholder="3x-ui 团队门户" />
+              <input v-model="form.site_name" class="input" placeholder="3X-UI Portal" />
             </div>
             <div class="form-group">
               <label class="form-label">订阅 Profile 标题</label>
@@ -93,15 +123,17 @@
             <label class="form-label">站点公告</label>
             <textarea v-model="form.announcement" class="textarea" style="min-height: 70px;" />
           </div>
-          <div class="form-group">
+          <div class="form-group" style="margin-bottom: 0;">
             <label class="form-label">自定义 Clash 分流规则（每行一条，留空使用内置国内直连规则）</label>
-            <textarea v-model="form.clash_rules_template" class="textarea mono" placeholder="DOMAIN-SUFFIX,example.com,DIRECT&#10;GEOIP,CN,DIRECT&#10;MATCH,🐟 漏网之鱼" />
+            <textarea v-model="form.clash_rules_template" class="textarea mono" style="min-height: 120px;" placeholder="DOMAIN-SUFFIX,example.com,DIRECT&#10;GEOIP,CN,DIRECT&#10;MATCH,🐟 漏网之鱼" />
           </div>
         </div>
       </div>
 
-      <div v-if="testInbounds.length > 0" style="margin-top: 18px; border-top: 1px solid var(--border); padding-top: 16px;">
-        <h4 style="margin: 0 0 10px;">已拉取到的 3x-ui 入站列表（共 {{ testInbounds.length }} 个）</h4>
+      <div v-if="testInbounds.length > 0" class="card" style="margin-top: 12px;">
+        <div class="card-header">
+          <h3 class="card-title">已拉取到的 3x-ui 入站列表（共 {{ testInbounds.length }} 个）</h3>
+        </div>
         <div class="table-wrap">
           <table class="table">
             <thead>
@@ -117,10 +149,15 @@
             <tbody>
               <tr v-for="inb in testInbounds" :key="inb.id">
                 <td class="mono">{{ inb.id }}</td>
-                <td>{{ inb.remark }}</td>
-                <td><span class="badge badge-info">{{ inb.protocol }}</span></td>
+                <td><strong>{{ inb.remark }}</strong></td>
+                <td><span class="badge badge-purple">{{ inb.protocol }}</span></td>
                 <td class="mono">{{ inb.listen || '0.0.0.0' }}:{{ inb.port }}</td>
-                <td class="mono">{{ inb.network }} / {{ inb.security }}</td>
+                <td>
+                  <div style="display: flex; align-items: center; gap: 4px;">
+                    <span class="badge badge-success">{{ inb.network.toUpperCase() }}</span>
+                    <span v-if="inb.security && inb.security !== 'none'" class="badge badge-info">{{ inb.security.toUpperCase() }}</span>
+                  </div>
+                </td>
                 <td>
                   <span class="badge" :class="inb.enable ? 'badge-success' : 'badge-muted'">
                     {{ inb.enable ? '启用' : '停用' }}
@@ -156,6 +193,9 @@ const form = reactive<SiteSettings>({
   sub_update_interval: 24,
   default_public_host: '',
   clash_rules_template: '',
+  hwid_enforce_mode: 'track',
+  self_unbind_weekly_limit: 2,
+  probe_interval_seconds: 120,
   xui: {
     base_url: '',
     auth_mode: 'session',

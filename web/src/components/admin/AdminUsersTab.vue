@@ -1,58 +1,116 @@
 <template>
-  <div class="card">
-    <div class="card-header">
-      <div>
-        <h3 class="card-title">成员管理</h3>
-        <div class="form-hint">支持启停账号、续期、切换套餐、重置流量、重置订阅凭证与重置密码。</div>
+  <div>
+    <!-- 顶部紧凑统计摘要卡（对齐 3X-UI 入站页顶栏） -->
+    <div class="summary-strip cols-4">
+      <div class="summary-item">
+        <div class="summary-label">成员总数</div>
+        <div class="summary-value">{{ users.length }}</div>
       </div>
-      <input v-model="keyword" class="input" style="max-width: 240px;" placeholder="搜索用户名..." />
+      <div class="summary-item">
+        <div class="summary-label">正常活跃</div>
+        <div class="summary-value">{{ userStats.active }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">停用 / 异常</div>
+        <div class="summary-value">{{ userStats.inactive }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-label">总流量汇总</div>
+        <div class="summary-value">{{ formatBytes(userStats.totalTraffic) }}</div>
+      </div>
     </div>
 
-    <div class="table-wrap">
-      <table class="table">
-        <thead>
-          <tr>
-            <th>用户名</th>
-            <th>角色</th>
-            <th>状态</th>
-            <th>套餐</th>
-            <th>流量使用</th>
-            <th>到期时间</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="u in filteredUsers" :key="u.id">
-            <td><strong>{{ u.username }}</strong></td>
-            <td>
-              <span class="badge" :class="u.role === 'admin' ? 'badge-info' : 'badge-muted'">
-                {{ u.role === 'admin' ? '管理员' : '成员' }}
-              </span>
-            </td>
-            <td>
-              <span class="badge" :class="badgeForStatus(u.status)">{{ statusLabel(u.status) }}</span>
-            </td>
-            <td>{{ u.plan_name || '-' }}</td>
-            <td class="mono">
-              {{ formatBytes(u.traffic_used_bytes) }} /
-              {{ u.traffic_limit_bytes > 0 ? formatBytes(u.traffic_limit_bytes) : '不限' }}
-            </td>
-            <td>{{ formatShortDate(u.expires_at) }}</td>
-            <td>
-              <div class="btn-group">
-                <button class="btn btn-sm" @click="openEdit(u)">编辑/续期</button>
-                <button class="btn btn-sm" @click="onToggleStatus(u)">
-                  {{ u.status === 'active' ? '停用' : '启用' }}
-                </button>
-                <button class="btn btn-sm" @click="onResetTraffic(u)">重置流量</button>
-                <button class="btn btn-sm" @click="onResetSub(u)">重置订阅</button>
-                <button class="btn btn-sm" @click="openResetPw(u)">改密</button>
-                <button v-if="u.role !== 'admin'" class="btn btn-soft-danger btn-sm" @click="onDelete(u)">删除</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+    <!-- 主表格卡片 -->
+    <div class="card">
+      <div class="table-toolbar">
+        <div class="table-toolbar-left">
+          <button type="button" class="btn btn-primary" @click="load">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10" />
+              <polyline points="1 20 1 14 7 14" />
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+            </svg>
+            刷新列表
+          </button>
+          <div class="search-input-wrap">
+            <span class="search-input-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </span>
+            <input v-model="keyword" class="input search-input" placeholder="搜索用户名..." />
+          </div>
+          <select v-model="statusFilter" class="select" style="width: 130px;">
+            <option value="">全部状态</option>
+            <option value="active">正常</option>
+            <option value="disabled">停用</option>
+            <option value="expired">已到期</option>
+            <option value="traffic_exceeded">流量超限</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>用户名</th>
+              <th>角色</th>
+              <th>状态</th>
+              <th>套餐</th>
+              <th>已绑设备</th>
+              <th>流量使用</th>
+              <th>到期时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="u in filteredUsers" :key="u.id">
+              <td><strong>{{ u.username }}</strong></td>
+              <td>
+                <span class="badge" :class="u.role === 'admin' ? 'badge-info' : 'badge-muted'">
+                  {{ u.role === 'admin' ? '管理员' : '成员' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge" :class="badgeForStatus(u.status)">{{ statusLabel(u.status) }}</span>
+              </td>
+              <td>{{ u.plan_name || '-' }}</td>
+              <td>
+                <span class="badge mono" :class="u.device_limit > 0 && u.device_count >= u.device_limit ? 'badge-warning' : 'badge-muted'">
+                  {{ u.device_count }} / {{ u.device_limit > 0 ? u.device_limit : '∞' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge badge-purple mono">
+                  {{ formatBytes(u.traffic_used_bytes) }} /
+                  {{ u.traffic_limit_bytes > 0 ? formatBytes(u.traffic_limit_bytes) : '∞' }}
+                </span>
+              </td>
+              <td>
+                <span class="badge badge-purple">{{ formatShortDate(u.expires_at) }}</span>
+              </td>
+              <td>
+                <div class="btn-group">
+                  <button class="btn btn-sm" @click="openEdit(u)">编辑/续期</button>
+                  <button class="btn btn-sm" @click="openDevices(u)">设备管理</button>
+                  <button class="btn btn-sm" @click="onToggleStatus(u)">
+                    {{ u.status === 'active' ? '停用' : '启用' }}
+                  </button>
+                  <button class="btn btn-sm" @click="onResetTraffic(u)">重置流量</button>
+                  <button class="btn btn-sm" @click="onResetSub(u)">重置订阅</button>
+                  <button class="btn btn-sm" @click="openResetPw(u)">改密</button>
+                  <button v-if="u.role !== 'admin'" class="btn btn-soft-danger btn-sm" @click="onDelete(u)">删除</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="filteredUsers.length === 0">
+              <td colspan="8" style="text-align: center; color: var(--text-muted);">暂无匹配成员</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 编辑成员弹窗 -->
@@ -98,8 +156,8 @@
               <label class="form-label">快捷续期（增加天数）</label>
               <input v-model.number="editForm.extend_days" type="number" min="0" class="input" placeholder="例如 30" />
             </div>
-            <div class="form-group" style="display: flex; align-items: flex-end; padding-bottom: 8px;">
-              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+            <div class="form-group" style="display: flex; align-items: flex-end; padding-bottom: 6px;">
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px;">
                 <input v-model="editForm.clear_expiry" type="checkbox" />
                 设为长期有效（清除到期时间）
               </label>
@@ -111,6 +169,106 @@
             <button class="btn btn-primary" :disabled="saving">{{ saving ? '同步中...' : '保存并同步 3x-ui' }}</button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <!-- 设备管理弹窗 -->
+    <div v-if="devicesModal.visible" class="modal-backdrop" @click.self="devicesModal.visible = false">
+      <div class="modal-box wide">
+        <div class="modal-header">
+          <div>
+            <h3 class="modal-title">
+              设备管理：{{ devicesModal.username }}
+              <span class="badge badge-purple" style="margin-left: 6px;">
+                {{ devicesModal.devices.length }} / {{ devicesModal.deviceLimit > 0 ? `${devicesModal.deviceLimit} 台` : '不限' }}
+              </span>
+            </h3>
+            <div class="form-hint">管理员强制踢出不受每周自助解绑次数限制。</div>
+          </div>
+          <div class="btn-group">
+            <button
+              v-if="devicesModal.devices.length > 0"
+              class="btn btn-soft-danger btn-sm"
+              :disabled="devicesModal.busy"
+              @click="onClearAllDevices"
+            >
+              清空全部设备
+            </button>
+            <button class="btn btn-sm" @click="devicesModal.visible = false">关闭</button>
+          </div>
+        </div>
+
+        <div v-if="devicesModal.loading" style="color: var(--text-muted);">加载设备列表中...</div>
+        <template v-else>
+          <div v-if="devicesModal.devices.length === 0" style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px;">
+            该成员当前暂无已绑定的 HWID 设备。
+          </div>
+          <div v-else class="table-wrap" style="margin-bottom: 18px;">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>设备型号</th>
+                  <th>系统 / 版本</th>
+                  <th>客户端</th>
+                  <th>HWID</th>
+                  <th>最近 IP</th>
+                  <th>最近活跃</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="d in devicesModal.devices" :key="d.id">
+                  <td><strong>{{ d.device_model || '未知型号' }}</strong></td>
+                  <td>{{ d.device_os || '-' }} {{ d.os_version }}</td>
+                  <td class="mono">{{ d.app_version || '-' }}</td>
+                  <td class="mono" :title="d.hwid">{{ shortHWID(d.hwid) }}</td>
+                  <td class="mono">{{ d.last_ip || '-' }}</td>
+                  <td>{{ formatTimeShort(d.last_seen_at) }}</td>
+                  <td>
+                    <button
+                      class="btn btn-soft-danger btn-sm"
+                      :disabled="devicesModal.busy"
+                      @click="onAdminKickDevice(d)"
+                    >
+                      踢出
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px;">
+            <h4 style="margin: 0 0 10px; font-size: 14px;">近期解绑日志（最近 50 条）</h4>
+            <div v-if="devicesModal.logs.length === 0" style="color: var(--text-muted); font-size: 13px;">
+              暂无解绑记录。
+            </div>
+            <div v-else class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>操作方</th>
+                    <th>设备型号</th>
+                    <th>HWID</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="log in devicesModal.logs" :key="log.id">
+                    <td>{{ formatTimeShort(log.created_at) }}</td>
+                    <td>
+                      <span class="badge" :class="log.actor === 'admin' ? 'badge-info' : 'badge-muted'">
+                        {{ log.actor === 'admin' ? '管理员' : '成员自助' }}
+                      </span>
+                    </td>
+                    <td>{{ log.device_model || '-' }}</td>
+                    <td class="mono" :title="log.hwid">{{ shortHWID(log.hwid) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -140,12 +298,13 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
 import { showToast } from '../../stores/auth'
-import type { Plan, User } from '../../types'
-import { formatBytes, formatShortDate, statusLabel } from '../../utils/format'
+import type { AdminUserDevicesResponse, DeviceUnbindLog, Plan, User, UserDevice } from '../../types'
+import { formatBytes, formatShortDate, formatTimeShort, shortHWID, statusLabel } from '../../utils/format'
 
 const users = ref<User[]>([])
 const plans = ref<Plan[]>([])
 const keyword = ref('')
+const statusFilter = ref('')
 const saving = ref(false)
 
 const editModal = reactive({ visible: false, userId: 0, username: '' })
@@ -158,12 +317,47 @@ const editForm = reactive({
   clear_expiry: false,
 })
 
+const devicesModal = reactive<{
+  visible: boolean
+  loading: boolean
+  busy: boolean
+  userId: number
+  username: string
+  deviceLimit: number
+  devices: UserDevice[]
+  logs: DeviceUnbindLog[]
+}>({
+  visible: false,
+  loading: false,
+  busy: false,
+  userId: 0,
+  username: '',
+  deviceLimit: 0,
+  devices: [],
+  logs: [],
+})
+
 const pwModal = reactive({ visible: false, userId: 0, username: '', password: '' })
+
+const userStats = computed(() => {
+  let active = 0
+  let inactive = 0
+  let totalTraffic = 0
+  for (const u of users.value) {
+    if (u.status === 'active') active++
+    else inactive++
+    totalTraffic += u.traffic_used_bytes || 0
+  }
+  return { active, inactive, totalTraffic }
+})
 
 const filteredUsers = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return users.value
-  return users.value.filter((u) => u.username.toLowerCase().includes(kw))
+  return users.value.filter((u) => {
+    if (statusFilter.value && u.status !== statusFilter.value) return false
+    if (kw && !u.username.toLowerCase().includes(kw)) return false
+    return true
+  })
 })
 
 function badgeForStatus(st: string) {
@@ -219,6 +413,56 @@ async function onSaveEdit() {
   }
 }
 
+async function openDevices(u: User) {
+  devicesModal.visible = true
+  devicesModal.userId = u.id
+  devicesModal.username = u.username
+  devicesModal.deviceLimit = u.device_limit
+  await refreshUserDevices()
+}
+
+async function refreshUserDevices() {
+  devicesModal.loading = true
+  try {
+    const res = await apiGet<AdminUserDevicesResponse>(`/api/admin/users/${devicesModal.userId}/devices`)
+    devicesModal.devices = res.devices || []
+    devicesModal.logs = res.unbind_logs || []
+    devicesModal.deviceLimit = res.device_limit
+  } catch (err: any) {
+    showToast(err?.message || '读取设备列表失败', 'error')
+  } finally {
+    devicesModal.loading = false
+  }
+}
+
+async function onAdminKickDevice(dev: UserDevice) {
+  if (!window.confirm(`确定强制踢出设备「${dev.device_model || shortHWID(dev.hwid)}」吗？`)) return
+  devicesModal.busy = true
+  try {
+    await apiDelete(`/api/admin/users/${devicesModal.userId}/devices/${dev.id}`)
+    showToast('已强制解绑该设备')
+    await Promise.all([refreshUserDevices(), load()])
+  } catch (err: any) {
+    showToast(err?.message || '解绑失败', 'error')
+  } finally {
+    devicesModal.busy = false
+  }
+}
+
+async function onClearAllDevices() {
+  if (!window.confirm(`确定清空成员「${devicesModal.username}」名下全部已绑设备吗？`)) return
+  devicesModal.busy = true
+  try {
+    await apiDelete(`/api/admin/users/${devicesModal.userId}/devices`)
+    showToast('已清空全部设备')
+    await Promise.all([refreshUserDevices(), load()])
+  } catch (err: any) {
+    showToast(err?.message || '清空失败', 'error')
+  } finally {
+    devicesModal.busy = false
+  }
+}
+
 async function onToggleStatus(u: User) {
   const nextStatus = u.status === 'active' ? 'disabled' : 'active'
   try {
@@ -242,10 +486,10 @@ async function onResetTraffic(u: User) {
 }
 
 async function onResetSub(u: User) {
-  if (!window.confirm(`确定重置「${u.username}」的订阅链接和 3x-ui UUID 吗？旧订阅将立即失效。`)) return
+  if (!window.confirm(`确定重置「${u.username}」的订阅链接和 3x-ui UUID 吗？旧订阅将立即失效，且已绑定的 HWID 设备记录也会同步清空。`)) return
   try {
     await apiPost(`/api/admin/users/${u.id}/reset-sub`)
-    showToast(`已重置 ${u.username} 的订阅凭证`)
+    showToast(`已重置 ${u.username} 的订阅凭证并清空旧设备`)
     await load()
   } catch (err: any) {
     showToast(err?.message || '重置失败', 'error')
