@@ -1,0 +1,309 @@
+<template>
+  <div class="card">
+    <div class="card-header">
+      <div>
+        <h3 class="card-title">无金额套餐管理</h3>
+        <div class="form-hint">配置流量配额、有效期、设备数、重置周期，以及每个入站的对外展示域名/端口覆盖（适配 CF 优选或 Nginx 443 反代）。</div>
+      </div>
+      <button class="btn btn-primary btn-sm" @click="openCreate">新建套餐</button>
+    </div>
+
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>名称</th>
+            <th>流量上限</th>
+            <th>有效天数</th>
+            <th>设备数</th>
+            <th>重置周期</th>
+            <th>绑定入站数</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="p in plans" :key="p.id">
+            <td>
+              <strong>{{ p.name }}</strong>
+              <div v-if="p.description" class="form-hint" style="margin: 0;">{{ p.description }}</div>
+            </td>
+            <td>{{ p.traffic_limit_gb > 0 ? `${p.traffic_limit_gb} GB` : '不限' }}</td>
+            <td>{{ p.valid_days > 0 ? `${p.valid_days} 天` : '长期' }}</td>
+            <td>{{ p.device_limit > 0 ? `${p.device_limit} 台` : '不限' }}</td>
+            <td>{{ resetCycleLabel(p.reset_cycle) }}</td>
+            <td>{{ p.inbound_bindings?.length || 0 }} 个</td>
+            <td>
+              <div class="btn-group">
+                <button class="btn btn-sm" @click="openEdit(p)">编辑</button>
+                <button class="btn btn-soft-danger btn-sm" @click="onDelete(p)">删除</button>
+              </div>
+            </td>
+          </tr>
+          <tr v-if="plans.length === 0">
+            <td colspan="7" style="text-align: center; color: var(--text-muted);">暂无套餐，请点击右上角「新建套餐」。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- 新建/编辑套餐弹窗 -->
+    <div v-if="showModal" class="modal-backdrop" @click.self="showModal = false">
+      <div class="modal-box wide">
+        <div class="modal-header">
+          <h3 class="modal-title">{{ editingId ? '编辑套餐' : '新建无金额套餐' }}</h3>
+          <button class="btn btn-sm" @click="showModal = false">关闭</button>
+        </div>
+
+        <form @submit.prevent="onSave">
+          <div class="grid-2">
+            <div class="form-group">
+              <label class="form-label">套餐名称</label>
+              <input v-model="draft.name" class="input" required placeholder="例如：研发团队标准版" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">重置周期</label>
+              <select v-model="draft.reset_cycle" class="select">
+                <option value="monthly">每月 1 日自动重置</option>
+                <option value="every_30d">每 30 天自动重置</option>
+                <option value="none">不自动重置</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <div class="form-group">
+              <label class="form-label">流量上限 GB（0 表示不限）</label>
+              <input v-model.number="draft.traffic_limit_gb" type="number" min="0" step="0.5" class="input" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">有效天数（0 表示长期）</label>
+              <input v-model.number="draft.valid_days" type="number" min="0" class="input" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">最大设备数 limitIp（0 不限）</label>
+              <input v-model.number="draft.device_limit" type="number" min="0" class="input" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">套餐说明</label>
+            <input v-model="draft.description" class="input" placeholder="例如：适用日常办公与研发拉取依赖" />
+          </div>
+
+          <div style="border-top: 1px solid var(--border); padding-top: 14px; margin-top: 10px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 8px; flex-wrap: wrap;">
+              <strong>绑定 3x-ui 入站与对外入口覆盖</strong>
+              <div class="btn-group">
+                <button type="button" class="btn btn-sm" @click="fetchInbounds">拉取 3x-ui 入站</button>
+                <button type="button" class="btn btn-sm" @click="addBinding()">+ 手动添加入站行</button>
+              </div>
+            </div>
+
+            <div v-if="xuiInbounds.length > 0" style="margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 6px;">
+              <button
+                v-for="inb in xuiInbounds"
+                :key="inb.id"
+                type="button"
+                class="btn btn-sm"
+                @click="addBindingFromInbound(inb)"
+              >
+                + #{{ inb.id }} {{ inb.remark }} ({{ inb.protocol }}/{{ inb.network }})
+              </button>
+            </div>
+
+            <div
+              v-for="(b, idx) in draft.inbound_bindings"
+              :key="idx"
+              style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #fafcff;"
+            >
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                <strong style="font-size: 13px;">入站绑定 #{{ idx + 1 }}</strong>
+                <button type="button" class="btn btn-soft-danger btn-sm" @click="draft.inbound_bindings.splice(idx, 1)">移除</button>
+              </div>
+              <div class="grid-3">
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">3x-ui 入站 ID</label>
+                  <input v-model.number="b.inbound_id" type="number" min="1" required class="input mono" />
+                </div>
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">对外显示别名</label>
+                  <input v-model="b.remark" class="input" placeholder="例如：香港 CF 优选" />
+                </div>
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">对外主机 Override</label>
+                  <input v-model="b.public_host" class="input mono" placeholder="cf.example.com" />
+                </div>
+              </div>
+              <div class="grid-4">
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">对外端口 Override</label>
+                  <input v-model.number="b.public_port" type="number" min="0" class="input mono" placeholder="443" />
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">SNI 覆盖</label>
+                  <input v-model="b.sni" class="input mono" placeholder="可选" />
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">WS/XHTTP Host</label>
+                  <input v-model="b.ws_host" class="input mono" placeholder="可选" />
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">TLS 覆盖</label>
+                  <select v-model="b.tls_override" class="select">
+                    <option value="">跟随入站</option>
+                    <option value="tls">强制开启 TLS（反代443）</option>
+                    <option value="none">关闭 TLS</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
+            <button type="button" class="btn" @click="showModal = false">取消</button>
+            <button class="btn btn-primary" :disabled="saving">{{ saving ? '保存中...' : '保存套餐' }}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
+import { showToast } from '../../stores/auth'
+import type { Plan, PlanInboundBinding, XUIInboundSummary } from '../../types'
+import { resetCycleLabel } from '../../utils/format'
+
+const plans = ref<Plan[]>([])
+const xuiInbounds = ref<XUIInboundSummary[]>([])
+const showModal = ref(false)
+const editingId = ref<number | null>(null)
+const saving = ref(false)
+
+const draft = reactive<{
+  name: string
+  description: string
+  traffic_limit_gb: number
+  valid_days: number
+  device_limit: number
+  reset_cycle: 'monthly' | 'every_30d' | 'none'
+  inbound_bindings: PlanInboundBinding[]
+}>({
+  name: '',
+  description: '',
+  traffic_limit_gb: 100,
+  valid_days: 0,
+  device_limit: 3,
+  reset_cycle: 'monthly',
+  inbound_bindings: [],
+})
+
+async function load() {
+  try {
+    const res = await apiGet<{ plans: Plan[] }>('/api/admin/plans')
+    plans.value = res.plans || []
+  } catch (err: any) {
+    showToast(err?.message || '读取套餐失败', 'error')
+  }
+}
+
+async function fetchInbounds() {
+  try {
+    const res = await apiGet<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
+    xuiInbounds.value = res.inbounds || []
+    showToast(`已拉取 ${xuiInbounds.value.length} 个 3x-ui 入站`)
+  } catch (err: any) {
+    showToast(err?.message || '拉取入站失败', 'error')
+  }
+}
+
+function openCreate() {
+  editingId.value = null
+  draft.name = ''
+  draft.description = ''
+  draft.traffic_limit_gb = 100
+  draft.valid_days = 0
+  draft.device_limit = 3
+  draft.reset_cycle = 'monthly'
+  draft.inbound_bindings = []
+  showModal.value = true
+}
+
+function openEdit(p: Plan) {
+  editingId.value = p.id
+  draft.name = p.name
+  draft.description = p.description
+  draft.traffic_limit_gb = p.traffic_limit_gb
+  draft.valid_days = p.valid_days
+  draft.device_limit = p.device_limit
+  draft.reset_cycle = p.reset_cycle
+  draft.inbound_bindings = JSON.parse(JSON.stringify(p.inbound_bindings || []))
+  showModal.value = true
+}
+
+function addBinding() {
+  draft.inbound_bindings.push({
+    inbound_id: 1,
+    remark: '',
+    public_host: '',
+    public_port: 0,
+    sni: '',
+    ws_host: '',
+    ws_path: '',
+    flow: '',
+    tls_override: '',
+  })
+}
+
+function addBindingFromInbound(inb: XUIInboundSummary) {
+  if (draft.inbound_bindings.some((b) => b.inbound_id === inb.id)) {
+    showToast(`入站 #${inb.id} 已在列表中`, 'info')
+    return
+  }
+  draft.inbound_bindings.push({
+    inbound_id: inb.id,
+    remark: inb.remark,
+    public_host: '',
+    public_port: 0,
+    sni: inb.sni || '',
+    ws_host: inb.ws_host || '',
+    ws_path: inb.ws_path || '',
+    flow: '',
+    tls_override: '',
+  })
+}
+
+async function onSave() {
+  saving.value = true
+  try {
+    if (editingId.value) {
+      await apiPut(`/api/admin/plans/${editingId.value}`, draft)
+      showToast('套餐已更新')
+    } else {
+      await apiPost('/api/admin/plans', draft)
+      showToast('套餐已创建')
+    }
+    showModal.value = false
+    await load()
+  } catch (err: any) {
+    showToast(err?.message || '保存失败', 'error')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function onDelete(p: Plan) {
+  if (!window.confirm(`确定删除套餐「${p.name}」吗？`)) return
+  try {
+    await apiDelete(`/api/admin/plans/${p.id}`)
+    showToast('套餐已删除')
+    await load()
+  } catch (err: any) {
+    showToast(err?.message || '删除失败', 'error')
+  }
+}
+
+onMounted(load)
+</script>
