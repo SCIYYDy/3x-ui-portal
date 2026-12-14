@@ -1,0 +1,273 @@
+<div align="center">
+
+# 3x-ui-portal
+
+**面向内部团队的 [3x-ui](https://github.com/MHSanaei/3x-ui) 轻量级零支付自助门户 — 与 3X-UI v3.12.0 1:1 像素级视觉统一。**
+
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Vue 3](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
+[![3X-UI](https://img.shields.io/badge/3X--UI-v3.x%20%26%20v2.x-1677ff)](https://github.com/MHSanaei/3x-ui)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
+[English](./README.md) | **简体中文**
+
+<br />
+
+<img src="./docs/assets/demo-walkthrough.gif" alt="3x-ui-portal 完整演示动图" width="100%" />
+
+</div>
+
+---
+
+## 为什么选择 3x-ui-portal？
+
+专为已经部署 `3x-ui` 的 **10–50 人内部团队**设计，用最轻的方式补齐成员自助体验，彻底告别重型商业机场面板的复杂度：
+
+- **安装极简** — 编译后仅一个 **~12 MB** 静态单二进制文件，或 `docker compose up -d` 两条命令分钟级启动。
+- **零侵入兼容现有 3x-ui** — 原生对接 `3x-ui` v3.x / v2.x 官方 REST API，**绝不触碰 `x-ui.db`**、不影响任何在线代理节点，随时可无痕移除。
+- **便携轻量无包袱** — 内嵌 Vue 3 前端与纯 Go SQLite，零 MySQL / Redis / SMTP 外部依赖，**纯团队协作定位，不含任何支付、金额、充值或计费字段**。
+- **1:1 复刻 3X-UI v3.12.0 原生视觉** — 像素级对齐 `3X-UI v3.12.0` 的 Ant Design 5 科技蓝、侧边栏、全宽流式卡片与亮/暗双主题，管理员无缝上手。
+
+---
+
+## 页面效果预览
+
+### 与原生 3X-UI v3.12.0 的 1:1 视觉对比
+
+<p align="center">
+  <img src="./docs/assets/ui-compare-3xui.png" alt="3X-UI v3.12.0 与 3x-ui-portal 1:1 UI 对比图" width="100%" />
+</p>
+
+### 成员自助端与管理后台一览
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="./docs/assets/member-dashboard-light.png" alt="成员个人概览（浅色模式）" width="100%" />
+      <p align="center"><sub><b>成员个人概览（浅色模式）</b> — 流量进度条、极简 3 按钮订阅区、节点探活绿灯与 HWID 设备表</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/assets/member-dashboard-dark.png" alt="成员个人概览（深色模式）" width="100%" />
+      <p align="center"><sub><b>成员个人概览（深色模式）</b> — 一键切换深色模式，完全对齐 3X-UI 暗黑配色</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="./docs/assets/admin-inbounds.png" alt="管理后台入站管理" width="100%" />
+      <p align="center"><sub><b>管理后台入站管理（<code>/admin/inbounds</code>）</b> — 直接在门户内启停、新建、编辑与重置 3x-ui 入站</sub></p>
+    </td>
+    <td width="50%">
+      <img src="./docs/assets/downloads-tutorials.png" alt="客户端下载中心" width="100%" />
+      <p align="center"><sub><b>客户端软件下载中心</b> — 裸网免登录直连托管安装包，自动生成 SHA256 完整性校验</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 快速安装与使用
+
+### 🤖 给 AI Agent 的一键安装提示词（复制即用）
+
+直接点击下方代码块右上角复制，粘贴发给 **Claude Code**、**Codex**、**Cursor**、**OpenClaw** 或 **Antigravity** 即可自动完成安全探测、部署、反代与验收：
+
+```text
+请先读取并严格遵循 https://raw.githubusercontent.com/SCIYYDy/3x-ui-portal/main/docs/agent-install.zh-CN.md 完成 3x-ui-portal 的安全部署与验收。
+- 目标环境（SSH 别名 / user@host / local）：[留空则先执行只读环境盘点并向我确认]
+- 门户 HTTPS 域名：[例如 portal.example.com，可留空]
+- 已有 3x-ui 面板地址：[例如 http://127.0.0.1:2053/panel-path，可留空]
+```
+
+> 📄 **完整安装操作手册**：[在线预览（GitHub）](./docs/agent-install.zh-CN.md) · [Raw 原文下载（`docs/agent-install.zh-CN.md`）](https://raw.githubusercontent.com/SCIYYDy/3x-ui-portal/main/docs/agent-install.zh-CN.md) · [English Runbook](./docs/agent-install.md)
+>
+> **内置强制安全护栏**：
+> - 先执行**只读环境盘点**，参数留空或改动现有 Nginx/Caddy 前必先向你确认。
+> - **绝不修改、停止或重启**已有 `3x-ui` 服务、代理入站和 `x-ui.db` 数据库。
+> - 源站强制仅绑定 `127.0.0.1:8080`，自动生成强随机 `PORTAL_JWT_SECRET`，绝不回显明文凭据。
+> - 自动完成 `/healthz` 与 API 连通性验收，并附**一键无痕回滚命令**。
+
+---
+
+### 🚀 手动极简部署
+
+#### 方式一：Docker Compose（推荐）
+
+```bash
+git clone https://github.com/SCIYYDy/3x-ui-portal.git && cd 3x-ui-portal
+cp .env.example .env
+# 按需编辑 .env（建议用 `openssl rand -hex 32` 设置 PORTAL_JWT_SECRET 并填写对外域名）
+docker compose up -d --build
+```
+
+#### 方式二：单二进制便携运行
+
+前置依赖：**Go 1.26+**、**Node.js 22+**。
+
+```bash
+make all
+# 生成约 12 MB 单二进制文件 ./bin/3x-ui-portal（内置前端与纯 Go SQLite）
+PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
+```
+
+#### 首次初始化（2 分钟开箱即用）
+
+1. 访问 `http://127.0.0.1:8080`（或已配置 HTTPS 反代的 `https://portal.example.com`），按 `/setup` 向导创建首个管理员账号。
+2. 进入 **管理后台 → 系统设置**，填写现有 `3x-ui` 地址与 API Token（或 Session 账密）并点击 **测试连接**。
+3. 创建无金额团队套餐与邀请码，发给团队成员即可自助注册并导入订阅。
+
+---
+
+## 完整功能一览
+
+| 功能模块 | 核心能力说明 |
+| --- | --- |
+| **双版本 3x-ui API 兼容** | 原生支持 `3x-ui v3.x`（推荐通过 `x-ui setting -getApiToken` 获取免 CSRF Bearer Token，或 Session）与 `3x-ui v2.x`（Session Cookie 过期自动重登重试），支持 `auto` 版本自动探测与自定义子路径（如 `/panel-path`）。 |
+| **管理后台入站管理（`/admin/inbounds`）** | 在门户内直接完成入站列表检索、一键启停开关、新建与编辑（支持 `VLESS` / `VMess` / `Trojan` / `Shadowsocks` + `WS` / `gRPC` / `XHTTP` / `TCP` + `TLS` / `REALITY` 及高级 JSON 覆盖）、重置流量及套餐引用保护删除；编辑入站时自动保留已有成员客户端。 |
+| **无金额团队套餐与对外入口覆盖** | 仅含流量上限（GB）、有效天数、设备上限（同步 3x-ui `limitIp`）、重置周期（`monthly` / `every_30d` / `none`）与绑定入站；支持按入站配置**对外显示别名、Public Host、Public Port、SNI、WS/XHTTP Host、WS Path、Flow 与 TLS Override**，优雅适配 Cloudflare 优选与 Nginx 443 反代。 |
+| **邀请码自助注册（无需邮箱/SMTP）** | 支持自定义或批量随机生成邀请码，可限定绑定套餐、过期时间、最大使用次数并留存审计日志；SQLite 事务原子扣减防并发超发，若 `3x-ui` 开户失败则自动回滚不留脏数据。 |
+| **自适应通用订阅端点（`/sub/:token`）** | 根据 `User-Agent` 自动输出 **Clash / Mihomo YAML**（`clash` / `mihomo` / `stash` / `flclash` / `verge`，含 `url-test` 与国内直连分流规则）或标准 **V2Ray Base64**，支持 `?format=clash\|v2ray`；下发标准 `Subscription-Userinfo`、`Profile-Title`、`Profile-Update-Interval` 响应头；浏览器本地生成二维码（不调第三方外链），支持一键重置订阅并轮换 UUID。 |
+| **多入站流量汇总与周期重置** | 后台定时聚合每位成员在全部绑定入站的上传/下载总量；触发超流或到期后自动在 `3x-ui` 停用全部客户端；到达重置周期且未到期时自动重置流量并重新启用。 |
+| **HWID 硬件设备管控与限频自助解绑** | 在 `/sub/:token` 自动解析 `X-HWID`、`X-Device-Model`、`X-Device-OS`、`X-Ver-OS`、`X-App-Version` 与真实 IP（兼容 `CF-Connecting-IP` / `X-Forwarded-For`），彻底解决套 CDN 或办公室同出口 Wi-Fi 导致的设备误判；支持 `off` / `track` / `strict` 三种模式、成员滚动 7 天限频自助解绑（默认 2 次）、管理员强制踢出与审计日志，重置订阅时自动清空旧设备。 |
+| **单机节点实时在线探活状态灯** | 后台按 `host:port` 去重定时执行 TCP 或 TCP+TLS（带 SNI、兼容自签证书）探活，实时分级为 `online`（`<1500ms`）/ `degraded`（`>=1500ms`）/ `offline` / `unknown` 并记录近 10 次可用率；成员端仅见脱敏状态灯与延迟，管理端可查详细目标/报错并一键「立即探活」。 |
+| **本地软件直连托管与内置教程** | 支持在后台直接上传客户端安装包（防目录穿越、单文件最高 512 MB、自动计算 SHA256），提供裸网免登录直连 `/api/downloads/:id/file` 接口及外部下载源；内置覆盖 `v2rayN`、`Clash Verge Rev`、`Shadowrocket`、`v2rayNG` / `Hiddify` 的中文 Markdown 教程（支持 XSS 安全实时预览编辑）。 |
+
+---
+
+## 方案定位对比
+
+| 对比维度 | **3x-ui-portal** | 原生 `3x-ui` | 重型商业面板（Xboard / V2Board 等） |
+| --- | :---: | :---: | :---: |
+| **核心定位** | 10–50 人内部团队协作 | 单管理员节点运维 | 商业售卖与计费运营 |
+| **支付 / 金额 / 充值字段** | **彻底为零** | 无 | 重度内置商城与支付网关 |
+| **部署体量与依赖** | **单二进制（~12 MB）+ SQLite** | 单二进制 + Xray | PHP/Node + MySQL + Redis + 队列 + 计划任务 |
+| **成员自助能力** | 邀请注册、自适应订阅、二维码、HWID 解绑、节点状态灯 | 需管理员手动分发配置 | 完整商业用户中心与工单系统 |
+| **对现有 3x-ui 侵入度** | **零侵入（仅调官方 REST API）** | — | 往往需替换或深度耦合节点端 |
+| **与 3X-UI 视觉一致性** | **1:1 AntD 5 亮/暗双主题** | 原生一致 | 独立设计体系 |
+
+---
+
+## 硬核技术与架构设计
+
+```mermaid
+flowchart LR
+    Member["团队成员（浏览器 / 代理客户端）"] -->|HTTPS| Proxy["Nginx / Caddy（TLS 反代）"]
+    Admin["团队管理员（浏览器）"] -->|HTTPS| Proxy
+    Proxy -->|"127.0.0.1:8080"| Portal["3x-ui-portal（单二进制 Go 服务）"]
+
+    subgraph PortalCore["3x-ui-portal 运行时"]
+        Portal --- WebUI["内嵌 Vue 3 SPA（1:1 AntD 5 视觉）"]
+        Portal --- SQLite["纯 Go SQLite（portal.db）+ downloads/"]
+        Portal --- Syncer["多入站流量汇总与重置守护"]
+        Portal --- Prober["单机 TCP / TLS 实时探活器"]
+    end
+
+    Portal -->|"官方 REST API（v3 Bearer / v2 Session）"| XUI["现有 3x-ui（v3.x / v2.x）"]
+    XUI --- Xray["Xray 内核（零侵入保留全部入站）"]
+    Prober -.->|"去重 TCP / TLS 探活"| Xray
+```
+
+### 架构与安全设计原则
+
+- **绝不直连 `x-ui.db`**：所有读写操作严格通过 `3x-ui` 官方 REST API 完成（`v3` 优先 Bearer Token，`v2` 自动 Session 重登重试）；卸载门户后 `3x-ui` 毫发无损。
+- **严格脱敏与零凭据回传**：成员节点探活接口（`/api/member/nodes/status`）绝不暴露内网监听地址、真实源站或底层报错；后台系统设置读取接口永不向浏览器回传原始 `api_token` 或 `xui_password`。
+- **零第三方外链泄露**：订阅二维码完全由浏览器本地 Canvas 渲染；本地托管安装包内置路径穿越防护与 SHA256 校验。
+- **并发与限流保护**：邀请码核销与 HWID 设备绑定在 SQLite 事务内原子执行；登录与注册接口内置按 IP 限流器。
+
+---
+
+## 进阶配置与本地开发
+
+### 完整环境变量参考表
+
+下表与 [`internal/config/config.go`](./internal/config/config.go) 及 [`.env.example`](./.env.example) 源码 100% 一致：
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORTAL_LISTEN` | `:8080` | HTTP 监听地址（反代场景建议 `127.0.0.1:8080`） |
+| `PORTAL_DATA_DIR` | `./data` | 持久化数据目录（Docker 挂载命名卷至 `/data`） |
+| `PORTAL_DB_PATH` | `<PORTAL_DATA_DIR>/portal.db` | 自定义 SQLite 数据库路径 |
+| `PORTAL_DOWNLOADS_DIR` | `<PORTAL_DATA_DIR>/downloads` | 自定义本地托管安装包存储目录 |
+| `PORTAL_PUBLIC_BASE_URL` | *（自动推导）* | 门户对外 HTTPS 域名（如 `https://portal.example.com`），用于生成订阅与邀请链接 |
+| `PORTAL_JWT_SECRET` | *（首次自动生成并持久化）* | 固定 JWT 会话签名密钥（推荐 `openssl rand -hex 32`） |
+| `PORTAL_COOKIE_SECURE` | `false` | HTTPS 部署时设为 `true` |
+| `PORTAL_TRUST_PROXY` | `true` | 是否信任反代透传的 `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` |
+| `PORTAL_SYNC_INTERVAL` | `60` | 多入站流量汇总与超流/到期检查周期（秒，最低 `5`） |
+| `PORTAL_PROBE_INTERVAL` | `120` | 单机节点实时探活周期（秒，最低 `10`，亦可在管理后台动态调整） |
+| `PORTAL_ADMIN_USER` | *（空）* | 可选：首次启动自动初始化管理员用户名；留空则通过 `/setup` 网页向导创建 |
+| `PORTAL_ADMIN_PASS` | *（空）* | 可选：首次启动自动初始化管理员密码；留空则通过 `/setup` 网页向导创建 |
+| `PORTAL_XUI_BASE_URL` | *（空）* | 可选：首次启动预填 `3x-ui` 地址（支持子路径如 `/panel-path`） |
+| `PORTAL_XUI_AUTH_MODE` | `session` | `bearer`（`3x-ui v3.x` API Token）或 `session`（用户名 + 密码） |
+| `PORTAL_XUI_API_TOKEN` | *（空）* | `bearer` 模式使用的 `3x-ui v3.x` Bearer Token |
+| `PORTAL_XUI_USERNAME` | *（空）* | `session` 模式使用的 `3x-ui` 管理员用户名 |
+| `PORTAL_XUI_PASSWORD` | *（空）* | `session` 模式使用的 `3x-ui` 管理员密码 |
+| `PORTAL_XUI_API_VERSION` | `auto` | `auto` \| `v3` \| `v2` |
+| `PORTAL_XUI_INSECURE` | `false` | 当 `3x-ui` 面板使用自签 HTTPS 证书时设为 `true` |
+
+<details>
+<summary><b>HTTPS 反向代理配置示例（Nginx & Caddy）</b></summary>
+
+#### Nginx
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name portal.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/portal.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/portal.example.com/privkey.pem;
+
+    client_max_body_size 512m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+#### Caddy
+
+```caddyfile
+portal.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Real-IP {remote_host}
+    }
+}
+```
+
+</details>
+
+<details>
+<summary><b>本地开发与自动化测试</b></summary>
+
+前置环境：**Go 1.26+**、**Node.js 22+**。
+
+```bash
+# 运行全部单元测试与 E2E 集成测试（开启竞态检测）
+go test -race -count=1 ./...
+
+# 启动 Go 后端开发服务
+make dev
+
+# 启动 Vue 3 前端热重载开发服务器（自动代理至 :8080）
+cd web && npm ci && npm run dev
+
+# 构建生产单二进制文件（./bin/3x-ui-portal）
+make all
+```
+
+</details>
+
+### 路线图（Roadmap）
+
+- [x] **阶段 1 MVP** — 邀请码自助注册、无金额套餐与对外入口覆盖、自适应 Clash/V2Ray 订阅、多入站流量汇总与周期重置、客户端下载托管与 Markdown 教程
+- [x] **阶段 2 单机增强** — 订阅层 HWID 设备管控与限频自助解绑、单机节点 TCP/TLS 实时探活、1:1 `3X-UI v3.12.0` 视觉统一、管理后台入站管理（`/admin/inbounds`）
+- [ ] **阶段 3 多节点扩展** — 可选多 `3x-ui` 节点注册与跨节点订阅聚合
+
+### 开源协议
+
+基于 [MIT License](./LICENSE) 开源。
