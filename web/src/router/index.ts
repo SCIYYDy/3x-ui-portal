@@ -10,6 +10,7 @@ import TutorialsView from '../views/TutorialsView.vue'
 import AdminView from '../views/AdminView.vue'
 
 import AdminOverviewTab from '../components/admin/AdminOverviewTab.vue'
+import AdminInboundsTab from '../components/admin/AdminInboundsTab.vue'
 import AdminUsersTab from '../components/admin/AdminUsersTab.vue'
 import AdminPlansTab from '../components/admin/AdminPlansTab.vue'
 import AdminInvitesTab from '../components/admin/AdminInvitesTab.vue'
@@ -67,6 +68,15 @@ const router = createRouter({
           meta: {
             title: '运维概览',
             subtitle: '站点全局统计、3x-ui 后端同步状态与单机节点探活',
+          },
+        },
+        {
+          path: 'inbounds',
+          name: 'admin-inbounds',
+          component: AdminInboundsTab,
+          meta: {
+            title: '入站管理',
+            subtitle: '管理 3x-ui 入站配置、一键启停、流量统计与传输安全参数',
           },
         },
         {

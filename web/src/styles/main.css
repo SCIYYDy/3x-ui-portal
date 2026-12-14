@@ -830,6 +830,87 @@ a:hover {
   align-items: center;
 }
 
+/* Compact Table Icon Action Buttons (mirrors 3X-UI Inbounds Menu column) */
+.icon-action-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.icon-action-btn:hover:not(:disabled) {
+  background: var(--surface-muted);
+  color: var(--accent);
+}
+
+.icon-action-btn.is-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.icon-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Ant Design 5 Toggle Switch (exact 3X-UI blue/white pill switch) */
+.ant-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+  transition: background-color 0.2s ease, opacity 0.15s ease;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+[data-theme="dark"] .ant-switch {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.ant-switch.is-checked {
+  background: var(--accent);
+}
+
+.ant-switch:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.ant-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ant-switch-handle {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 4px rgba(0, 35, 11, 0.2);
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.ant-switch.is-checked .ant-switch-handle {
+  transform: translateX(18px);
+}
+
 /* =========================================================
    Badges / AntD 5 Compact Tags (4px radius)
    ========================================================= */

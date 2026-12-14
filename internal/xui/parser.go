@@ -30,14 +30,21 @@ type ParsedNode struct {
 	XHTTPHost       string
 	XHTTPMode       string
 
-	Security      string // none | tls | reality
-	SNI           string
-	Fingerprint   string
-	ALPN          []string
-	AllowInsecure bool
-	RealityPubKey string
-	RealityShort  string
-	RealitySpider string
+	Security           string // none | tls | reality
+	SNI                string
+	CertFile           string
+	KeyFile            string
+	Fingerprint        string
+	ALPN               []string
+	AllowInsecure      bool
+	RealityDest        string
+	RealityServerNames []string
+	RealityPrivateKey  string
+	RealityPubKey      string
+	RealityShort       string
+	RealityShortIDs    []string
+	RealitySpider      string
+	SettingsClients    int
 }
 
 type rawInboundSettings struct {
@@ -55,15 +62,22 @@ type rawStreamSettings struct {
 	Network  string `json:"network"`
 	Security string `json:"security"`
 	TLSSettings *struct {
-		ServerName string   `json:"serverName"`
-		ALPN       []string `json:"alpn"`
-		Settings   *struct {
+		ServerName   string   `json:"serverName"`
+		ALPN         []string `json:"alpn"`
+		Certificates []struct {
+			CertificateFile string `json:"certificateFile"`
+			KeyFile         string `json:"keyFile"`
+		} `json:"certificates"`
+		Settings *struct {
 			Fingerprint   string `json:"fingerprint"`
 			AllowInsecure bool   `json:"allowInsecure"`
 		} `json:"settings"`
 	} `json:"tlsSettings"`
 	RealitySettings *struct {
+		Dest        string   `json:"dest"`
+		Target      string   `json:"target"`
 		ServerNames []string `json:"serverNames"`
+		PrivateKey  string   `json:"privateKey"`
 		ShortIDs    []string `json:"shortIds"`
 		Settings    *struct {
 			PublicKey   string `json:"publicKey"`
@@ -120,17 +134,18 @@ func ParseInboundNode(
 	}
 
 	node := ParsedNode{
-		InboundID:  in.ID,
-		Name:       strings.TrimSpace(in.Remark),
-		Protocol:   proto,
-		Host:       resolveBaseHost(in.Listen, defaultPublicHost, panelBaseURL),
-		Port:       in.Port,
-		UUID:       userUUID,
-		Password:   userUUID,
-		SSMethod:   rawSet.Method,
-		SSServerPW: rawSet.Password,
-		Network:    network,
-		Security:   security,
+		InboundID:       in.ID,
+		Name:            strings.TrimSpace(in.Remark),
+		Protocol:        proto,
+		Host:            resolveBaseHost(in.Listen, defaultPublicHost, panelBaseURL),
+		Port:            in.Port,
+		UUID:            userUUID,
+		Password:        userUUID,
+		SSMethod:        rawSet.Method,
+		SSServerPW:      rawSet.Password,
+		Network:         network,
+		Security:        security,
+		SettingsClients: len(rawSet.Clients),
 	}
 	if node.Name == "" {
 		node.Name = in.Tag
@@ -184,16 +199,27 @@ func ParseInboundNode(
 	if rawStream.TLSSettings != nil {
 		node.SNI = rawStream.TLSSettings.ServerName
 		node.ALPN = rawStream.TLSSettings.ALPN
+		if len(rawStream.TLSSettings.Certificates) > 0 {
+			node.CertFile = rawStream.TLSSettings.Certificates[0].CertificateFile
+			node.KeyFile = rawStream.TLSSettings.Certificates[0].KeyFile
+		}
 		if rawStream.TLSSettings.Settings != nil {
 			node.Fingerprint = rawStream.TLSSettings.Settings.Fingerprint
 			node.AllowInsecure = rawStream.TLSSettings.Settings.AllowInsecure
 		}
 	}
 	if rawStream.RealitySettings != nil {
+		node.RealityDest = strings.TrimSpace(rawStream.RealitySettings.Dest)
+		if node.RealityDest == "" {
+			node.RealityDest = strings.TrimSpace(rawStream.RealitySettings.Target)
+		}
+		node.RealityPrivateKey = strings.TrimSpace(rawStream.RealitySettings.PrivateKey)
 		if len(rawStream.RealitySettings.ServerNames) > 0 {
+			node.RealityServerNames = append([]string(nil), rawStream.RealitySettings.ServerNames...)
 			node.SNI = rawStream.RealitySettings.ServerNames[0]
 		}
 		if len(rawStream.RealitySettings.ShortIDs) > 0 {
+			node.RealityShortIDs = append([]string(nil), rawStream.RealitySettings.ShortIDs...)
 			node.RealityShort = rawStream.RealitySettings.ShortIDs[0]
 		}
 		if rawStream.RealitySettings.Settings != nil {

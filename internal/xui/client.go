@@ -48,17 +48,35 @@ type Inbound struct {
 	Total          int64           `json:"total"`
 	Remark         string          `json:"remark"`
 	Enable         bool            `json:"enable"`
+	ExpiryTime     int64           `json:"expiryTime"`
 	Listen         string          `json:"listen"`
 	Port           int             `json:"port"`
 	Protocol       string          `json:"protocol"`
 	Settings       string          `json:"settings"`
 	StreamSettings string          `json:"streamSettings"`
+	Sniffing       string          `json:"sniffing"`
 	Tag            string          `json:"tag"`
 	ClientStats    []ClientTraffic `json:"clientStats"`
 }
 
-// UnmarshalJSON supports both 3x-ui v2 (settings/streamSettings encoded as JSON strings)
-// and 3x-ui v3.x (settings/streamSettings returned directly as JSON objects).
+// InboundMutation is the payload sent to 3x-ui /panel/api/inbounds/add and /update/:id.
+type InboundMutation struct {
+	Up             int64  `json:"up"`
+	Down           int64  `json:"down"`
+	Total          int64  `json:"total"`
+	Remark         string `json:"remark"`
+	Enable         bool   `json:"enable"`
+	ExpiryTime     int64  `json:"expiryTime"`
+	Listen         string `json:"listen"`
+	Port           int    `json:"port"`
+	Protocol       string `json:"protocol"`
+	Settings       string `json:"settings"`
+	StreamSettings string `json:"streamSettings"`
+	Sniffing       string `json:"sniffing"`
+}
+
+// UnmarshalJSON supports both 3x-ui v2 (settings/streamSettings/sniffing encoded as JSON strings)
+// and 3x-ui v3.x (settings/streamSettings/sniffing returned directly as JSON objects).
 func (in *Inbound) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		ID             int             `json:"id"`
@@ -67,11 +85,13 @@ func (in *Inbound) UnmarshalJSON(data []byte) error {
 		Total          int64           `json:"total"`
 		Remark         string          `json:"remark"`
 		Enable         bool            `json:"enable"`
+		ExpiryTime     int64           `json:"expiryTime"`
 		Listen         string          `json:"listen"`
 		Port           int             `json:"port"`
 		Protocol       string          `json:"protocol"`
 		Settings       json.RawMessage `json:"settings"`
 		StreamSettings json.RawMessage `json:"streamSettings"`
+		Sniffing       json.RawMessage `json:"sniffing"`
 		Tag            string          `json:"tag"`
 		ClientStats    []ClientTraffic `json:"clientStats"`
 	}
@@ -84,11 +104,13 @@ func (in *Inbound) UnmarshalJSON(data []byte) error {
 	in.Total = raw.Total
 	in.Remark = raw.Remark
 	in.Enable = raw.Enable
+	in.ExpiryTime = raw.ExpiryTime
 	in.Listen = raw.Listen
 	in.Port = raw.Port
 	in.Protocol = raw.Protocol
 	in.Settings = decodeFlexibleJSONString(raw.Settings)
 	in.StreamSettings = decodeFlexibleJSONString(raw.StreamSettings)
+	in.Sniffing = decodeFlexibleJSONString(raw.Sniffing)
 	in.Tag = raw.Tag
 	in.ClientStats = raw.ClientStats
 	return nil
@@ -405,6 +427,219 @@ func (c *Client) ListInbounds(ctx context.Context) ([]Inbound, error) {
 		list = []Inbound{}
 	}
 	return list, nil
+}
+
+const defaultInboundSniffing = `{"enabled":true,"destOverride":["http","tls","quic","fakedns"],"metadataOnly":false,"routeOnly":false}`
+
+// GetInbound locates a single inbound by ID via ListInbounds (compatible across v2 and v3).
+func (c *Client) GetInbound(ctx context.Context, id int) (*Inbound, error) {
+	list, err := c.ListInbounds(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].ID == id {
+			in := list[i]
+			return &in, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: inbound %d not found", ErrAPIError, id)
+}
+
+func decodeOptionalInboundObj(raw json.RawMessage) (*Inbound, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var in Inbound
+	if err := json.Unmarshal(trimmed, &in); err != nil {
+		return nil, fmt.Errorf("parse inbound: %w", err)
+	}
+	return &in, nil
+}
+
+// MergeInboundSettingsPreservingClients merges existing settings.clients into newSettingsJSON
+// so updating an inbound never accidentally wipes out existing members' clients.
+func MergeInboundSettingsPreservingClients(existingSettingsJSON, newSettingsJSON string) string {
+	var existingMap map[string]any
+	if strings.TrimSpace(existingSettingsJSON) != "" {
+		_ = json.Unmarshal([]byte(existingSettingsJSON), &existingMap)
+	}
+	var existingClients []any
+	if existingMap != nil {
+		if rawClients, ok := existingMap["clients"]; ok {
+			if slice, ok := rawClients.([]any); ok && len(slice) > 0 {
+				existingClients = slice
+			}
+		}
+	}
+
+	var newMap map[string]any
+	if strings.TrimSpace(newSettingsJSON) != "" {
+		if err := json.Unmarshal([]byte(newSettingsJSON), &newMap); err != nil {
+			// If newSettingsJSON cannot be parsed as a JSON object, fall back to existing.
+			if existingSettingsJSON != "" {
+				return existingSettingsJSON
+			}
+			return newSettingsJSON
+		}
+	}
+	if newMap == nil {
+		newMap = make(map[string]any)
+		for k, v := range existingMap {
+			newMap[k] = v
+		}
+	}
+
+	if len(existingClients) > 0 {
+		newMap["clients"] = existingClients
+	} else if _, exists := newMap["clients"]; !exists {
+		newMap["clients"] = []any{}
+	}
+
+	b, err := json.Marshal(newMap)
+	if err != nil {
+		return newSettingsJSON
+	}
+	return string(b)
+}
+
+func (c *Client) AddInbound(ctx context.Context, mut InboundMutation) (*Inbound, error) {
+	if strings.TrimSpace(mut.Sniffing) == "" {
+		mut.Sniffing = defaultInboundSniffing
+	}
+	env, err := c.doJSON(ctx, http.MethodPost, "/panel/api/inbounds/add", mut)
+	if err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return decodeOptionalInboundObj(env.Obj)
+}
+
+// UpdateInbound updates an existing inbound while strictly preserving its existing settings.clients.
+func (c *Client) UpdateInbound(ctx context.Context, id int, mut InboundMutation) (*Inbound, error) {
+	existing, err := c.GetInbound(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	mut.Settings = MergeInboundSettingsPreservingClients(existing.Settings, mut.Settings)
+	if strings.TrimSpace(mut.StreamSettings) == "" {
+		mut.StreamSettings = existing.StreamSettings
+	}
+	if strings.TrimSpace(mut.Sniffing) == "" {
+		if strings.TrimSpace(existing.Sniffing) != "" {
+			mut.Sniffing = existing.Sniffing
+		} else {
+			mut.Sniffing = defaultInboundSniffing
+		}
+	}
+	if mut.Up == 0 && existing.Up > 0 {
+		mut.Up = existing.Up
+	}
+	if mut.Down == 0 && existing.Down > 0 {
+		mut.Down = existing.Down
+	}
+
+	path := fmt.Sprintf("/panel/api/inbounds/update/%d", id)
+	env, err := c.doJSON(ctx, http.MethodPost, path, mut)
+	if err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return decodeOptionalInboundObj(env.Obj)
+}
+
+func (c *Client) SetInboundEnable(ctx context.Context, id int, enable bool) error {
+	if c.useV3First() {
+		path := fmt.Sprintf("/panel/api/inbounds/setEnable/%d", id)
+		env, err := c.doJSON(ctx, http.MethodPost, path, map[string]bool{"enable": enable})
+		if err == nil {
+			if !env.Success {
+				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+			}
+			c.setResolvedVersion(model.XUIAPIVersionV3)
+			return nil
+		}
+		if c.cfg.APIVersion == model.XUIAPIVersionV3 || !isRouteNotFound(err) {
+			return err
+		}
+		c.setResolvedVersion(model.XUIAPIVersionV2)
+	}
+
+	existing, err := c.GetInbound(ctx, id)
+	if err != nil {
+		return err
+	}
+	mut := InboundMutation{
+		Up:             existing.Up,
+		Down:           existing.Down,
+		Total:          existing.Total,
+		Remark:         existing.Remark,
+		Enable:         enable,
+		ExpiryTime:     existing.ExpiryTime,
+		Listen:         existing.Listen,
+		Port:           existing.Port,
+		Protocol:       existing.Protocol,
+		Settings:       existing.Settings,
+		StreamSettings: existing.StreamSettings,
+		Sniffing:       existing.Sniffing,
+	}
+	if strings.TrimSpace(mut.Sniffing) == "" {
+		mut.Sniffing = defaultInboundSniffing
+	}
+	path := fmt.Sprintf("/panel/api/inbounds/update/%d", id)
+	env, err := c.doJSON(ctx, http.MethodPost, path, mut)
+	if err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return nil
+}
+
+func (c *Client) ResetInboundTraffic(ctx context.Context, id int) error {
+	if c.useV3First() {
+		path := fmt.Sprintf("/panel/api/inbounds/%d/resetTraffic", id)
+		env, err := c.doJSON(ctx, http.MethodPost, path, nil)
+		if err == nil {
+			if !env.Success {
+				return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+			}
+			c.setResolvedVersion(model.XUIAPIVersionV3)
+			return nil
+		}
+		if c.cfg.APIVersion == model.XUIAPIVersionV3 || !isRouteNotFound(err) {
+			return err
+		}
+		c.setResolvedVersion(model.XUIAPIVersionV2)
+	}
+
+	path := fmt.Sprintf("/panel/api/inbounds/resetAllClientTraffics/%d", id)
+	env, err := c.doJSON(ctx, http.MethodPost, path, nil)
+	if err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return nil
+}
+
+func (c *Client) DeleteInbound(ctx context.Context, id int) error {
+	path := fmt.Sprintf("/panel/api/inbounds/del/%d", id)
+	env, err := c.doJSON(ctx, http.MethodPost, path, nil)
+	if err != nil {
+		return err
+	}
+	if !env.Success {
+		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	return nil
 }
 
 func (c *Client) buildClientEntry(spec ClientSpec) map[string]any {

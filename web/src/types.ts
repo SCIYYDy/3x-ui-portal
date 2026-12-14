@@ -138,11 +138,31 @@ export interface XUIInboundSummary {
   listen: string
   port: number
   enable: boolean
+  up?: number
+  down?: number
+  total?: number
+  expiry_time?: number
+  tag?: string
   network: string
   security: string
   sni: string
+  cert_file?: string
+  key_file?: string
   ws_path: string
   ws_host: string
+  grpc_service_name?: string
+  xhttp_path?: string
+  xhttp_host?: string
+  xhttp_mode?: string
+  reality_dest?: string
+  reality_server_names?: string[]
+  reality_private_key?: string
+  reality_short_ids?: string[]
+  ss_method?: string
+  ss_password?: string
+  raw_settings?: string
+  raw_stream_settings?: string
+  raw_sniffing?: string
   client_count: number
 }
 
