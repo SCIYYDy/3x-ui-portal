@@ -204,6 +204,58 @@ CREATE TABLE IF NOT EXISTS device_unbind_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_device_unbind_logs_user_created ON device_unbind_logs(user_id, actor, created_at);
+
+CREATE TABLE IF NOT EXISTS traffic_hourly (
+	hour_ts INTEGER PRIMARY KEY,
+	nic_rx_bytes INTEGER NOT NULL DEFAULT 0,
+	nic_tx_bytes INTEGER NOT NULL DEFAULT 0,
+	node_managed_up_bytes INTEGER NOT NULL DEFAULT 0,
+	node_managed_down_bytes INTEGER NOT NULL DEFAULT 0,
+	node_unmanaged_up_bytes INTEGER NOT NULL DEFAULT 0,
+	node_unmanaged_down_bytes INTEGER NOT NULL DEFAULT 0,
+	portal_download_bytes INTEGER NOT NULL DEFAULT 0,
+	portal_web_bytes INTEGER NOT NULL DEFAULT 0,
+	non_node_other_bytes INTEGER NOT NULL DEFAULT 0,
+	nic_source TEXT NOT NULL DEFAULT '',
+	sample_count INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS traffic_daily (
+	day_date TEXT PRIMARY KEY,
+	nic_rx_bytes INTEGER NOT NULL DEFAULT 0,
+	nic_tx_bytes INTEGER NOT NULL DEFAULT 0,
+	node_managed_up_bytes INTEGER NOT NULL DEFAULT 0,
+	node_managed_down_bytes INTEGER NOT NULL DEFAULT 0,
+	node_unmanaged_up_bytes INTEGER NOT NULL DEFAULT 0,
+	node_unmanaged_down_bytes INTEGER NOT NULL DEFAULT 0,
+	portal_download_bytes INTEGER NOT NULL DEFAULT 0,
+	portal_web_bytes INTEGER NOT NULL DEFAULT 0,
+	non_node_other_bytes INTEGER NOT NULL DEFAULT 0,
+	peak_non_node_hour_bytes INTEGER NOT NULL DEFAULT 0,
+	sample_count INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS traffic_top_items (
+	hour_ts INTEGER NOT NULL,
+	category TEXT NOT NULL,
+	item_key TEXT NOT NULL,
+	source_ip TEXT NOT NULL DEFAULT '',
+	dst_port INTEGER NOT NULL DEFAULT 0,
+	proto TEXT NOT NULL DEFAULT '',
+	actor TEXT NOT NULL DEFAULT '',
+	target TEXT NOT NULL DEFAULT '',
+	rx_bytes INTEGER NOT NULL DEFAULT 0,
+	tx_bytes INTEGER NOT NULL DEFAULT 0,
+	total_bytes INTEGER NOT NULL DEFAULT 0,
+	conn_count INTEGER NOT NULL DEFAULT 0,
+	last_seen_at DATETIME NOT NULL,
+	PRIMARY KEY (hour_ts, category, item_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_traffic_top_items_hour_cat_total ON traffic_top_items(hour_ts, category, total_bytes DESC);
+CREATE INDEX IF NOT EXISTS idx_traffic_top_items_hour_ip ON traffic_top_items(hour_ts, source_ip);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return err

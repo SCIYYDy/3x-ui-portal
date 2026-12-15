@@ -93,10 +93,14 @@ type SiteSettings struct {
 	SubUpdateInterval     int       `json:"sub_update_interval"` // hours
 	DefaultPublicHost     string    `json:"default_public_host"`
 	ClashRulesTemplate    string    `json:"clash_rules_template"`
-	HWIDEnforceMode       string    `json:"hwid_enforce_mode"`        // "off" | "track" | "strict"
-	SelfUnbindWeeklyLimit int       `json:"self_unbind_weekly_limit"` // 0 = disabled, default 2
-	ProbeIntervalSeconds  int       `json:"probe_interval_seconds"`   // default 120, min 10
-	XUI                   XUIConfig `json:"xui"`
+	HWIDEnforceMode              string    `json:"hwid_enforce_mode"`               // "off" | "track" | "strict"
+	SelfUnbindWeeklyLimit        int       `json:"self_unbind_weekly_limit"`        // 0 = disabled, default 2
+	ProbeIntervalSeconds         int       `json:"probe_interval_seconds"`          // default 120, min 10
+	TrafficSampleIntervalSeconds int       `json:"traffic_sample_interval_seconds"` // default 300, min 30
+	TrafficNICFactor             float64   `json:"traffic_nic_factor"`              // default 2.0, range 1.0..4.0
+	TrafficAlertRatioPercent     int       `json:"traffic_alert_ratio_percent"`     // default 30, range 1..100
+	TrafficAlertMinMB            int       `json:"traffic_alert_min_mb"`            // default 1024, min 0
+	XUI                          XUIConfig `json:"xui"`
 }
 
 // PlanInboundBinding maps a 3x-ui inbound into a plan with optional public endpoint overrides

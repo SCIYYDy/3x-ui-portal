@@ -50,3 +50,45 @@ func TestSessionTTLHoursConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestTrafficMonitorConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		t.Setenv("PORTAL_TRAFFIC_SAMPLE_INTERVAL", "")
+		t.Setenv("PORTAL_ACCESS_LOG_PATH", "")
+		t.Setenv("PORTAL_CONNTRACK_MODE", "")
+		cfg := config.Load()
+		if cfg.TrafficSampleInterval != 300*time.Second || cfg.TrafficSampleIntervalSet {
+			t.Fatalf("unexpected default interval: %v set=%v", cfg.TrafficSampleInterval, cfg.TrafficSampleIntervalSet)
+		}
+		if cfg.AccessLogPath != "" {
+			t.Fatalf("expected empty AccessLogPath, got %q", cfg.AccessLogPath)
+		}
+		if cfg.ConntrackMode != "auto" {
+			t.Fatalf("expected default ConntrackMode=auto, got %q", cfg.ConntrackMode)
+		}
+	})
+
+	t.Run("custom and bounds", func(t *testing.T) {
+		t.Setenv("PORTAL_TRAFFIC_SAMPLE_INTERVAL", "10")
+		t.Setenv("PORTAL_ACCESS_LOG_PATH", " /var/log/nginx/access.log ")
+		t.Setenv("PORTAL_CONNTRACK_MODE", "OFF")
+		cfg := config.Load()
+		if cfg.TrafficSampleInterval != 30*time.Second || !cfg.TrafficSampleIntervalSet {
+			t.Fatalf("expected clamped 30s set=true, got %v set=%v", cfg.TrafficSampleInterval, cfg.TrafficSampleIntervalSet)
+		}
+		if cfg.AccessLogPath != "/var/log/nginx/access.log" {
+			t.Fatalf("unexpected AccessLogPath: %q", cfg.AccessLogPath)
+		}
+		if cfg.ConntrackMode != "off" {
+			t.Fatalf("expected ConntrackMode=off, got %q", cfg.ConntrackMode)
+		}
+	})
+
+	t.Run("invalid conntrack mode falls back to auto", func(t *testing.T) {
+		t.Setenv("PORTAL_CONNTRACK_MODE", "bogus")
+		cfg := config.Load()
+		if cfg.ConntrackMode != "auto" {
+			t.Fatalf("expected fallback auto, got %q", cfg.ConntrackMode)
+		}
+	})
+}

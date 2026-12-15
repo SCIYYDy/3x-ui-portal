@@ -15,6 +15,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 )
 
 // memberUserDTO intentionally omits raw_traffic_* so members only see billed traffic.
@@ -341,6 +342,11 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	if displayName == "" {
 		displayName = sanitizeFileName(item.StoredName)
 	}
+	targetLabel := displayName
+	if strings.TrimSpace(item.Name) != "" && item.Name != displayName {
+		targetLabel = fmt.Sprintf("%s (%s)", strings.TrimSpace(item.Name), displayName)
+	}
+	setTrafficTarget(r.Context(), traffic.CategoryPortalDownload, fmt.Sprintf("%s #%d", targetLabel, item.ID))
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, displayName, url.PathEscape(displayName)))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	if item.SHA256 != "" {

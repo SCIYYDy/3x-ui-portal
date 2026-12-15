@@ -10,6 +10,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
+	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
@@ -29,6 +30,8 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	setTrafficActor(r.Context(), u.Username)
+	setTrafficTarget(r.Context(), traffic.CategoryPortalWeb, "/sub")
 
 	now := s.nowFunc()
 	if u.Status != model.UserStatusActive {

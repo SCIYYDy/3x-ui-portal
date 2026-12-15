@@ -19,6 +19,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/server"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
+	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 )
 
 func main() {
@@ -50,12 +51,15 @@ func main() {
 	authMgr := auth.NewManagerWithTTL(jwtSecret, cfg.CookieSecure, cfg.SessionTTL)
 	sy := syncer.New(st, cfg.SyncInterval, logger)
 	pr := probe.New(st, cfg.ProbeInterval, logger)
+	tc := traffic.New(st, cfg, logger)
 	srv := server.New(cfg, st, authMgr, sy, pr, logger)
+	srv.SetTrafficCollector(tc)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go sy.Run(runCtx)
 	go pr.Run(runCtx)
+	go tc.Run(runCtx)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -143,6 +147,13 @@ func bootstrapInitialData(ctx context.Context, cfg config.Config, st *store.Stor
 		envSec := int(cfg.ProbeInterval.Seconds())
 		if envSec >= 10 && settings.ProbeIntervalSeconds == 120 && envSec != 120 {
 			settings.ProbeIntervalSeconds = envSec
+			changed = true
+		}
+	}
+	if cfg.TrafficSampleIntervalSet {
+		envSec := int(cfg.TrafficSampleInterval.Seconds())
+		if envSec >= 30 && settings.TrafficSampleIntervalSeconds == 300 && envSec != 300 {
+			settings.TrafficSampleIntervalSeconds = envSec
 			changed = true
 		}
 	}

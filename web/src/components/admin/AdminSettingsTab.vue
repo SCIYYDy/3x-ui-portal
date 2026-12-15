@@ -93,6 +93,34 @@
               </div>
             </div>
           </div>
+
+          <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-subtle);">
+            <h4 style="margin: 0 0 10px; font-size: 14px;">网卡流量监控设置</h4>
+            <div class="grid-2" style="gap: 10px;">
+              <div class="form-group">
+                <label class="form-label">采样周期（秒）</label>
+                <input v-model.number="form.traffic_sample_interval_seconds" type="number" min="30" class="input" />
+                <div class="form-hint">默认 300 秒（5 分钟，最低 30 秒）。</div>
+              </div>
+              <div class="form-group">
+                <label class="form-label">网卡双向折算系数（1.0–4.0）</label>
+                <input v-model.number="form.traffic_nic_factor" type="number" min="1" max="4" step="0.1" class="input" />
+                <div class="form-hint">代理转发需进出两次网卡，默认 2.0；绝不影响套餐倍率。</div>
+              </div>
+            </div>
+            <div class="grid-2" style="gap: 10px;">
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label">非节点异常告警占比（%）</label>
+                <input v-model.number="form.traffic_alert_ratio_percent" type="number" min="1" max="100" class="input" />
+                <div class="form-hint">默认 30%，超过占比且达阈值时触发警告徽章。</div>
+              </div>
+              <div class="form-group" style="margin-bottom: 0;">
+                <label class="form-label">非节点告警最低流量阈值（MB）</label>
+                <input v-model.number="form.traffic_alert_min_mb" type="number" min="0" class="input" />
+                <div class="form-hint">默认 1024 MB，防止低流量时段误报。</div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -196,6 +224,10 @@ const form = reactive<SiteSettings>({
   hwid_enforce_mode: 'track',
   self_unbind_weekly_limit: 2,
   probe_interval_seconds: 120,
+  traffic_sample_interval_seconds: 300,
+  traffic_nic_factor: 2.0,
+  traffic_alert_ratio_percent: 30,
+  traffic_alert_min_mb: 1024,
   xui: {
     base_url: '',
     auth_mode: 'session',

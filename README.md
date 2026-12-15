@@ -213,6 +213,9 @@ flowchart LR
 | `PORTAL_TRUST_PROXY` | `true` | 是否信任反代透传的 `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` |
 | `PORTAL_SYNC_INTERVAL` | `60` | 多入站流量汇总与超流/到期检查周期（秒，最低 `5`） |
 | `PORTAL_PROBE_INTERVAL` | `120` | 单机节点实时探活周期（秒，最低 `10`，亦可在管理后台动态调整） |
+| `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | 网卡流量监控采样周期（秒，默认 `300`，最低 `30`，亦可在管理后台动态调整） |
+| `PORTAL_ACCESS_LOG_PATH` | *（空）* | 可选：Nginx / Caddy 访问日志只读路径（留空关闭，用于反代层来源 IP 溯源） |
+| `PORTAL_CONNTRACK_MODE` | `auto` | Linux 内核 `nf_conntrack` 连接销毁记账模式：`auto`（自动检测权限与内核开关并优雅降级）\| `off` |
 | `PORTAL_ADMIN_USER` | *（空）* | 可选：首次启动自动初始化管理员用户名；留空则通过 `/setup` 网页向导创建 |
 | `PORTAL_ADMIN_PASS` | *（空）* | 可选：首次启动自动初始化管理员密码；留空则通过 `/setup` 网页向导创建 |
 | `PORTAL_XUI_BASE_URL` | *（空）* | 可选：首次启动预填 `3x-ui` 地址（支持子路径如 `/panel-path`） |

@@ -19,9 +19,13 @@ type Config struct {
 	AdminUser        string
 	AdminPass        string
 	SyncInterval     time.Duration
-	ProbeInterval    time.Duration
-	ProbeIntervalSet bool
-	PublicBaseURL    string
+	ProbeInterval            time.Duration
+	ProbeIntervalSet         bool
+	TrafficSampleInterval    time.Duration
+	TrafficSampleIntervalSet bool
+	AccessLogPath            string
+	ConntrackMode            string
+	PublicBaseURL            string
 	CookieSecure     bool
 	TrustProxy       bool
 
@@ -51,6 +55,17 @@ func Load() Config {
 		probeSec = 10
 	}
 
+	trafficEnvRaw := strings.TrimSpace(os.Getenv("PORTAL_TRAFFIC_SAMPLE_INTERVAL"))
+	trafficSec := getEnvInt("PORTAL_TRAFFIC_SAMPLE_INTERVAL", 300)
+	if trafficSec < 30 {
+		trafficSec = 30
+	}
+
+	conntrackMode := strings.ToLower(getEnv("PORTAL_CONNTRACK_MODE", "auto"))
+	if conntrackMode != "off" {
+		conntrackMode = "auto"
+	}
+
 	sessionTTLHours := getEnvInt("PORTAL_SESSION_TTL_HOURS", 6)
 	if sessionTTLHours < 1 {
 		sessionTTLHours = 1
@@ -69,9 +84,13 @@ func Load() Config {
 		AdminUser:             strings.TrimSpace(os.Getenv("PORTAL_ADMIN_USER")),
 		AdminPass:             os.Getenv("PORTAL_ADMIN_PASS"),
 		SyncInterval:          time.Duration(syncSec) * time.Second,
-		ProbeInterval:         time.Duration(probeSec) * time.Second,
-		ProbeIntervalSet:      probeEnvRaw != "",
-		PublicBaseURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_PUBLIC_BASE_URL")), "/"),
+		ProbeInterval:            time.Duration(probeSec) * time.Second,
+		ProbeIntervalSet:         probeEnvRaw != "",
+		TrafficSampleInterval:    time.Duration(trafficSec) * time.Second,
+		TrafficSampleIntervalSet: trafficEnvRaw != "",
+		AccessLogPath:            strings.TrimSpace(os.Getenv("PORTAL_ACCESS_LOG_PATH")),
+		ConntrackMode:            conntrackMode,
+		PublicBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_PUBLIC_BASE_URL")), "/"),
 		CookieSecure:          getEnvBool("PORTAL_COOKIE_SECURE", false),
 		TrustProxy:            getEnvBool("PORTAL_TRUST_PROXY", true),
 		XUIBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_XUI_BASE_URL")), "/"),

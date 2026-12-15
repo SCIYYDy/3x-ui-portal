@@ -22,6 +22,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
+	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 	"github.com/SCIYYDy/3x-ui-portal/internal/webui"
 )
 
@@ -35,6 +36,7 @@ type Server struct {
 	auth         *auth.Manager
 	syncer       *syncer.Syncer
 	prober       *probe.Prober
+	traffic      *traffic.Collector
 	logger       *slog.Logger
 	loginLimiter *auth.RateLimiter
 	regLimiter   *auth.RateLimiter
@@ -49,12 +51,14 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 	if pr == nil {
 		pr = probe.New(st, cfg.ProbeInterval, logger)
 	}
+	tc := traffic.New(st, cfg, logger)
 	s := &Server{
 		cfg:          cfg,
 		store:        st,
 		auth:         authMgr,
 		syncer:       sy,
 		prober:       pr,
+		traffic:      tc,
 		logger:       logger,
 		loginLimiter: auth.NewRateLimiter(20, time.Minute),
 		regLimiter:   auth.NewRateLimiter(15, time.Minute),
@@ -68,7 +72,22 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 func (s *Server) SetNowFunc(fn func() time.Time) {
 	if fn != nil {
 		s.nowFunc = fn
+		if s.traffic != nil {
+			s.traffic.SetNowFunc(fn)
+		}
 	}
+}
+
+// SetTrafficCollector replaces the server's traffic collector (e.g. shared with background Run loop).
+func (s *Server) SetTrafficCollector(tc *traffic.Collector) {
+	if tc != nil {
+		s.traffic = tc
+	}
+}
+
+// TrafficCollector returns the active traffic collector attached to this server.
+func (s *Server) TrafficCollector() *traffic.Collector {
+	return s.traffic
 }
 
 // SetRateLimits allows tests to customize rate limit thresholds.
@@ -85,6 +104,7 @@ func (s *Server) setupRoutes() {
 	r := chi.NewRouter()
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	r.Use(s.trafficMetricsMiddleware)
 	r.Use(middleware.Compress(5))
 
 	// Health & Subscription (unauthenticated)
@@ -133,6 +153,9 @@ func (s *Server) setupRoutes() {
 			adm.Post("/sync", s.handleAdminTriggerSync)
 			adm.Get("/nodes/status", s.handleAdminNodesStatus)
 			adm.Post("/nodes/probe", s.handleAdminTriggerProbe)
+			adm.Get("/traffic/summary", s.handleAdminTrafficSummary)
+			adm.Get("/traffic/non-node/top", s.handleAdminTrafficNonNodeTop)
+			adm.Post("/traffic/sample", s.handleAdminTrafficSample)
 
 			adm.Get("/plans", s.handleAdminListPlans)
 			adm.Post("/plans", s.handleAdminCreatePlan)
@@ -228,6 +251,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "账号不存在或已失效")
 			return
 		}
+		setTrafficActor(r.Context(), u.Username)
 		ctx := context.WithValue(r.Context(), ctxKeyUser, u)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
