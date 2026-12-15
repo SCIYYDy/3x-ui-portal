@@ -151,15 +151,21 @@ func TestChaosTrafficMiddlewareFlusherUnwrapChunkedAndCompress(t *testing.T) {
 		t.Fatalf("gunzipped length mismatch: %d vs %d", len(plainGZ), len(bodyID))
 	}
 
-	compItems := srv.traffic.Aggregator().Drain()
 	var idRecorded, gzRecorded int64
-	for _, it := range compItems {
-		if it.SourceIP == "203.0.113.1" {
-			idRecorded = it.TxBytes
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, it := range srv.traffic.Aggregator().Drain() {
+			if it.SourceIP == "203.0.113.1" {
+				idRecorded += it.TxBytes
+			}
+			if it.SourceIP == "203.0.113.2" {
+				gzRecorded += it.TxBytes
+			}
 		}
-		if it.SourceIP == "203.0.113.2" {
-			gzRecorded = it.TxBytes
+		if idRecorded > 0 && gzRecorded > 0 {
+			break
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if idRecorded != int64(len(bodyID)) {
 		t.Fatalf("identity wire bytes mismatch: recorded=%d actual=%d", idRecorded, len(bodyID))
@@ -305,16 +311,25 @@ func TestChaosTrafficAPIInvalidParamsBoundaryValuesDownloadAuthAndConcurrentSamp
 		t.Fatalf("download status=%d len=%d", dlResp.StatusCode, len(gotDL))
 	}
 
-	dlItems := srv.traffic.Aggregator().Drain()
 	var matchedDL bool
-	for _, it := range dlItems {
-		if it.Category == traffic.CategoryPortalDownload {
-			if it.Actor != "charlie" || it.SourceIP != "198.51.100.123" ||
-				!strings.Contains(it.Target, "v2rayn-win64.zip") || it.TxBytes != 64*KB {
-				t.Fatalf("download attribution mismatch: %+v", it)
+	var dlItems []store.TrafficTopItem
+	dlDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dlDeadline) {
+		batch := srv.traffic.Aggregator().Drain()
+		dlItems = append(dlItems, batch...)
+		for _, it := range batch {
+			if it.Category == traffic.CategoryPortalDownload {
+				if it.Actor != "charlie" || it.SourceIP != "198.51.100.123" ||
+					!strings.Contains(it.Target, "v2rayn-win64.zip") || it.TxBytes != 64*KB {
+					t.Fatalf("download attribution mismatch: %+v", it)
+				}
+				matchedDL = true
 			}
-			matchedDL = true
 		}
+		if matchedDL {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if !matchedDL {
 		t.Fatalf("expected portal_download record for charlie, got %+v", dlItems)
