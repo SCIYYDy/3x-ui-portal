@@ -3,6 +3,7 @@ package syncer_test
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -595,5 +596,128 @@ func TestSyncerPlanChangeBaselinePreventsDoubleBilling(t *testing.T) {
 	}
 	if uAfter.RawTrafficUpBytes != 2*MB+512*1024 || uAfter.RawTrafficDownBytes != 8*MB+1536*1024 {
 		t.Fatalf("unexpected raw baseline after sync: up=%d down=%d", uAfter.RawTrafficUpBytes, uAfter.RawTrafficDownBytes)
+	}
+}
+
+func TestChaosSyncerHugeDeltaOverflowAndDisabledUserPreservation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "syncer_chaos.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	backend := newFakeXUIBackend()
+	ts := httptest.NewServer(backend)
+	defer ts.Close()
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{
+		BaseURL:    ts.URL,
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   "test-token",
+		APIVersion: model.XUIAPIVersionV3,
+	}
+	if err := st.SaveSiteSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	plan20x, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "极速20x",
+		TrafficLimitGB: 100,
+		TrafficRate:    20.0,
+		ValidDays:      30,
+		DeviceLimit:    2,
+		ResetCycle:     model.ResetCycleNone,
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "In1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+
+	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	expFuture := t0.Add(30 * 24 * time.Hour)
+	expPast := t0.Add(-24 * time.Hour)
+
+	const TB int64 = 1024 * 1024 * 1024 * 1024
+	const PB int64 = 1024 * TB
+
+	uWhale, err := st.CreateUser(ctx, model.User{
+		Username:          "whale_500tb",
+		PasswordHash:      "h",
+		Role:              model.RoleMember,
+		Status:            model.UserStatusActive,
+		PlanID:            &plan20x.ID,
+		SubToken:          "tok_whale",
+		ClientUUID:        "uuid-whale",
+		XUIEmail:          "whale_500tb",
+		TrafficLimitBytes: 100 * TB,
+		ExpiresAt:         &expFuture,
+	})
+	if err != nil {
+		t.Fatalf("create whale: %v", err)
+	}
+
+	uDisabled, err := st.CreateUser(ctx, model.User{
+		Username:          "banned_expired",
+		PasswordHash:      "h",
+		Role:              model.RoleMember,
+		Status:            model.UserStatusDisabled,
+		PlanID:            &plan20x.ID,
+		SubToken:          "tok_banned",
+		ClientUUID:        "uuid-banned",
+		XUIEmail:          "banned_expired",
+		TrafficLimitBytes: 100 * TB,
+		ExpiresAt:         &expPast,
+	})
+	if err != nil {
+		t.Fatalf("create disabled user: %v", err)
+	}
+
+	backend.mu.Lock()
+	backend.clients["whale_500tb-in1"] = &fakeClientState{
+		InboundID: 1, Email: "whale_500tb-in1", UUID: uWhale.ClientUUID, Enable: true,
+		Up:   500 * TB, // 500 TB * 20x = 10,000 TB
+		Down: 50 * PB,  // 50 PB * 20x = 1,000 PB (naive delta*200 overflows int64!)
+	}
+	backend.clients["banned_expired-in1"] = &fakeClientState{
+		InboundID: 1, Email: "banned_expired-in1", UUID: uDisabled.ClientUUID, Enable: false,
+	}
+	backend.mu.Unlock()
+
+	sy := syncer.New(st, time.Minute, nil)
+	if _, err := sy.SyncOnce(ctx, t0); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	whaleAfter, _ := st.GetUserByID(ctx, uWhale.ID)
+	wantUp := 500 * TB * 20
+	wantDown := 50 * PB * 20
+	if whaleAfter.TrafficUpBytes != wantUp || whaleAfter.TrafficDownBytes != wantDown || whaleAfter.TrafficUsedBytes != wantUp+wantDown {
+		t.Fatalf("large delta billing overflow/mismatch: got up=%d down=%d used=%d, want up=%d down=%d",
+			whaleAfter.TrafficUpBytes, whaleAfter.TrafficDownBytes, whaleAfter.TrafficUsedBytes, wantUp, wantDown)
+	}
+	if whaleAfter.Status != model.UserStatusTrafficExceeded {
+		t.Fatalf("expected whale traffic_exceeded, got %s", whaleAfter.Status)
+	}
+
+	// Extreme saturation: MaxInt64/2 at 20x must saturate at MaxInt64, never wrap negative
+	backend.mu.Lock()
+	backend.clients["whale_500tb-in1"].Up = math.MaxInt64 / 2
+	backend.mu.Unlock()
+	if _, err := sy.SyncOnce(ctx, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("SyncOnce saturation: %v", err)
+	}
+	whaleSat, _ := st.GetUserByID(ctx, uWhale.ID)
+	if whaleSat.TrafficUpBytes != math.MaxInt64 || whaleSat.TrafficUsedBytes != math.MaxInt64 {
+		t.Fatalf("expected MaxInt64 saturation without negative wrap, got up=%d used=%d", whaleSat.TrafficUpBytes, whaleSat.TrafficUsedBytes)
+	}
+
+	// Manually disabled user whose expires_at is in the past MUST remain disabled (never morphed to expired)
+	bannedAfter, _ := st.GetUserByID(ctx, uDisabled.ID)
+	if bannedAfter.Status != model.UserStatusDisabled {
+		t.Fatalf("manually disabled user must remain disabled after expiry sync, got %s", bannedAfter.Status)
 	}
 }

@@ -345,3 +345,334 @@ CREATE TABLE users (
 		t.Fatalf("expected billed traffic preserved at %d, got %d", histUp+histDown, u2.TrafficUsedBytes)
 	}
 }
+
+func TestChaosLegacyUpgradeIdempotentThreeOpens(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy_3x.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	legacySchema := `
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at DATETIME NOT NULL);
+CREATE TABLE plans (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '',
+	traffic_limit_gb REAL NOT NULL DEFAULT 0, valid_days INTEGER NOT NULL DEFAULT 0,
+	device_limit INTEGER NOT NULL DEFAULT 0, reset_cycle TEXT NOT NULL DEFAULT 'monthly',
+	inbound_bindings_json TEXT NOT NULL DEFAULT '[]', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+);
+CREATE TABLE users (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'member', status TEXT NOT NULL DEFAULT 'active',
+	plan_id INTEGER REFERENCES plans(id) ON DELETE SET NULL, sub_token TEXT NOT NULL UNIQUE,
+	client_uuid TEXT NOT NULL, xui_email TEXT NOT NULL UNIQUE,
+	traffic_limit_bytes INTEGER NOT NULL DEFAULT 0, traffic_used_bytes INTEGER NOT NULL DEFAULT 0,
+	traffic_up_bytes INTEGER NOT NULL DEFAULT 0, traffic_down_bytes INTEGER NOT NULL DEFAULT 0,
+	device_limit INTEGER NOT NULL DEFAULT 0, devices_json TEXT NOT NULL DEFAULT '[]',
+	expires_at DATETIME, next_reset_at DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+);
+`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		t.Fatalf("exec legacy schema: %v", err)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	const histUp int64 = 12 * 1024 * 1024
+	const histDown int64 = 38 * 1024 * 1024
+	if _, err := rawDB.Exec(`INSERT INTO plans(name, traffic_limit_gb, valid_days, device_limit, reset_cycle, inbound_bindings_json, created_at, updated_at) VALUES('Stage1Plan', 100, 30, 2, 'monthly', '[]', ?, ?)`, nowStr, nowStr); err != nil {
+		t.Fatalf("insert plan: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO users(username, password_hash, role, status, plan_id, sub_token, client_uuid, xui_email,
+			traffic_limit_bytes, traffic_used_bytes, traffic_up_bytes, traffic_down_bytes, device_limit, created_at, updated_at)
+		VALUES('legacy_3x', 'h', 'member', 'active', 1, 'tok_3x', 'uuid-3x', 'legacy_3x', ?, ?, ?, ?, 2, ?, ?)
+	`, 100*1024*1024*1024, histUp+histDown, histUp, histDown, nowStr, nowStr); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	_ = rawDB.Close()
+
+	for round := 1; round <= 3; round++ {
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("store.Open round %d failed: %v", round, err)
+		}
+		u, err := st.GetUserByUsername(ctx, "legacy_3x")
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("round %d get user: %v", round, err)
+		}
+		if u.TrafficUsedBytes != histUp+histDown || u.RawTrafficUpBytes != histUp || u.RawTrafficDownBytes != histDown {
+			_ = st.Close()
+			t.Fatalf("round %d traffic mismatch: %+v", round, u)
+		}
+		p, err := st.GetPlan(ctx, 1)
+		if err != nil || p.TrafficRate != 1.0 {
+			_ = st.Close()
+			t.Fatalf("round %d plan rate mismatch: plan=%+v err=%v", round, p, err)
+		}
+		_ = st.Close()
+	}
+}
+
+func TestChaosInvite50GoroutinesSingleUseAndCaseInsensitiveUsername(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	plan, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "50抢1测试套餐",
+		TrafficLimitGB: 50,
+		ValidDays:      30,
+		DeviceLimit:    2,
+		ResetCycle:     model.ResetCycleMonthly,
+	})
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+
+	// 1. 50 goroutines competing for 1 max_uses=1 invite -> strictly 1 succeeds, 0 SQLITE_BUSY
+	inv, err := st.CreateInviteCode(ctx, model.InviteCode{
+		Code:    "STORM50-ONE",
+		PlanID:  plan.ID,
+		MaxUses: 1,
+		Status:  model.InviteStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+
+	const workers = 50
+	var okCount, exhaustedCount, otherCount int32
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, _, _, regErr := st.RegisterMemberWithInvite(ctx, store.RegisterMemberParams{
+				InviteCode:   inv.Code,
+				Username:     fmt.Sprintf("storm_u_%02d", idx),
+				PasswordHash: "h",
+				SubToken:     fmt.Sprintf("storm_tok_%02d", idx),
+				ClientUUID:   fmt.Sprintf("storm-uuid-%02d", idx),
+				ClientIP:     "127.0.0.1",
+				Now:          time.Now().UTC(),
+			})
+			switch {
+			case regErr == nil:
+				atomic.AddInt32(&okCount, 1)
+			case errors.Is(regErr, store.ErrInviteExhausted):
+				atomic.AddInt32(&exhaustedCount, 1)
+			default:
+				atomic.AddInt32(&otherCount, 1)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+
+	if okCount != 1 || exhaustedCount != workers-1 || otherCount != 0 {
+		t.Fatalf("expected 1 success, %d exhausted, 0 other; got ok=%d exhausted=%d other=%d",
+			workers-1, okCount, exhaustedCount, otherCount)
+	}
+	reloaded, _ := st.GetInviteByID(ctx, inv.ID)
+	if reloaded.UsedCount != 1 {
+		t.Fatalf("expected used_count=1, got %d", reloaded.UsedCount)
+	}
+
+	// 2. Case-insensitive duplicate username rejected without consuming invite
+	invMulti, err := st.CreateInviteCode(ctx, model.InviteCode{
+		Code:    "CASE-CHECK",
+		PlanID:  plan.ID,
+		MaxUses: 5,
+		Status:  model.InviteStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("create multi invite: %v", err)
+	}
+	if _, _, _, err := st.RegisterMemberWithInvite(ctx, store.RegisterMemberParams{
+		InviteCode:   invMulti.Code,
+		Username:     "MixedCaseUser",
+		PasswordHash: "h",
+		SubToken:     "tok_mixed_1",
+		ClientUUID:   "uuid-mixed-1",
+		Now:          time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("first register failed: %v", err)
+	}
+	if _, _, _, err := st.RegisterMemberWithInvite(ctx, store.RegisterMemberParams{
+		InviteCode:   invMulti.Code,
+		Username:     "mixedcaseuser",
+		PasswordHash: "h",
+		SubToken:     "tok_mixed_2",
+		ClientUUID:   "uuid-mixed-2",
+		Now:          time.Now().UTC(),
+	}); !errors.Is(err, store.ErrUsernameExists) {
+		t.Fatalf("expected ErrUsernameExists for case-insensitive duplicate, got %v", err)
+	}
+	invMultiAfter, _ := st.GetInviteByID(ctx, invMulti.ID)
+	if invMultiAfter.UsedCount != 1 {
+		t.Fatalf("duplicate username must not consume invite; used_count=%d", invMultiAfter.UsedCount)
+	}
+
+	// 3. 20 goroutines racing CreateFirstAdmin -> strictly 1 succeeds
+	var adminOK, adminDup, adminOther int32
+	startAdmin := make(chan struct{})
+	wg.Add(20)
+	for i := 0; i < 20; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			<-startAdmin
+			_, err := st.CreateFirstAdmin(ctx, model.User{
+				Username:     fmt.Sprintf("admin_%02d", idx),
+				PasswordHash: "h",
+				SubToken:     fmt.Sprintf("adm_tok_%02d", idx),
+				ClientUUID:   fmt.Sprintf("adm-uuid-%02d", idx),
+			})
+			switch {
+			case err == nil:
+				atomic.AddInt32(&adminOK, 1)
+			case errors.Is(err, store.ErrAdminExists):
+				atomic.AddInt32(&adminDup, 1)
+			default:
+				atomic.AddInt32(&adminOther, 1)
+			}
+		}()
+	}
+	close(startAdmin)
+	wg.Wait()
+	if adminOK != 1 || adminDup != 19 || adminOther != 0 {
+		t.Fatalf("expected 1 admin created, 19 ErrAdminExists, 0 other; got ok=%d dup=%d other=%d", adminOK, adminDup, adminOther)
+	}
+}
+
+func TestChaosRolling7DayUnbindExactBoundaryAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "unbind_chaos.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	u, err := st.CreateUser(ctx, model.User{
+		Username:     "unbind_chaos",
+		PasswordHash: "h",
+		Role:         model.RoleMember,
+		Status:       model.UserStatusActive,
+		SubToken:     "tok_unbind_chaos",
+		ClientUUID:   "uuid-unbind-chaos",
+		DeviceLimit:  20,
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	// Reproduce the sub-second RFC3339Nano '.' < 'Z' bug:
+	// Unbind 1 happens at t0 = 2026-06-01T00:00:00.500000000Z (fractional second!)
+	// Unbind 2 happens at t0 + 100ms
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 500_000_000, time.UTC)
+	var devs []model.UserDevice
+	for i := 0; i < 4; i++ {
+		d, _, err := st.TouchOrBindDevice(ctx, store.TouchDeviceParams{
+			UserID:      u.ID,
+			HWID:        fmt.Sprintf("DEV-BOUND-%d", i),
+			DeviceLimit: 20,
+			Now:         t0,
+		})
+		if err != nil {
+			t.Fatalf("bind dev %d: %v", i, err)
+		}
+		devs = append(devs, d)
+	}
+
+	// Consume 2/2 weekly unbind slots at t0 and t0+100ms
+	if _, err := st.MemberUnbindDevice(ctx, u.ID, devs[0].ID, 2, t0); err != nil {
+		t.Fatalf("unbind 1: %v", err)
+	}
+	if _, err := st.MemberUnbindDevice(ctx, u.ID, devs[1].ID, 2, t0.Add(100*time.Millisecond)); err != nil {
+		t.Fatalf("unbind 2: %v", err)
+	}
+
+	// Check at exact whole-second 2026-06-08T00:00:00Z (0.5s BEFORE t0+7d -> since=2026-06-01T00:00:00Z)!
+	// With variable-width RFC3339Nano TEXT comparison, '.5Z' < 'Z' would wrongly report 0 used!
+	halfSecBefore := time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC)
+	if _, err := st.MemberUnbindDevice(ctx, u.ID, devs[2].ID, 2, halfSecBefore); !errors.Is(err, store.ErrSelfUnbindLimitReached) {
+		t.Fatalf("expected ErrSelfUnbindLimitReached at -0.5s whole-second boundary, got %v", err)
+	}
+
+	// Check at t0 + 7d - 1s -> MUST reject
+	if _, err := st.MemberUnbindDevice(ctx, u.ID, devs[2].ID, 2, t0.Add(7*24*time.Hour-time.Second)); !errors.Is(err, store.ErrSelfUnbindLimitReached) {
+		t.Fatalf("expected ErrSelfUnbindLimitReached at 7d-1s, got %v", err)
+	}
+
+	// Check at t0 + 7d + 1s -> both logs expired -> MUST succeed!
+	if _, err := st.MemberUnbindDevice(ctx, u.ID, devs[2].ID, 2, t0.Add(7*24*time.Hour+time.Second)); err != nil {
+		t.Fatalf("expected unbind to succeed at 7d+1s, got %v", err)
+	}
+
+	// Also verify legacy variable-width RFC3339Nano log row stored directly in SQLite works accurately
+	tLegacy := time.Date(2026, 7, 1, 0, 0, 0, 500_000_000, time.UTC)
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO device_unbind_logs(user_id, hwid, device_model, actor, created_at) VALUES(?, 'LEGACY-HWID', 'Legacy', 'member', '2026-07-01T00:00:00.5Z')`, u.ID); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert legacy unbind log: %v", err)
+	}
+	_ = rawDB.Close()
+	// Query with whole-second since = 2026-07-01T00:00:00Z -> MUST count the legacy .5Z row!
+	cnt, err := st.CountMemberUnbindsSince(ctx, u.ID, time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected legacy .5Z row counted when since=whole-second, got cnt=%d err=%v", cnt, err)
+	}
+	// Query with since = tLegacy + 1ns -> MUST NOT count
+	cntAfter, err := st.CountMemberUnbindsSince(ctx, u.ID, tLegacy.Add(time.Nanosecond))
+	if err != nil || cntAfter != 0 {
+		t.Fatalf("expected legacy .5Z row NOT counted after +1ns, got cnt=%d err=%v", cntAfter, err)
+	}
+
+	// Concurrent 10 unbinds vs weeklyLimit=2 -> strictly 2 succeed, 8 rejected!
+	tConc := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	var concDevs []model.UserDevice
+	for i := 0; i < 10; i++ {
+		d, _, err := st.TouchOrBindDevice(ctx, store.TouchDeviceParams{
+			UserID:      u.ID,
+			HWID:        fmt.Sprintf("CONC-DEV-%02d", i),
+			DeviceLimit: 20,
+			Now:         tConc,
+		})
+		if err != nil {
+			t.Fatalf("bind conc dev %d: %v", i, err)
+		}
+		concDevs = append(concDevs, d)
+	}
+	var unbindOK, unbindLimited, unbindOther int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(len(concDevs))
+	for _, dev := range concDevs {
+		d := dev
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := st.MemberUnbindDevice(ctx, u.ID, d.ID, 2, tConc.Add(time.Second))
+			switch {
+			case err == nil:
+				atomic.AddInt32(&unbindOK, 1)
+			case errors.Is(err, store.ErrSelfUnbindLimitReached):
+				atomic.AddInt32(&unbindLimited, 1)
+			default:
+				atomic.AddInt32(&unbindOther, 1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if unbindOK != 2 || unbindLimited != 8 || unbindOther != 0 {
+		t.Fatalf("expected 2 unbinds ok, 8 limited, 0 other; got ok=%d limited=%d other=%d", unbindOK, unbindLimited, unbindOther)
+	}
+}
