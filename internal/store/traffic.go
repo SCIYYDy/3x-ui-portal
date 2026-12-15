@@ -106,7 +106,7 @@ func (s *Store) RecordTrafficSample(ctx context.Context, hourly TrafficHourlyRow
 			item.LastSeenAt = now
 		}
 		if item.TotalBytes == 0 && (item.RxBytes > 0 || item.TxBytes > 0) {
-			item.TotalBytes = item.RxBytes + item.TxBytes
+			item.TotalBytes = nonNeg(item.RxBytes) + nonNeg(item.TxBytes)
 		}
 		if err := upsertTrafficTopItemTx(ctx, tx, item); err != nil {
 			return err
@@ -156,7 +156,7 @@ func (s *Store) UpsertTrafficTopItemsDelta(ctx context.Context, items []TrafficT
 			item.LastSeenAt = now
 		}
 		if item.TotalBytes == 0 && (item.RxBytes > 0 || item.TxBytes > 0) {
-			item.TotalBytes = item.RxBytes + item.TxBytes
+			item.TotalBytes = nonNeg(item.RxBytes) + nonNeg(item.TxBytes)
 		}
 		if err := upsertTrafficTopItemTx(ctx, tx, item); err != nil {
 			return err
@@ -467,9 +467,17 @@ func compactTrafficHistoryTx(ctx context.Context, tx *sql.Tx, now time.Time) err
 	return nil
 }
 
+type trafficQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 // ListTrafficHourly returns stored hourly rows in [startHourTS, endHourTS] ascending.
 func (s *Store) ListTrafficHourly(ctx context.Context, startHourTS, endHourTS int64) ([]TrafficHourlyRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return listTrafficHourlyTx(ctx, s.db, startHourTS, endHourTS)
+}
+
+func listTrafficHourlyTx(ctx context.Context, q trafficQueryer, startHourTS, endHourTS int64) ([]TrafficHourlyRow, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT hour_ts, nic_rx_bytes, nic_tx_bytes,
 		       node_managed_up_bytes, node_managed_down_bytes,
 		       node_unmanaged_up_bytes, node_unmanaged_down_bytes,
@@ -505,7 +513,11 @@ func (s *Store) ListTrafficHourly(ctx context.Context, startHourTS, endHourTS in
 
 // ListTrafficDaily returns archived daily rows in [startDayDate, endDayDate] ascending.
 func (s *Store) ListTrafficDaily(ctx context.Context, startDayDate, endDayDate string) ([]TrafficDailyRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return listTrafficDailyTx(ctx, s.db, startDayDate, endDayDate)
+}
+
+func listTrafficDailyTx(ctx context.Context, q trafficQueryer, startDayDate, endDayDate string) ([]TrafficDailyRow, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT day_date, nic_rx_bytes, nic_tx_bytes,
 		       node_managed_up_bytes, node_managed_down_bytes,
 		       node_unmanaged_up_bytes, node_unmanaged_down_bytes,
@@ -541,6 +553,8 @@ func (s *Store) ListTrafficDaily(ctx context.Context, startDayDate, endDayDate s
 
 // ListTrafficDailyMerged seamlessly stitches archived traffic_daily (>7d) with live
 // traffic_hourly (<=7d) into a contiguous day-by-day series covering [startDay, endDay] (UTC).
+// Both tables are read inside a single read-only transaction so concurrent compaction cannot
+// cause a torn read on the 7-day boundary.
 func (s *Store) ListTrafficDailyMerged(ctx context.Context, startDay, endDay time.Time) ([]TrafficDailyRow, error) {
 	sDay := time.Date(startDay.UTC().Year(), startDay.UTC().Month(), startDay.UTC().Day(), 0, 0, 0, 0, time.UTC)
 	eDay := time.Date(endDay.UTC().Year(), endDay.UTC().Month(), endDay.UTC().Day(), 0, 0, 0, 0, time.UTC)
@@ -551,14 +565,23 @@ func (s *Store) ListTrafficDailyMerged(ctx context.Context, startDay, endDay tim
 	startStr := sDay.Format("2006-01-02")
 	endStr := eDay.Format("2006-01-02")
 
-	archived, err := s.ListTrafficDaily(ctx, startStr, endStr)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	hourly, err := s.ListTrafficHourly(ctx, sDay.Unix(), eDay.Add(24*time.Hour-time.Second).Unix())
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	archived, err := listTrafficDailyTx(ctx, tx, startStr, endStr)
 	if err != nil {
 		return nil, err
 	}
+	hourly, err := listTrafficHourlyTx(ctx, tx, sDay.Unix(), eDay.Add(24*time.Hour-time.Second).Unix())
+	if err != nil {
+		return nil, err
+	}
+	_ = tx.Rollback()
 
 	byDay := make(map[string]*TrafficDailyRow)
 	for i := range archived {
@@ -694,7 +717,10 @@ func AggregateTopItems(items []TrafficTopItem, limit int) []TrafficTopItem {
 		if out[i].TotalBytes != out[j].TotalBytes {
 			return out[i].TotalBytes > out[j].TotalBytes
 		}
-		return out[i].ItemKey < out[j].ItemKey
+		if out[i].ItemKey != out[j].ItemKey {
+			return out[i].ItemKey < out[j].ItemKey
+		}
+		return out[i].Category < out[j].Category
 	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]

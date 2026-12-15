@@ -191,6 +191,7 @@ func NewClient(cfg model.XUIConfig) (*Client, error) {
 		return nil, err
 	}
 	transport := &http.Transport{
+		IdleConnTimeout: 30 * time.Second,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // user-configured for self-signed panel certs
 		},
@@ -375,7 +376,9 @@ func (c *Client) doJSONOnce(ctx context.Context, method, path string, payload an
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		// Some panels return HTML login page with 200 OK when session expired.
-		if strings.Contains(strings.ToLower(string(raw)), "<html") {
+		lowerBody := strings.ToLower(string(raw))
+		contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(lowerBody, "<html") || strings.Contains(lowerBody, "<!doctype html") || strings.Contains(contentType, "text/html") {
 			return apiEnvelope{}, true, fmt.Errorf("%w: received HTML instead of JSON", ErrAuthFailed)
 		}
 		return apiEnvelope{}, false, fmt.Errorf("decode 3x-ui response: %w", err)
@@ -927,6 +930,8 @@ func (s *ServerStatus) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+const maxSafeFloat64Int64 = float64(1 << 63) // 9223372036854775808.0; anything >= overflows int64
+
 func parseFlexInt64(raw json.RawMessage) (int64, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -941,7 +946,7 @@ func parseFlexInt64(raw json.RawMessage) (int64, bool) {
 	}
 	var f float64
 	if err := json.Unmarshal(trimmed, &f); err == nil {
-		if math.IsNaN(f) || math.IsInf(f, 0) {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f >= maxSafeFloat64Int64 {
 			return 0, false
 		}
 		if f < 0 {
@@ -961,7 +966,7 @@ func parseFlexInt64(raw json.RawMessage) (int64, bool) {
 			}
 			return i, true
 		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f < maxSafeFloat64Int64 {
 			if f < 0 {
 				f = 0
 			}

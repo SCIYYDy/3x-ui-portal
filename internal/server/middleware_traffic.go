@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"io"
 	"net/http"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
@@ -42,7 +43,9 @@ type byteCountingResponseWriter struct {
 }
 
 func (w *byteCountingResponseWriter) WriteHeader(code int) {
-	w.statusCode = code
+	if w.statusCode == 0 {
+		w.statusCode = code
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
@@ -61,6 +64,22 @@ func (w *byteCountingResponseWriter) Flush() {
 	}
 }
 
+// Unwrap exposes the underlying ResponseWriter for http.ResponseController.
+func (w *byteCountingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+type byteCountingReadCloser struct {
+	io.ReadCloser
+	bytesRead int64
+}
+
+func (r *byteCountingReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.bytesRead += int64(n)
+	return n, err
+}
+
 // trafficMetricsMiddleware wraps responses to measure actual outgoing HTTP bytes
 // (portal downloads, subscriptions, and web/API traffic) with minimal overhead.
 func (s *Server) trafficMetricsMiddleware(next http.Handler) http.Handler {
@@ -76,16 +95,25 @@ func (s *Server) trafficMetricsMiddleware(next http.Handler) http.Handler {
 		}
 		cw := &byteCountingResponseWriter{ResponseWriter: w}
 		ctx := context.WithValue(r.Context(), ctxKeyTrafficMeta, meta)
+		req := r.WithContext(ctx)
 
-		next.ServeHTTP(cw, r.WithContext(ctx))
+		var cr *byteCountingReadCloser
+		if req.ContentLength < 0 && req.Body != nil && req.Body != http.NoBody {
+			cr = &byteCountingReadCloser{ReadCloser: req.Body}
+			req.Body = cr
+		}
+
+		next.ServeHTTP(cw, req)
 
 		var reqBytes int64
-		if r.ContentLength > 0 {
-			reqBytes = r.ContentLength
+		if req.ContentLength > 0 {
+			reqBytes = req.ContentLength
+		} else if cr != nil && cr.bytesRead > 0 {
+			reqBytes = cr.bytesRead
 		}
 		if cw.bytesWritten <= 0 && reqBytes <= 0 {
 			return
 		}
-		s.traffic.RecordHTTP(meta.Category, s.clientIP(r), meta.Actor, meta.Target, reqBytes, cw.bytesWritten)
+		s.traffic.RecordHTTP(meta.Category, s.clientIP(req), meta.Actor, meta.Target, reqBytes, cw.bytesWritten)
 	})
 }

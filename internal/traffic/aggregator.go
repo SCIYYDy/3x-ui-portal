@@ -83,7 +83,7 @@ func (a *BucketAggregator) Record(d TopItemDelta) {
 	}
 	total := d.TotalBytes
 	if total <= 0 {
-		total = d.RxBytes + d.TxBytes
+		total = satAddInt64(d.RxBytes, d.TxBytes)
 	}
 	if total <= 0 && d.ConnCount <= 0 {
 		return
@@ -104,10 +104,10 @@ func (a *BucketAggregator) Record(d TopItemDelta) {
 
 	k := bucketKey{category: d.Category, itemKey: d.ItemKey}
 	if existing, ok := a.items[k]; ok {
-		existing.RxBytes += d.RxBytes
-		existing.TxBytes += d.TxBytes
-		existing.TotalBytes += total
-		existing.ConnCount += conn
+		existing.RxBytes = satAddInt64(existing.RxBytes, d.RxBytes)
+		existing.TxBytes = satAddInt64(existing.TxBytes, d.TxBytes)
+		existing.TotalBytes = satAddInt64(existing.TotalBytes, total)
+		existing.ConnCount = satAddInt64(existing.ConnCount, conn)
 		if seen.After(existing.LastSeenAt) {
 			existing.LastSeenAt = seen
 		}
@@ -128,10 +128,10 @@ func (a *BucketAggregator) Record(d TopItemDelta) {
 	if len(a.items) >= a.maxKeys {
 		ovKey := bucketKey{category: d.Category, itemKey: OverflowItemKey}
 		if ov, ok := a.items[ovKey]; ok {
-			ov.RxBytes += d.RxBytes
-			ov.TxBytes += d.TxBytes
-			ov.TotalBytes += total
-			ov.ConnCount += conn
+			ov.RxBytes = satAddInt64(ov.RxBytes, d.RxBytes)
+			ov.TxBytes = satAddInt64(ov.TxBytes, d.TxBytes)
+			ov.TotalBytes = satAddInt64(ov.TotalBytes, total)
+			ov.ConnCount = satAddInt64(ov.ConnCount, conn)
 			if seen.After(ov.LastSeenAt) {
 				ov.LastSeenAt = seen
 			}

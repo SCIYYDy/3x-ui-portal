@@ -73,6 +73,7 @@ type Collector struct {
 	cfg            config.Config
 	logger         *slog.Logger
 	nowFunc        func() time.Time
+	procNetDevFn   func() (int64, int64, string, bool)
 	manualCooldown time.Duration
 
 	agg       *BucketAggregator
@@ -110,6 +111,7 @@ func New(st *store.Store, cfg config.Config, logger *slog.Logger) *Collector {
 		cfg:                cfg,
 		logger:             logger,
 		nowFunc:            func() time.Time { return time.Now().UTC() },
+		procNetDevFn:       readProcNetDevFallback,
 		manualCooldown:     defaultManualCooldown,
 		agg:                agg,
 		prevInboundTotals:  make(map[int]rawPair),
@@ -127,8 +129,20 @@ func New(st *store.Store, cfg config.Config, logger *slog.Logger) *Collector {
 // SetNowFunc overrides the collector clock (primarily for deterministic tests).
 func (c *Collector) SetNowFunc(fn func() time.Time) {
 	if fn != nil {
+		c.stateMu.Lock()
 		c.nowFunc = fn
+		c.stateMu.Unlock()
 	}
+}
+
+func (c *Collector) now() time.Time {
+	c.stateMu.RLock()
+	fn := c.nowFunc
+	c.stateMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // SetManualCooldown overrides the manual sample cooldown duration (primarily for tests).
@@ -156,6 +170,8 @@ func (c *Collector) IsActiveInboundPort(port int) bool {
 
 // RecordHTTP records a single portal HTTP response into the Layer 2 memory bucket.
 func (c *Collector) RecordHTTP(category, sourceIP, actor, target string, rxBytes, txBytes int64) {
+	rxBytes = nonNeg64(rxBytes)
+	txBytes = nonNeg64(txBytes)
 	if txBytes <= 0 && rxBytes <= 0 {
 		return
 	}
@@ -176,9 +192,9 @@ func (c *Collector) RecordHTTP(category, sourceIP, actor, target string, rxBytes
 		Target:     target,
 		RxBytes:    rxBytes,
 		TxBytes:    txBytes,
-		TotalBytes: rxBytes + txBytes,
+		TotalBytes: satAddInt64(rxBytes, txBytes),
 		ConnCount:  1,
-		SeenAt:     c.nowFunc(),
+		SeenAt:     c.now(),
 	})
 }
 
@@ -210,7 +226,7 @@ func (c *Collector) Run(ctx context.Context) {
 
 	// Capture baseline shortly after startup without blocking Run setup.
 	go func() {
-		if _, err := c.SampleOnce(ctx, c.nowFunc()); err != nil && ctx.Err() == nil {
+		if _, err := c.SampleOnce(ctx, c.now()); err != nil && ctx.Err() == nil {
 			c.logger.Warn("initial traffic baseline sample finished with warning", "error", err)
 		}
 	}()
@@ -223,11 +239,11 @@ func (c *Collector) Run(ctx context.Context) {
 			timer.Stop()
 			// Best-effort final flush of in-memory L2/L3 counters before exit.
 			flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = c.SampleOnce(flushCtx, c.nowFunc())
+			_, _ = c.SampleOnce(flushCtx, c.now())
 			cancel()
 			return
 		case <-timer.C:
-			if _, err := c.SampleOnce(ctx, c.nowFunc()); err != nil && ctx.Err() == nil {
+			if _, err := c.SampleOnce(ctx, c.now()); err != nil && ctx.Err() == nil {
 				c.logger.Warn("periodic traffic sample finished with warning", "error", err)
 			}
 		}
@@ -276,7 +292,7 @@ func (c *Collector) Status(ctx context.Context) CollectorStatus {
 
 // ManualSample executes an immediate sample with reentrancy & cooldown protection.
 func (c *Collector) ManualSample(ctx context.Context) (ManualSampleResult, error) {
-	now := c.nowFunc()
+	now := c.now()
 	if !c.sampleMu.TryLock() {
 		c.stateMu.RLock()
 		rep := c.lastReport
@@ -325,7 +341,7 @@ func (c *Collector) ManualSample(ctx context.Context) (ManualSampleResult, error
 // SampleOnce executes one full 3-layer collection and SQLite persistence cycle.
 func (c *Collector) SampleOnce(ctx context.Context, now time.Time) (SampleReport, error) {
 	if now.IsZero() {
-		now = c.nowFunc()
+		now = c.now()
 	} else {
 		now = now.UTC()
 	}
@@ -345,7 +361,7 @@ func (c *Collector) sampleLocked(ctx context.Context, now time.Time) (SampleRepo
 		return report, err
 	}
 	nicFactor := settings.TrafficNICFactor
-	if nicFactor < 1.0 || nicFactor > 4.0 {
+	if math.IsNaN(nicFactor) || math.IsInf(nicFactor, 0) || nicFactor < 1.0 || nicFactor > 4.0 {
 		nicFactor = 2.0
 	}
 
@@ -360,8 +376,9 @@ func (c *Collector) sampleLocked(ctx context.Context, now time.Time) (SampleRepo
 	var haveInbounds bool
 	var curNICRx, curNICTx int64
 	nicSource := NICSourceUnavail
+	xuiConfigured := strings.TrimSpace(settings.XUI.BaseURL) != ""
 
-	if strings.TrimSpace(settings.XUI.BaseURL) != "" {
+	if xuiConfigured {
 		cli, cliErr := xui.NewClient(settings.XUI)
 		if cliErr != nil {
 			report.Warnings = append(report.Warnings, "init 3x-ui client: "+cliErr.Error())
@@ -384,10 +401,15 @@ func (c *Collector) sampleLocked(ctx context.Context, now time.Time) (SampleRepo
 	}
 
 	if nicSource == NICSourceUnavail {
-		if rx, tx, src, ok := readProcNetDevFallback(); ok {
-			curNICRx = nonNeg64(rx)
-			curNICTx = nonNeg64(tx)
-			nicSource = src
+		c.stateMu.RLock()
+		fallbackFn := c.procNetDevFn
+		c.stateMu.RUnlock()
+		if fallbackFn != nil {
+			if rx, tx, src, ok := fallbackFn(); ok {
+				curNICRx = nonNeg64(rx)
+				curNICTx = nonNeg64(tx)
+				nicSource = src
+			}
 		}
 	}
 	report.NICSource = nicSource
@@ -429,44 +451,27 @@ func (c *Collector) sampleLocked(ctx context.Context, now time.Time) (SampleRepo
 		c.activeInboundPorts = newPorts
 	}
 
-	// Host NIC delta
-	if nicSource != NICSourceUnavail {
-		if !c.nicBaselineReady || c.prevNICSource != nicSource {
-			c.prevNICRx = curNICRx
-			c.prevNICTx = curNICTx
-			c.prevNICSource = nicSource
-			c.nicBaselineReady = true
-			baselineOnly = true
-		} else if curNICRx < c.prevNICRx || curNICTx < c.prevNICTx {
-			// Host rebooted or NIC counter wrapped: record 0 and rebuild baseline.
-			c.prevNICRx = curNICRx
-			c.prevNICTx = curNICTx
-		} else {
-			nicDeltaRx = curNICRx - c.prevNICRx
-			nicDeltaTx = curNICTx - c.prevNICTx
-			c.prevNICRx = curNICRx
-			c.prevNICTx = curNICTx
-		}
-	}
-
 	// 3x-ui raw inbound/client delta (strictly physical raw bytes, NEVER multiplied by plan TrafficRate!)
+	xuiJustBaselined := false
 	if haveInbounds {
 		if !c.xuiBaselineReady {
 			for _, in := range inbounds {
 				c.prevInboundTotals[in.ID] = rawPair{up: nonNeg64(in.Up), down: nonNeg64(in.Down)}
 				for _, cs := range in.ClientStats {
-					key := inboundClientKey{inboundID: in.ID, email: cs.Email}
+					key := inboundClientKey{inboundID: in.ID, email: strings.TrimSpace(cs.Email)}
 					c.prevClientTotals[key] = rawPair{up: nonNeg64(cs.Up), down: nonNeg64(cs.Down)}
 				}
 			}
 			c.xuiBaselineReady = true
+			xuiJustBaselined = true
 			baselineOnly = true
 		} else {
 			for _, in := range inbounds {
 				curIn := rawPair{up: nonNeg64(in.Up), down: nonNeg64(in.Down)}
 				if len(in.ClientStats) > 0 {
 					for _, cs := range in.ClientStats {
-						key := inboundClientKey{inboundID: in.ID, email: cs.Email}
+						email := strings.TrimSpace(cs.Email)
+						key := inboundClientKey{inboundID: in.ID, email: email}
 						cur := rawPair{up: nonNeg64(cs.Up), down: nonNeg64(cs.Down)}
 						prev, existed := c.prevClientTotals[key]
 						dUp, dDown := computeResettableDelta(prev, cur, existed)
@@ -479,12 +484,16 @@ func (c *Collector) sampleLocked(ctx context.Context, now time.Time) (SampleRepo
 							unmanagedUpDelta += dUp
 							unmanagedDownDlt += dDown
 							if dUp+dDown > 0 {
+								actor := email
+								if actor == "" {
+									actor = "(匿名客户端)"
+								}
 								unmanagedItems = append(unmanagedItems, store.TrafficTopItem{
 									Category:   CategoryUnmanagedInbound,
-									ItemKey:    fmt.Sprintf("in%d:%s", in.ID, cs.Email),
+									ItemKey:    fmt.Sprintf("in%d:%s", in.ID, email),
 									DstPort:    in.Port,
 									Proto:      in.Protocol,
-									Actor:      cs.Email,
+									Actor:      actor,
 									Target:     formatInboundTarget(in),
 									RxBytes:    dUp,
 									TxBytes:    dDown,
@@ -522,17 +531,52 @@ func (c *Collector) sampleLocked(ctx context.Context, now time.Time) (SampleRepo
 			}
 		}
 	}
+
+	// Host NIC delta:
+	// - Re-baseline on first sample, NIC source switch, or whenever XUI just established its baseline.
+	// - When 3x-ui is configured but ListInbounds failed transiently, hold the existing NIC baseline
+	//   rather than advancing it without node deltas (which would misattribute node traffic to non_node_other).
+	if nicSource != NICSourceUnavail {
+		if xuiConfigured && !haveInbounds {
+			if !c.nicBaselineReady {
+				c.prevNICRx = curNICRx
+				c.prevNICTx = curNICTx
+				c.prevNICSource = nicSource
+				c.nicBaselineReady = true
+				baselineOnly = true
+			}
+		} else if !c.nicBaselineReady || c.prevNICSource != nicSource || xuiJustBaselined {
+			c.prevNICRx = curNICRx
+			c.prevNICTx = curNICTx
+			c.prevNICSource = nicSource
+			c.nicBaselineReady = true
+			baselineOnly = true
+		} else if curNICRx < c.prevNICRx || curNICTx < c.prevNICTx {
+			// Host rebooted or NIC counter wrapped: record 0 and rebuild baseline.
+			c.prevNICRx = curNICRx
+			c.prevNICTx = curNICTx
+		} else {
+			nicDeltaRx = curNICRx - c.prevNICRx
+			nicDeltaTx = curNICTx - c.prevNICTx
+			c.prevNICRx = curNICRx
+			c.prevNICTx = curNICTx
+		}
+	}
 	c.stateMu.Unlock()
 
 	// Drain Layer 2 + Layer 3 memory buckets.
 	topItems := c.agg.Drain()
 	var portalDownloadBytes, portalWebBytes int64
 	for _, it := range topItems {
+		itemTotal := satAddInt64(nonNeg64(it.RxBytes), nonNeg64(it.TxBytes))
+		if itemTotal == 0 {
+			itemTotal = nonNeg64(it.TotalBytes)
+		}
 		switch it.Category {
 		case CategoryPortalDownload:
-			portalDownloadBytes += it.TxBytes
+			portalDownloadBytes = satAddInt64(portalDownloadBytes, itemTotal)
 		case CategoryPortalWeb:
-			portalWebBytes += it.TxBytes
+			portalWebBytes = satAddInt64(portalWebBytes, itemTotal)
 		}
 	}
 	if len(unmanagedItems) > 0 {

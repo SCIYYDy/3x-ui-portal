@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"time"
 )
@@ -16,14 +17,18 @@ const (
 
 	nfnlSubsysCTNetlink    = 1
 	ipctnlMsgCTDelete      = 2
-	nfnlGrpConntrackDestry = 4
+	// NFNLGRP_CONNTRACK_DESTROY = 3 (1-based multicast group ID for NETLINK_ADD_MEMBERSHIP;
+	// 4 is NFNLGRP_CONNTRACK_EXP_NEW, not CONNTRACK_DESTROY).
+	nfnlGrpConntrackDestry = 3
 
 	nlaAttrTypeMask = 0x3fff
 
 	ctaTupleOrig    = 1
 	ctaTupleReply   = 2
-	ctaCountersOrig = 7
-	ctaCountersRply = 8
+	// Per Linux uapi/linux/netfilter/nfnetlink_conntrack.h enum ctattr_type:
+	// 7 = CTA_TIMEOUT, 8 = CTA_MARK, 9 = CTA_COUNTERS_ORIG, 10 = CTA_COUNTERS_REPLY.
+	ctaCountersOrig = 9
+	ctaCountersRply = 10
 
 	ctaTupleIP    = 1
 	ctaTupleProto = 2
@@ -63,7 +68,7 @@ func DecodeConntrackDestroyMessages(buf []byte) ([]ConntrackEvent, error) {
 		msgLen := int(binary.NativeEndian.Uint32(buf[offset : offset+4]))
 		msgType := binary.NativeEndian.Uint16(buf[offset+4 : offset+6])
 
-		if msgLen < nlmsgHeaderLen || offset+msgLen > len(buf) {
+		if msgLen < nlmsgHeaderLen || msgLen > len(buf)-offset {
 			return events, errors.New("truncated netlink message")
 		}
 
@@ -193,7 +198,7 @@ func iterNetlinkAttrs(data []byte, fn func(attrType uint16, payload []byte)) {
 	for offset+nlaHeaderLen <= len(data) {
 		nlaLen := int(binary.NativeEndian.Uint16(data[offset : offset+2]))
 		nlaType := binary.NativeEndian.Uint16(data[offset+2 : offset+4])
-		if nlaLen < nlaHeaderLen || offset+nlaLen > len(data) {
+		if nlaLen < nlaHeaderLen || nlaLen > len(data)-offset {
 			break
 		}
 		payload := data[offset+nlaHeaderLen : offset+nlaLen]
@@ -245,6 +250,8 @@ func RecordConntrackEvent(agg *BucketAggregator, ev ConntrackEvent, isInboundPor
 	}
 	target := fmt.Sprintf("%s/%d", proto, ev.DstPort)
 	itemKey := fmt.Sprintf("%s:%d|%s", proto, ev.DstPort, srcIP)
+	rxBytes := clampUint64ToInt64(ev.OrigBytes)
+	txBytes := clampUint64ToInt64(ev.ReplyBytes)
 	agg.Record(TopItemDelta{
 		Category:   CategoryHostConntrack,
 		ItemKey:    itemKey,
@@ -252,11 +259,31 @@ func RecordConntrackEvent(agg *BucketAggregator, ev ConntrackEvent, isInboundPor
 		DstPort:    int(ev.DstPort),
 		Proto:      proto,
 		Target:     target,
-		RxBytes:    int64(ev.OrigBytes),
-		TxBytes:    int64(ev.ReplyBytes),
-		TotalBytes: int64(ev.OrigBytes + ev.ReplyBytes),
+		RxBytes:    rxBytes,
+		TxBytes:    txBytes,
+		TotalBytes: satAddInt64(rxBytes, txBytes),
 		ConnCount:  1,
 		SeenAt:     now,
 	})
 	return true
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
+func satAddInt64(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }

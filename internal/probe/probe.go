@@ -328,7 +328,15 @@ func ProbeTargetOnce(ctx context.Context, target ProbeTarget, timeout, degradedT
 	if degradedThreshold <= 0 {
 		degradedThreshold = defaultDegradedThreshold
 	}
-	addr := net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	host := strings.Trim(strings.TrimSpace(target.Host), "[]")
+	if host == "" || target.Port <= 0 || target.Port > 65535 {
+		return ProbeOutcome{
+			target: target,
+			status: StatusOffline,
+			errMsg: "invalid probe target host or port",
+		}
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(target.Port))
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -411,10 +419,14 @@ func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 
 	out := make([]AdminNodeStatus, 0, len(descs))
 	for _, d := range descs {
+		var planNames []string
+		if len(d.PlanNames) > 0 {
+			planNames = append([]string(nil), d.PlanNames...)
+		}
 		item := AdminNodeStatus{
 			InboundID: d.InboundID,
 			Name:      d.Name,
-			PlanNames: d.PlanNames,
+			PlanNames: planNames,
 			Protocol:  d.Protocol,
 			Network:   d.Network,
 			Security:  d.Security,
@@ -527,6 +539,10 @@ func DeriveProbeTarget(in xui.Inbound, hasInbound bool, binding *model.PlanInbou
 		} else {
 			host = listen
 		}
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		host = "127.0.0.1"
 	}
 	if port <= 0 {
 		port = 443

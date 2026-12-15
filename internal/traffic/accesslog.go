@@ -197,27 +197,31 @@ func extractHeaderIP(headers map[string][]string) string {
 	if len(headers) == 0 {
 		return ""
 	}
-	lookup := func(want string) string {
+	lookupAll := func(want string) []string {
+		var out []string
 		for k, vals := range headers {
 			if strings.EqualFold(k, want) && len(vals) > 0 {
-				return strings.TrimSpace(vals[0])
+				out = append(out, vals...)
 			}
 		}
-		return ""
+		return out
 	}
-	if cf := lookup("CF-Connecting-IP"); cf != "" {
-		return cleanIPString(cf)
+	for _, cf := range lookupAll("CF-Connecting-IP") {
+		if ip := cleanIPString(cf); ip != "" {
+			return ip
+		}
 	}
-	if xff := lookup("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if len(parts) > 0 {
-			if ip := cleanIPString(parts[0]); ip != "" {
+	for _, xff := range lookupAll("X-Forwarded-For") {
+		for _, part := range strings.Split(xff, ",") {
+			if ip := cleanIPString(part); ip != "" {
 				return ip
 			}
 		}
 	}
-	if xri := lookup("X-Real-IP"); xri != "" {
-		return cleanIPString(xri)
+	for _, xri := range lookupAll("X-Real-IP") {
+		if ip := cleanIPString(xri); ip != "" {
+			return ip
+		}
 	}
 	return ""
 }
@@ -228,7 +232,7 @@ func parseNginxCombinedLogLine(line string) (string, string, int64, bool) {
 	if sp <= 0 {
 		return "", "", 0, false
 	}
-	ip := cleanIPString(line[:sp])
+	ip := cleanIPString(strings.TrimRight(line[:sp], ","))
 	if ip == "" {
 		return "", "", 0, false
 	}
@@ -248,7 +252,11 @@ func parseNginxCombinedLogLine(line string) (string, string, int64, bool) {
 	if len(restFields) < 2 {
 		return "", "", 0, false
 	}
-	// restFields[0] is status code, restFields[1] is body_bytes_sent
+	// restFields[0] is HTTP status code (100..599), restFields[1] is body_bytes_sent.
+	statusCode, statusErr := strconv.Atoi(restFields[0])
+	if statusErr != nil || statusCode < 100 || statusCode > 599 {
+		return "", "", 0, false
+	}
 	if restFields[1] == "-" {
 		return "", "", 0, false
 	}
@@ -304,8 +312,9 @@ func NormalizeLogPath(raw string) string {
 	if len(parts) > 3 {
 		p = "/" + strings.Join(parts[:3], "/") + "/..."
 	}
-	if len(p) > 64 {
-		p = p[:64]
+	runes := []rune(p)
+	if len(runes) > 64 {
+		p = string(runes[:64])
 	}
 	return p
 }

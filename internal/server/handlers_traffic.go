@@ -121,7 +121,7 @@ func (s *Server) handleAdminTrafficSummary(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	nicFactor := settings.TrafficNICFactor
-	if nicFactor < 1.0 || nicFactor > 4.0 {
+	if math.IsNaN(nicFactor) || math.IsInf(nicFactor, 0) || nicFactor < 1.0 || nicFactor > 4.0 {
 		nicFactor = 2.0
 	}
 
@@ -270,7 +270,7 @@ func (s *Server) handleAdminTrafficSummary(w http.ResponseWriter, r *http.Reques
 	}
 	alertMinBytes := int64(settings.TrafficAlertMinMB) * 1024 * 1024
 	if pie.NonNodeTotalBytes > 0 && pie.NonNodeTotalBytes >= alertMinBytes &&
-		pie.NonNodeRatio*100 >= float64(settings.TrafficAlertRatioPercent) {
+		math.Round(pie.NonNodeRatio*10000) >= float64(settings.TrafficAlertRatioPercent)*100 {
 		pie.Alert = true
 	}
 
@@ -380,7 +380,7 @@ func (s *Server) handleAdminTrafficNonNodeTop(w http.ResponseWriter, r *http.Req
 		return
 	}
 	nicFactor := settings.TrafficNICFactor
-	if nicFactor < 1.0 || nicFactor > 4.0 {
+	if math.IsNaN(nicFactor) || math.IsInf(nicFactor, 0) || nicFactor < 1.0 || nicFactor > 4.0 {
 		nicFactor = 2.0
 	}
 

@@ -340,3 +340,133 @@ func TestProberUptimeHistoryAndMemberSanitization(t *testing.T) {
 		}
 	}
 }
+
+func TestChaosProbeInvalidHostPortEmptyInboundsAndConcurrencyRace(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Invalid hosts & ports passed to ProbeTargetOnce must never panic or accidentally dial localhost on empty host.
+	badTargets := []probe.ProbeTarget{
+		{Key: ":0", Host: "", Port: 0},
+		{Key: ":80", Host: "", Port: 80},
+		{Key: "127.0.0.1:-1", Host: "127.0.0.1", Port: -1},
+		{Key: "127.0.0.1:70000", Host: "127.0.0.1", Port: 70000},
+		{Key: "bad host:443", Host: "bad host with spaces", Port: 443},
+		{Key: ":::443", Host: ":::invalid", Port: 443, UseTLS: true},
+	}
+	for _, bt := range badTargets {
+		res := probe.ProbeTargetOnce(ctx, bt, 200*time.Millisecond, 100*time.Millisecond)
+		if res.Status() != probe.StatusOffline || res.Error() == "" {
+			t.Fatalf("expected offline with error for invalid target %+v, got status=%s err=%q", bt, res.Status(), res.Error())
+		}
+	}
+
+	// 2. DeriveProbeTarget must strip brackets from IPv6 literals instead of producing double-bracketed [[2001:db8::1]]:443.
+	v6Target := probe.DeriveProbeTarget(
+		xui.Inbound{ID: 10, Listen: "[2001:db8::1]", Port: 8443, Enable: true},
+		true,
+		&model.PlanInboundBinding{InboundID: 10, PublicHost: "[2001:db8::2]", PublicPort: 443},
+		store.DefaultSiteSettings(),
+	)
+	if v6Target.Host != "2001:db8::2" || v6Target.Key != "[2001:db8::2]:443" {
+		t.Fatalf("expected clean IPv6 host/key without double brackets, got %+v", v6Target)
+	}
+
+	// 3. Empty inbounds + concurrent ProbeOnce / TryProbeOnce / AdminStatus / MemberStatus under -race.
+	dbPath := filepath.Join(t.TempDir(), "probe_chaos.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	_, tcpPort := startTCPListener(t)
+
+	var mu sync.Mutex
+	returnEmpty := true
+	mockXUI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		empty := returnEmpty
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/panel/api/inbounds/list" {
+			if empty {
+				_, _ = w.Write([]byte(`{"success":true,"obj":[]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"obj": []xui.Inbound{
+					{ID: 1, Remark: "LiveNode", Enable: true, Listen: "127.0.0.1", Port: tcpPort, Protocol: "vless"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockXUI.Close()
+
+	pr := probe.New(st, 60*time.Second, nil)
+	pr.SetThresholds(500*time.Millisecond, 300*time.Millisecond)
+
+	// Unconfigured XUI (empty BaseURL) -> empty slice, nil error.
+	if res, err := pr.ProbeOnce(ctx); err != nil || len(res) != 0 {
+		t.Fatalf("unconfigured XUI expected empty nil, got len=%d err=%v", len(res), err)
+	}
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{BaseURL: mockXUI.URL, AuthMode: model.XUIAuthBearer, APIToken: "tok"}
+	if err := st.SaveSiteSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+	plan, err := st.CreatePlan(ctx, model.Plan{
+		Name: "P1", InboundBindings: []model.PlanInboundBinding{{InboundID: 1, Remark: "LiveNode"}},
+	})
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+
+	// Empty inbounds from 3x-ui
+	if _, err := pr.ProbeOnce(ctx); err != nil {
+		t.Fatalf("empty inbounds ProbeOnce failed: %v", err)
+	}
+
+	// Switch to populated inbound and blast 20 concurrent goroutines calling ProbeOnce, TryProbeOnce, AdminStatus, MemberStatus, SetThresholds!
+	mu.Lock()
+	returnEmpty = false
+	mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				switch (id + j) % 5 {
+				case 0:
+					_, _ = pr.ProbeOnce(ctx)
+				case 1:
+					_, _ = pr.TryProbeOnce(ctx)
+				case 2:
+					nodes := pr.AdminStatus(ctx)
+					// Mutate returned slice to confirm internal state is isolated.
+					for k := range nodes {
+						if len(nodes[k].PlanNames) > 0 {
+							nodes[k].PlanNames[0] = "MUTATED"
+						}
+					}
+				case 3:
+					_ = pr.MemberStatus(ctx, &plan.ID)
+				case 4:
+					pr.SetThresholds(500*time.Millisecond, 250*time.Millisecond)
+					_ = pr.LastProbedAt()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	finalAdmin := pr.AdminStatus(ctx)
+	if len(finalAdmin) != 1 || finalAdmin[0].Status != probe.StatusOnline || len(finalAdmin[0].PlanNames) != 1 || finalAdmin[0].PlanNames[0] != "P1" {
+		t.Fatalf("unexpected final admin status after race storm: %+v", finalAdmin)
+	}
+}

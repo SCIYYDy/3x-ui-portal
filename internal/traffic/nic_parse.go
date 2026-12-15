@@ -31,11 +31,13 @@ func parseProcNetDev(content string, inContainer bool) (rxBytes, txBytes int64, 
 		if len(fields) < 9 {
 			continue
 		}
-		rx, err1 := strconv.ParseInt(fields[0], 10, 64)
-		tx, err2 := strconv.ParseInt(fields[8], 10, 64)
+		rxU, err1 := strconv.ParseUint(fields[0], 10, 64)
+		txU, err2 := strconv.ParseUint(fields[8], 10, 64)
 		if err1 != nil || err2 != nil {
 			continue
 		}
+		rx := clampUint64ToInt64(rxU)
+		tx := clampUint64ToInt64(txU)
 		if name == "docker0" || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "veth") {
 			hasHostNetHint = true
 		}

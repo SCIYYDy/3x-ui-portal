@@ -96,7 +96,7 @@ func (c *conntrackRunner) Start(ctx context.Context) {
 		return
 	}
 
-	if err := unix.SetsockoptInt(fd, unix.SOL_NETLINK, unix.NETLINK_ADD_MEMBERSHIP, nfnlGrpConntrackDestry); err != nil {
+	if err := unix.SetsockoptInt(fd, unix.SOL_NETLINK, unix.NETLINK_ADD_MEMBERSHIP, unix.NFNLGRP_CONNTRACK_DESTROY); err != nil {
 		_ = unix.Close(fd)
 		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 			c.setStatus(false, "缺少 CAP_NET_ADMIN 权限，无法订阅 NFNLGRP_CONNTRACK_DESTROY（已优雅降级为 L1+L2）")
