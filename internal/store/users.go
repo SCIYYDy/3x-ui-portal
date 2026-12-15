@@ -38,11 +38,13 @@ func (s *Store) CreateUser(ctx context.Context, u model.User) (model.User, error
 		INSERT INTO users(
 			username, password_hash, role, status, plan_id, sub_token, client_uuid, xui_email,
 			traffic_limit_bytes, traffic_used_bytes, traffic_up_bytes, traffic_down_bytes,
+			raw_traffic_up_bytes, raw_traffic_down_bytes,
 			device_limit, devices_json, expires_at, next_reset_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		u.Username, u.PasswordHash, u.Role, u.Status, u.PlanID, u.SubToken, u.ClientUUID, u.XUIEmail,
 		u.TrafficLimitBytes, u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes,
+		u.RawTrafficUpBytes, u.RawTrafficDownBytes,
 		u.DeviceLimit, string(devJSON), formatTimePtr(u.ExpiresAt), formatTimePtr(u.NextResetAt),
 		formatTime(now), formatTime(now),
 	)
@@ -127,10 +129,7 @@ func (s *Store) RegisterMemberWithInvite(ctx context.Context, params RegisterMem
 	}
 
 	// Load plan
-	planRow := tx.QueryRowContext(ctx, `
-		SELECT id, name, description, traffic_limit_gb, valid_days, device_limit, reset_cycle, inbound_bindings_json, created_at, updated_at
-		FROM plans WHERE id = ?
-	`, inv.PlanID)
+	planRow := tx.QueryRowContext(ctx, `SELECT `+planSelectCols+` FROM plans WHERE id = ?`, inv.PlanID)
 	plan, err := scanPlan(planRow)
 	if err != nil {
 		return model.User{}, model.Plan{}, 0, err
@@ -148,8 +147,9 @@ func (s *Store) RegisterMemberWithInvite(ctx context.Context, params RegisterMem
 		INSERT INTO users(
 			username, password_hash, role, status, plan_id, sub_token, client_uuid, xui_email,
 			traffic_limit_bytes, traffic_used_bytes, traffic_up_bytes, traffic_down_bytes,
+			raw_traffic_up_bytes, raw_traffic_down_bytes,
 			device_limit, devices_json, expires_at, next_reset_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, '[]', ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, '[]', ?, ?, ?, ?)
 	`,
 		username, params.PasswordHash, model.RoleMember, model.UserStatusActive, planID,
 		params.SubToken, params.ClientUUID, username,
@@ -210,6 +210,7 @@ const userSelectCols = `
 	u.id, u.username, u.password_hash, u.role, u.status, u.plan_id, COALESCE(p.name, ''),
 	u.sub_token, u.client_uuid, u.xui_email,
 	u.traffic_limit_bytes, u.traffic_used_bytes, u.traffic_up_bytes, u.traffic_down_bytes,
+	u.raw_traffic_up_bytes, u.raw_traffic_down_bytes,
 	u.device_limit, COALESCE((SELECT COUNT(*) FROM user_devices ud WHERE ud.user_id = u.id), 0),
 	u.devices_json, u.expires_at, u.next_reset_at, u.created_at, u.updated_at
 `
@@ -287,12 +288,17 @@ func (s *Store) UpdateUserSubCredentials(ctx context.Context, userID int64, subT
 }
 
 func (s *Store) UpdateUserTraffic(ctx context.Context, userID int64, up, down int64) error {
-	total := up + down
+	return s.UpdateUserTrafficWithRaw(ctx, userID, up, down, up, down)
+}
+
+func (s *Store) UpdateUserTrafficWithRaw(ctx context.Context, userID int64, billedUp, billedDown, rawUp, rawDown int64) error {
+	total := billedUp + billedDown
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE users
-		SET traffic_up_bytes = ?, traffic_down_bytes = ?, traffic_used_bytes = ?, updated_at = ?
+		SET traffic_up_bytes = ?, traffic_down_bytes = ?, traffic_used_bytes = ?,
+		    raw_traffic_up_bytes = ?, raw_traffic_down_bytes = ?, updated_at = ?
 		WHERE id = ?
-	`, up, down, total, formatTime(time.Now()), userID)
+	`, billedUp, billedDown, total, rawUp, rawDown, formatTime(time.Now()), userID)
 	if err != nil {
 		return err
 	}
@@ -323,6 +329,7 @@ func (s *Store) ResetUserTrafficAndSchedule(ctx context.Context, userID int64, n
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE users
 		SET traffic_up_bytes = 0, traffic_down_bytes = 0, traffic_used_bytes = 0,
+		    raw_traffic_up_bytes = 0, raw_traffic_down_bytes = 0,
 		    next_reset_at = ?, status = ?, updated_at = ?
 		WHERE id = ?
 	`, formatTimePtr(nextResetAt), newStatus, formatTime(time.Now()), userID)
@@ -358,6 +365,7 @@ func scanUser(r rowScanner) (model.User, error) {
 		&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status, &planID, &u.PlanName,
 		&u.SubToken, &u.ClientUUID, &u.XUIEmail,
 		&u.TrafficLimitBytes, &u.TrafficUsedBytes, &u.TrafficUpBytes, &u.TrafficDownBytes,
+		&u.RawTrafficUpBytes, &u.RawTrafficDownBytes,
 		&u.DeviceLimit, &u.DeviceCount, &devJSON, &exp, &nextReset, &createdRaw, &updatedRaw,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -153,7 +153,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auth.SetSessionCookie(w, jwtToken)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":  u,
+		"user":  toMemberUserDTO(u),
 		"token": jwtToken,
 	})
 }
@@ -243,7 +243,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auth.SetSessionCookie(w, jwtToken)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"user":  user,
+		"user":  toMemberUserDTO(user),
 		"token": jwtToken,
 	})
 }
@@ -254,7 +254,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"user": currentUser(r)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": toMemberUserDTO(currentUser(r))})
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {

@@ -8,7 +8,22 @@ export class ApiError extends Error {
   }
 }
 
-async function handleResponse<T>(res: Response): Promise<T> {
+type UnauthorizedHandler = (url: string) => boolean
+let unauthorizedHandler: UnauthorizedHandler | null = null
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null) {
+  unauthorizedHandler = handler
+}
+
+function isAuthPublicEndpoint(url: string): boolean {
+  return (
+    url.startsWith('/api/auth/login') ||
+    url.startsWith('/api/auth/register') ||
+    url.startsWith('/api/setup')
+  )
+}
+
+async function handleResponse<T>(res: Response, url: string): Promise<T> {
   const ct = res.headers.get('content-type') || ''
   let data: any = null
   if (ct.includes('application/json')) {
@@ -18,6 +33,12 @@ async function handleResponse<T>(res: Response): Promise<T> {
     data = text ? { error: text } : null
   }
   if (!res.ok) {
+    if (res.status === 401 && !isAuthPublicEndpoint(url) && unauthorizedHandler) {
+      const expired = unauthorizedHandler(url)
+      if (expired) {
+        throw new ApiError(res.status, '登录已过期，请重新登录', data)
+      }
+    }
     throw new ApiError(res.status, data?.error || `请求失败 (${res.status})`, data)
   }
   return data as T
@@ -29,7 +50,7 @@ export async function apiGet<T>(url: string): Promise<T> {
     credentials: 'include',
     headers: { Accept: 'application/json' },
   })
-  return handleResponse<T>(res)
+  return handleResponse<T>(res, url)
 }
 
 export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
@@ -42,7 +63,7 @@ export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
-  return handleResponse<T>(res)
+  return handleResponse<T>(res, url)
 }
 
 export async function apiPut<T>(url: string, body?: unknown): Promise<T> {
@@ -55,7 +76,7 @@ export async function apiPut<T>(url: string, body?: unknown): Promise<T> {
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
-  return handleResponse<T>(res)
+  return handleResponse<T>(res, url)
 }
 
 export async function apiDelete<T>(url: string): Promise<T> {
@@ -64,7 +85,7 @@ export async function apiDelete<T>(url: string): Promise<T> {
     credentials: 'include',
     headers: { Accept: 'application/json' },
   })
-  return handleResponse<T>(res)
+  return handleResponse<T>(res, url)
 }
 
 export async function apiUpload<T>(url: string, formData: FormData): Promise<T> {
@@ -73,5 +94,5 @@ export async function apiUpload<T>(url: string, formData: FormData): Promise<T> 
     credentials: 'include',
     body: formData,
   })
-  return handleResponse<T>(res)
+  return handleResponse<T>(res, url)
 }

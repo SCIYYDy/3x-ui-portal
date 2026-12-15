@@ -22,6 +22,7 @@ type fakeClientState struct {
 	Email     string
 	UUID      string
 	Enable    bool
+	TotalGB   int64
 	Up        int64
 	Down      int64
 }
@@ -59,15 +60,43 @@ func (f *fakeXUIBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 
+	case r.URL.Path == "/panel/api/clients/add":
+		var body struct {
+			Client struct {
+				Email   string `json:"email"`
+				UUID    string `json:"id"`
+				Enable  bool   `json:"enable"`
+				TotalGB int64  `json:"totalGB"`
+			} `json:"client"`
+			InboundIds []int `json:"inboundIds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		inID := 0
+		if len(body.InboundIds) > 0 {
+			inID = body.InboundIds[0]
+		}
+		f.mu.Lock()
+		f.clients[body.Client.Email] = &fakeClientState{
+			InboundID: inID,
+			Email:     body.Client.Email,
+			UUID:      body.Client.UUID,
+			Enable:    body.Client.Enable,
+			TotalGB:   body.Client.TotalGB,
+		}
+		f.mu.Unlock()
+		_, _ = w.Write([]byte(`{"success":true}`))
+
 	case strings.HasPrefix(r.URL.Path, "/panel/api/clients/update/"):
 		email := strings.TrimPrefix(r.URL.Path, "/panel/api/clients/update/")
 		var cl struct {
-			Enable bool `json:"enable"`
+			Enable  bool  `json:"enable"`
+			TotalGB int64 `json:"totalGB"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&cl)
 		f.mu.Lock()
 		if c, ok := f.clients[email]; ok {
 			c.Enable = cl.Enable
+			c.TotalGB = cl.TotalGB
 		}
 		f.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
@@ -226,4 +255,167 @@ func TestSyncerQuotaExpiryAndPeriodicReset(t *testing.T) {
 		t.Fatalf("expected alice 3x-ui counters zeroed after reset")
 	}
 	backend.mu.Unlock()
+}
+
+func TestSyncerIncrementalTrafficRateAndUpstreamReset(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "rate_syncer.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	backend := newFakeXUIBackend()
+	ts := httptest.NewServer(backend)
+	defer ts.Close()
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{
+		BaseURL:    ts.URL,
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   "test-token",
+		APIVersion: model.XUIAPIVersionV3,
+	}
+	if err := st.SaveSiteSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	const MB int64 = 1024 * 1024
+	plan, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "增量倍率测试套餐",
+		TrafficLimitGB: 1,
+		TrafficRate:    1.0,
+		ValidDays:      30,
+		ResetCycle:     model.ResetCycleEvery30d,
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "Node1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	expFuture := t0.Add(60 * 24 * time.Hour)
+	resetAt := t0.Add(30 * 24 * time.Hour)
+	u, err := st.CreateUser(ctx, model.User{
+		Username:          "rate_user",
+		PasswordHash:      "h",
+		Role:              model.RoleMember,
+		Status:            model.UserStatusActive,
+		PlanID:            &plan.ID,
+		SubToken:          "tok_rate",
+		ClientUUID:        "uuid-rate",
+		XUIEmail:          "rate_user",
+		TrafficLimitBytes: 200 * MB,
+		ExpiresAt:         &expFuture,
+		NextResetAt:       &resetAt,
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	sy := syncer.New(st, time.Minute, nil)
+	if err := sy.ProvisionUser(ctx, u, plan); err != nil {
+		t.Fatalf("provision user: %v", err)
+	}
+	backend.mu.Lock()
+	if got := backend.clients["rate_user-in1"].TotalGB; got != 0 {
+		backend.mu.Unlock()
+		t.Fatalf("expected 3x-ui provisioned client TotalGB=0 for portal-managed rate billing, got %d", got)
+	}
+	// Step 1: 1.0x runs 100MB real traffic
+	backend.clients["rate_user-in1"].Down = 100 * MB
+	backend.mu.Unlock()
+
+	if _, err := sy.SyncOnce(ctx, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	u1, _ := st.GetUserByID(ctx, u.ID)
+	if u1.TrafficUsedBytes != 100*MB || u1.RawTrafficDownBytes != 100*MB || u1.Status != model.UserStatusActive {
+		t.Fatalf("step 1 mismatch: used=%d rawDown=%d status=%s", u1.TrafficUsedBytes, u1.RawTrafficDownBytes, u1.Status)
+	}
+
+	// Step 2: Change plan rate from 1.0x -> 2.0x; historical 100MB MUST NOT be retroactively re-billed!
+	plan.TrafficRate = 2.0
+	if _, err := st.UpdatePlan(ctx, plan); err != nil {
+		t.Fatalf("update plan rate to 2.0: %v", err)
+	}
+	if _, err := sy.SyncOnce(ctx, t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	u2, _ := st.GetUserByID(ctx, u.ID)
+	if u2.TrafficUsedBytes != 100*MB || u2.RawTrafficDownBytes != 100*MB {
+		t.Fatalf("step 2 (rate change with 0 delta) mismatch: used=%d rawDown=%d", u2.TrafficUsedBytes, u2.RawTrafficDownBytes)
+	}
+
+	// Step 3: Run +50MB real traffic (curRaw=150MB) at 2.0x -> billed += 100MB -> used=200MB (hits 200MB limit!)
+	backend.mu.Lock()
+	backend.clients["rate_user-in1"].Down = 150 * MB
+	backend.mu.Unlock()
+
+	rep3, err := sy.SyncOnce(ctx, t0.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("sync 3: %v", err)
+	}
+	if rep3.DisabledExceeded != 1 {
+		t.Fatalf("expected 1 disabled_exceeded, got %+v", rep3)
+	}
+	u3, _ := st.GetUserByID(ctx, u.ID)
+	if u3.TrafficUsedBytes != 200*MB || u3.RawTrafficDownBytes != 150*MB || u3.Status != model.UserStatusTrafficExceeded {
+		t.Fatalf("step 3 mismatch: used=%d rawDown=%d status=%s", u3.TrafficUsedBytes, u3.RawTrafficDownBytes, u3.Status)
+	}
+	backend.mu.Lock()
+	if backend.clients["rate_user-in1"].Enable {
+		backend.mu.Unlock()
+		t.Fatalf("expected client disabled in 3x-ui when billed traffic reached 200MB")
+	}
+	backend.mu.Unlock()
+
+	// Step 4: Periodic reset zeroes BOTH billed and raw traffic and re-enables user
+	rep4, err := sy.SyncOnce(ctx, resetAt.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("sync 4 (reset): %v", err)
+	}
+	if rep4.ResetUsers != 1 {
+		t.Fatalf("expected 1 reset user, got %+v", rep4)
+	}
+	u4, _ := st.GetUserByID(ctx, u.ID)
+	if u4.TrafficUsedBytes != 0 || u4.TrafficUpBytes != 0 || u4.TrafficDownBytes != 0 ||
+		u4.RawTrafficUpBytes != 0 || u4.RawTrafficDownBytes != 0 || u4.Status != model.UserStatusActive {
+		t.Fatalf("step 4 reset mismatch: %+v", u4)
+	}
+
+	// Step 5: Fractional rate (1.8x) + upstream counter reset recovery
+	plan.TrafficRate = 1.8
+	if _, err := st.UpdatePlan(ctx, plan); err != nil {
+		t.Fatalf("update plan rate to 1.8: %v", err)
+	}
+	backend.mu.Lock()
+	backend.clients["rate_user-in1"].Up = 100
+	backend.clients["rate_user-in1"].Down = 200
+	backend.mu.Unlock()
+	if _, err := sy.SyncOnce(ctx, resetAt.Add(2*time.Minute)); err != nil {
+		t.Fatalf("sync 5a: %v", err)
+	}
+	u5a, _ := st.GetUserByID(ctx, u.ID)
+	// 100*1.8=180, 200*1.8=360, total=540
+	if u5a.TrafficUpBytes != 180 || u5a.TrafficDownBytes != 360 || u5a.TrafficUsedBytes != 540 ||
+		u5a.RawTrafficUpBytes != 100 || u5a.RawTrafficDownBytes != 200 {
+		t.Fatalf("step 5a mismatch: %+v", u5a)
+	}
+
+	// Upstream counter drops (reset/rebuilt) to up=10, down=20 -> delta = 10, 20 -> billed += 18, 36
+	backend.mu.Lock()
+	backend.clients["rate_user-in1"].Up = 10
+	backend.clients["rate_user-in1"].Down = 20
+	backend.mu.Unlock()
+	if _, err := sy.SyncOnce(ctx, resetAt.Add(3*time.Minute)); err != nil {
+		t.Fatalf("sync 5b: %v", err)
+	}
+	u5b, _ := st.GetUserByID(ctx, u.ID)
+	if u5b.TrafficUpBytes != 198 || u5b.TrafficDownBytes != 396 || u5b.TrafficUsedBytes != 594 ||
+		u5b.RawTrafficUpBytes != 10 || u5b.RawTrafficDownBytes != 20 {
+		t.Fatalf("step 5b upstream-drop mismatch: %+v", u5b)
+	}
 }

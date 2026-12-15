@@ -82,11 +82,18 @@
                   {{ u.device_count }} / {{ u.device_limit > 0 ? u.device_limit : '∞' }}
                 </span>
               </td>
-              <td>
+              <td :title="rawTrafficTooltip(u)">
                 <span class="badge badge-purple mono">
                   {{ formatBytes(u.traffic_used_bytes) }} /
                   {{ u.traffic_limit_bytes > 0 ? formatBytes(u.traffic_limit_bytes) : '∞' }}
                 </span>
+                <div
+                  v-if="rawTrafficTotal(u) > 0 || u.traffic_used_bytes > 0"
+                  class="form-hint mono"
+                  style="margin: 2px 0 0; font-size: 11px;"
+                >
+                  原始：{{ formatBytes(rawTrafficTotal(u)) }}
+                </div>
               </td>
               <td>
                 <span class="badge badge-purple">{{ formatShortDate(u.expires_at) }}</span>
@@ -364,6 +371,16 @@ function badgeForStatus(st: string) {
   if (st === 'active') return 'badge-success'
   if (st === 'traffic_exceeded') return 'badge-warning'
   return 'badge-danger'
+}
+
+function rawTrafficTotal(u: User): number {
+  return (u.raw_traffic_up_bytes || 0) + (u.raw_traffic_down_bytes || 0)
+}
+
+function rawTrafficTooltip(u: User): string {
+  const rawUp = u.raw_traffic_up_bytes || 0
+  const rawDown = u.raw_traffic_down_bytes || 0
+  return `计费流量：↑ ${formatBytes(u.traffic_up_bytes)} · ↓ ${formatBytes(u.traffic_down_bytes)}（合计 ${formatBytes(u.traffic_used_bytes)}）\n真实原始流量：↑ ${formatBytes(rawUp)} · ↓ ${formatBytes(rawDown)}（合计 ${formatBytes(rawUp + rawDown)}）`
 }
 
 async function load() {

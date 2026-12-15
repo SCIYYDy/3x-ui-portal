@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { authState, loadInitialState } from '../stores/auth'
+import { setUnauthorizedHandler } from '../api/client'
+import { authState, loadInitialState, showToast } from '../stores/auth'
 
 import SetupView from '../views/SetupView.vue'
 import LoginView from '../views/LoginView.vue'
@@ -173,6 +174,28 @@ router.beforeEach(async (to) => {
   }
 
   return true
+})
+
+setUnauthorizedHandler((url) => {
+  if (!authState.initialized && url.startsWith('/api/auth/me')) {
+    authState.user = null
+    return false
+  }
+  const hadSession = authState.user !== null
+  authState.user = null
+  const currentPath = router.currentRoute.value.path
+  const isPublicPage = currentPath === '/login' || currentPath === '/register' || currentPath === '/setup'
+  if (hadSession) {
+    showToast('登录已过期，请重新登录', 'error')
+  }
+  if (!isPublicPage) {
+    const redirect = router.currentRoute.value.fullPath
+    void router.replace({
+      path: '/login',
+      query: redirect && redirect !== '/login' ? { redirect } : undefined,
+    })
+  }
+  return hadSession
 })
 
 export default router

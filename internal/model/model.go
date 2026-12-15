@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"errors"
+	"math"
+	"time"
+)
 
 const (
 	RoleAdmin  = "admin"
@@ -34,7 +38,42 @@ const (
 
 	DeviceUnbindActorMember = "member"
 	DeviceUnbindActorAdmin  = "admin"
+
+	DefaultTrafficRateX10 = 10
+	MinTrafficRateX10     = 10
+	MaxTrafficRateX10     = 200
 )
+
+var ErrInvalidTrafficRate = errors.New("流量倍率必须在 1.0 至 20.0 之间，且最多保留 1 位小数")
+
+// ParseTrafficRateX10 validates that rate is within [1.0, 20.0] with at most 1 decimal place,
+// returning its fixed-point integer representation (10..200).
+func ParseTrafficRateX10(rate float64) (int, error) {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 0, ErrInvalidTrafficRate
+	}
+	scaled := rate * 10
+	rounded := math.Round(scaled)
+	if math.Abs(scaled-rounded) > 1e-6 {
+		return 0, ErrInvalidTrafficRate
+	}
+	rateX10 := int(rounded)
+	if rateX10 < MinTrafficRateX10 || rateX10 > MaxTrafficRateX10 {
+		return 0, ErrInvalidTrafficRate
+	}
+	return rateX10, nil
+}
+
+// TrafficRateFromX10 converts a fixed-point x10 integer (10..200) to float64 (1.0..20.0).
+func TrafficRateFromX10(rateX10 int) float64 {
+	if rateX10 < MinTrafficRateX10 {
+		rateX10 = DefaultTrafficRateX10
+	}
+	if rateX10 > MaxTrafficRateX10 {
+		rateX10 = MaxTrafficRateX10
+	}
+	return float64(rateX10) / 10.0
+}
 
 type XUIConfig struct {
 	BaseURL            string `json:"base_url"`
@@ -78,10 +117,11 @@ type Plan struct {
 	ID              int64                `json:"id"`
 	Name            string               `json:"name"`
 	Description     string               `json:"description"`
-	TrafficLimitGB  float64              `json:"traffic_limit_gb"` // 0 = unlimited
-	ValidDays       int                  `json:"valid_days"`       // 0 = permanent
-	DeviceLimit     int                  `json:"device_limit"`     // 0 = unlimited; synced to 3x-ui limitIp
-	ResetCycle      string               `json:"reset_cycle"`      // monthly | every_30d | none
+	TrafficLimitGB  float64              `json:"traffic_limit_gb"`       // 0 = unlimited
+	TrafficRate     float64              `json:"traffic_rate,omitempty"` // 1.0..20.0 (1 decimal place), default 1.0
+	ValidDays       int                  `json:"valid_days"`             // 0 = permanent
+	DeviceLimit     int                  `json:"device_limit"`           // 0 = unlimited; synced to 3x-ui limitIp
+	ResetCycle      string               `json:"reset_cycle"`            // monthly | every_30d | none
 	InboundBindings []PlanInboundBinding `json:"inbound_bindings"`
 	CreatedAt       time.Time            `json:"created_at"`
 	UpdatedAt       time.Time            `json:"updated_at"`
@@ -92,6 +132,16 @@ func (p Plan) TrafficLimitBytes() int64 {
 		return 0
 	}
 	return int64(p.TrafficLimitGB * 1024 * 1024 * 1024)
+}
+
+func (p Plan) TrafficRateX10() int {
+	if p.TrafficRate == 0 {
+		return DefaultTrafficRateX10
+	}
+	if x10, err := ParseTrafficRateX10(p.TrafficRate); err == nil {
+		return x10
+	}
+	return DefaultTrafficRateX10
 }
 
 // UserDevice records a hardware device bound to a user via the X-HWID subscription header.
@@ -138,10 +188,12 @@ type User struct {
 	SubToken          string         `json:"sub_token"`
 	ClientUUID        string         `json:"client_uuid"`
 	XUIEmail          string         `json:"xui_email"`
-	TrafficLimitBytes int64          `json:"traffic_limit_bytes"`
-	TrafficUsedBytes  int64          `json:"traffic_used_bytes"`
-	TrafficUpBytes    int64          `json:"traffic_up_bytes"`
-	TrafficDownBytes  int64          `json:"traffic_down_bytes"`
+	TrafficLimitBytes   int64          `json:"traffic_limit_bytes"`
+	TrafficUsedBytes    int64          `json:"traffic_used_bytes"`
+	TrafficUpBytes      int64          `json:"traffic_up_bytes"`
+	TrafficDownBytes    int64          `json:"traffic_down_bytes"`
+	RawTrafficUpBytes   int64          `json:"raw_traffic_up_bytes"`
+	RawTrafficDownBytes int64          `json:"raw_traffic_down_bytes"`
 	DeviceLimit       int            `json:"device_limit"`
 	DeviceCount       int            `json:"device_count"`
 	Devices           []DeviceRecord `json:"devices,omitempty"`

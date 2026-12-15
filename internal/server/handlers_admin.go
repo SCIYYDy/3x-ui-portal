@@ -768,19 +768,59 @@ func (s *Server) handleAdminListPlans(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"plans": list})
 }
 
+type adminPlanRequest struct {
+	Name            string                     `json:"name"`
+	Description     string                     `json:"description"`
+	TrafficLimitGB  float64                    `json:"traffic_limit_gb"`
+	TrafficRate     *float64                   `json:"traffic_rate"`
+	ValidDays       int                        `json:"valid_days"`
+	DeviceLimit     int                        `json:"device_limit"`
+	ResetCycle      string                     `json:"reset_cycle"`
+	InboundBindings []model.PlanInboundBinding `json:"inbound_bindings"`
+}
+
+func buildPlanFromRequest(req adminPlanRequest) (model.Plan, error) {
+	if strings.TrimSpace(req.Name) == "" {
+		return model.Plan{}, errors.New("套餐名称不能为空")
+	}
+	rate := 1.0
+	if req.TrafficRate != nil {
+		rateX10, err := model.ParseTrafficRateX10(*req.TrafficRate)
+		if err != nil {
+			return model.Plan{}, err
+		}
+		rate = model.TrafficRateFromX10(rateX10)
+	}
+	return model.Plan{
+		Name:            req.Name,
+		Description:     req.Description,
+		TrafficLimitGB:  req.TrafficLimitGB,
+		TrafficRate:     rate,
+		ValidDays:       req.ValidDays,
+		DeviceLimit:     req.DeviceLimit,
+		ResetCycle:      req.ResetCycle,
+		InboundBindings: req.InboundBindings,
+	}, nil
+}
+
 func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
-	var p model.Plan
-	if err := decodeJSON(r, &p); err != nil {
+	var req adminPlanRequest
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if strings.TrimSpace(p.Name) == "" {
-		writeError(w, http.StatusBadRequest, "套餐名称不能为空")
+	p, err := buildPlanFromRequest(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	created, err := s.store.CreatePlan(r.Context(), p)
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "同名套餐已存在")
+		return
+	}
+	if errors.Is(err, model.ErrInvalidTrafficRate) {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {
@@ -796,16 +836,17 @@ func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的套餐 ID")
 		return
 	}
-	var p model.Plan
-	if err := decodeJSON(r, &p); err != nil {
+	var req adminPlanRequest
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	p.ID = id
-	if strings.TrimSpace(p.Name) == "" {
-		writeError(w, http.StatusBadRequest, "套餐名称不能为空")
+	p, err := buildPlanFromRequest(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	p.ID = id
 	updated, err := s.store.UpdatePlan(r.Context(), p)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "套餐不存在")
@@ -813,6 +854,10 @@ func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "同名套餐已存在")
+		return
+	}
+	if errors.Is(err, model.ErrInvalidTrafficRate) {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {

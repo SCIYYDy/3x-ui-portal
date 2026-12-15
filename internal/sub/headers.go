@@ -58,7 +58,20 @@ func WriteSubscriptionHeaders(w http.ResponseWriter, u model.User, settings mode
 		interval = 24
 	}
 
+	resetDate := "none"
+	if u.NextResetAt != nil {
+		resetDate = u.NextResetAt.Format("2006-01-02")
+	}
+	expireDate := "never"
+	if u.ExpiresAt != nil {
+		expireDate = u.ExpiresAt.Format("2006-01-02")
+	}
+
 	w.Header().Set("Subscription-Userinfo", FormatUserInfo(u))
+	w.Header().Set("X-Traffic-Used", strconv.FormatInt(u.TrafficUsedBytes, 10))
+	w.Header().Set("X-Traffic-Total", strconv.FormatInt(u.TrafficLimitBytes, 10))
+	w.Header().Set("X-Traffic-Reset-Date", resetDate)
+	w.Header().Set("X-Expire-Date", expireDate)
 	w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte(title)))
 	w.Header().Set("Profile-Update-Interval", strconv.Itoa(interval))
 	w.Header().Set("Cache-Control", "no-store")

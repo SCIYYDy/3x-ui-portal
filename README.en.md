@@ -41,7 +41,7 @@ A self-service portal built for internal teams — whether attaching cleanly to 
 - **Flexible Per-Member Plans** — Assign different traffic quotas, validity periods, device limits, bound inbounds, and automatic reset cycles to different team members, with per-inbound public host / preferred endpoint overrides and zero billing bloat.
 - **Member & Multi-Inbound Traffic Governance** — Aggregates each member's total traffic across bound inbounds, auto-disables on quota exhaustion or expiry, and auto-resets + re-enables on schedule.
 - **Hardware-Based Member Device Limits** — Limits the number of devices each member can use via client hardware IDs (HWID), with rate-limited self-service device unbinding to prevent sharing abuse and false positives behind CDNs or shared office Wi-Fi.
-- **Built-in Tutorials & Client Installer Uploads** — Admins can upload and host multi-platform client installers directly in the portal (auto SHA256 verification and bare-network direct downloads) and publish rich Markdown setup guides so newcomers can download and get connected in one place.
+- **Built-in Tutorials & Client Installer Uploads** — Admins can upload and host multi-platform client installers directly in the portal (auto SHA256 verification and authenticated local direct downloads) and publish rich Markdown setup guides so newcomers can download and get connected in one place.
 - **Built-in Inbound Management & Live Probes** — Familiar `3X-UI`-style workflow with Light/Dark themes, direct Admin Inbound Management (`/admin/inbounds`), and real-time node online status lights.
 
 ---
@@ -74,7 +74,7 @@ A self-service portal built for internal teams — whether attaching cleanly to 
     </td>
     <td width="50%">
       <img src="./docs/assets/downloads-tutorials.png" alt="Client Downloads & Guides" width="100%" />
-      <p align="center"><sub><b>Client Installer Upload & Download Center</b> — Bare-network direct local hosting with automatic SHA256 checksums</sub></p>
+      <p align="center"><sub><b>Client Installer Upload & Download Center</b> — Authenticated local direct hosting with automatic SHA256 checksums</sub></p>
     </td>
   </tr>
 </table>
@@ -142,13 +142,13 @@ For protocol coverage, HTTP subscription headers, auth modes, and technical para
 | --- | --- |
 | **3x-ui v3.x & v2.x Compatibility** | Supports `3x-ui v3.x` (Bearer Token via `x-ui setting -getApiToken` / Session) and `v2.x` (Session Cookie with auto re-login), `auto` version detection, and custom sub-path URLs (e.g. `/panel-path`). |
 | **Admin Inbound Management** | Full `/admin/inbounds` panel inside the portal: list, search, one-click enable/disable switch, create/edit (`VLESS` / `VMess` / `Trojan` / `Shadowsocks` over `WS` / `gRPC` / `XHTTP` / `TCP` with `TLS` / `REALITY` or raw JSON override), reset inbound traffic, and plan-reference protected deletion. Edits always preserve existing member clients. |
-| **Per-Member Plans & Endpoint Overrides** | Create multiple plans for different members with custom traffic quota (GB), validity days, device limit (synced to 3x-ui `limitIp`), reset cycle (`monthly` / `every_30d` / `none`), and bound inbounds. Per-inbound **Display Alias, Public Host, Public Port, SNI, WS/XHTTP Host, WS Path, Flow, and TLS Override** handle Cloudflare preferred hosts or Nginx 443 front-ends cleanly. |
+| **Per-Member Plans & Endpoint Overrides** | Create multiple plans for different members with custom traffic quota (GB), incremental traffic rate multiplier (`1.0–20.0`, 1 decimal place, transparent to members/clients), validity days, device limit (synced to 3x-ui `limitIp`), reset cycle (`monthly` / `every_30d` / `none`), and bound inbounds. Per-inbound **Display Alias, Public Host, Public Port, SNI, WS/XHTTP Host, WS Path, Flow, and TLS Override** handle Cloudflare preferred hosts or Nginx 443 front-ends cleanly. |
 | **Invite-Code Self-Registration** | Zero email/SMTP required. Custom or batch-generated invite codes with plan binding, expiry, max uses, and audit logs. Atomic SQLite transactions prevent over-redemption; automatically rolls back if upstream `3x-ui` provisioning fails. |
-| **Adaptive Unified Subscription (`/sub/:token`)** | Auto-detects `User-Agent` (`clash`, `mihomo`, `stash`, `flclash`, `verge` receive **Clash/Mihomo YAML** with `url-test` and split routing rules; others receive **V2Ray Base64**), plus `?format=clash\|v2ray`. Emits standard `Subscription-Userinfo`, `Profile-Title`, and `Profile-Update-Interval` headers. Local browser QR rendering (zero third-party QR APIs) and one-click subscription/UUID rotation. |
+| **Adaptive Unified Subscription (`/sub/:token`)** | Auto-detects `User-Agent` (`clash`, `mihomo`, `stash`, `flclash`, `verge` receive **Clash/Mihomo YAML** with `url-test` and split routing rules; others receive **V2Ray Base64**), plus `?format=clash\|v2ray`. Emits standard `Subscription-Userinfo`, `X-Traffic-Used`, `X-Traffic-Total`, `X-Traffic-Reset-Date`, `X-Expire-Date`, `Profile-Title`, and `Profile-Update-Interval` headers. Local browser QR rendering (zero third-party QR APIs) and one-click subscription/UUID rotation. |
 | **Multi-Inbound Traffic Aggregation & Auto Reset** | Background syncer sums upload/download across all bound inbounds per member, automatically disables clients on quota exhaustion or expiry, and resets traffic + re-enables clients on schedule. |
 | **Hardware-Based Member Device Limits (HWID)** | Extracts `X-HWID`, `X-Device-Model`, `X-Device-OS`, `X-Ver-OS`, `X-App-Version`, and real client IP (`CF-Connecting-IP` / `X-Forwarded-For`) to enforce hardware device limits accurately even behind Cloudflare or office NAT. Three modes (`off` / `track` / `strict`), rolling 7-day member self-unbind quota (default `2`), admin force-kick & audit logs, and automatic device wipe on subscription reset. |
 | **Single-Node Real-Time Health Probing** | Periodic TCP and TCP+TLS (with SNI, self-signed tolerant) probes across deduplicated endpoints, graded as `online` (`<1500ms`), `degraded` (`>=1500ms`), `offline`, or `unknown` with a 10-sample uptime history. Members see strictly sanitized status lights; admins see target details, raw errors, and an instant **Probe Now** button. |
-| **Client Installer Uploads & Markdown Tutorials** | Upload client installers directly to `downloads/` (path-traversal protected, up to 512 MB, auto SHA256) with unauthenticated `/api/downloads/:id/file` direct downloads for bare-network onboarding, plus external links and editable XSS-sanitized Markdown guides (`v2rayN`, `Clash Verge Rev`, `Shadowrocket`, `v2rayNG` / `Hiddify`). |
+| **Client Installer Uploads & Markdown Tutorials** | Upload client installers directly to `downloads/` (path-traversal protected, up to 512 MB, auto SHA256) with authenticated local direct downloads at `/api/downloads/:id/file`, plus external links and editable XSS-sanitized Markdown guides (`v2rayN`, `Clash Verge Rev`, `Shadowrocket`, `v2rayNG` / `Hiddify`). |
 
 ---
 
@@ -208,6 +208,7 @@ All runtime variables below match [`internal/config/config.go`](./internal/confi
 | `PORTAL_DOWNLOADS_DIR` | `<PORTAL_DATA_DIR>/downloads` | Custom directory for locally hosted client installers |
 | `PORTAL_PUBLIC_BASE_URL` | *(auto-derived)* | Public portal URL (e.g. `https://portal.example.com`) for subscription & invite links |
 | `PORTAL_JWT_SECRET` | *(auto-generated & persisted)* | Fixed JWT signing secret (generate via `openssl rand -hex 32`) |
+| `PORTAL_SESSION_TTL_HOURS` | `6` | Login session TTL in hours (range `1`–`720`, default `6`) |
 | `PORTAL_COOKIE_SECURE` | `false` | Set `true` when serving over HTTPS |
 | `PORTAL_TRUST_PROXY` | `true` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` headers |
 | `PORTAL_SYNC_INTERVAL` | `60` | Background multi-inbound traffic sync & quota check interval in seconds (min `5`) |

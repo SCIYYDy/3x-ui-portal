@@ -175,6 +175,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 					u.TrafficUpBytes = 0
 					u.TrafficDownBytes = 0
 					u.TrafficUsedBytes = 0
+					u.RawTrafficUpBytes = 0
+					u.RawTrafficDownBytes = 0
 					u.NextResetAt = nextReset
 					report.ResetUsers++
 					continue
@@ -182,37 +184,65 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 			}
 		}
 
-		// 2. Aggregate traffic across all bound inbounds
-		var totalUp, totalDown int64
+		// 2. Aggregate raw traffic across all bound inbounds and apply incremental plan rate billing.
+		var curRawUp, curRawDown int64
 		seenEmails := make(map[string]bool)
 		for _, b := range plan.InboundBindings {
 			email := xui.ClientEmailForInbound(u.XUIEmail, b.InboundID)
 			if em, ok := statsByInboundEmail[b.InboundID]; ok {
 				if tr, found := em[email]; found {
-					totalUp += tr.Up
-					totalDown += tr.Down
+					curRawUp += tr.Up
+					curRawDown += tr.Down
 					seenEmails[email] = true
 					continue
 				}
 			}
 			if tr, found := statsByEmail[email]; found && !seenEmails[email] {
-				totalUp += tr.Up
-				totalDown += tr.Down
+				curRawUp += tr.Up
+				curRawDown += tr.Down
 				seenEmails[email] = true
 			}
 		}
 		// Fallback: also count plain u.XUIEmail if no per-inbound stats matched
 		if len(seenEmails) == 0 {
 			if tr, found := statsByEmail[u.XUIEmail]; found {
-				totalUp += tr.Up
-				totalDown += tr.Down
+				curRawUp += tr.Up
+				curRawDown += tr.Down
 			}
 		}
+		if curRawUp < 0 {
+			curRawUp = 0
+		}
+		if curRawDown < 0 {
+			curRawDown = 0
+		}
 
-		if err := s.store.UpdateUserTraffic(ctx, u.ID, totalUp, totalDown); err != nil {
+		deltaUp := curRawUp - u.RawTrafficUpBytes
+		if curRawUp < u.RawTrafficUpBytes {
+			// Upstream counter was reset or client recreated
+			deltaUp = curRawUp
+		}
+		deltaDown := curRawDown - u.RawTrafficDownBytes
+		if curRawDown < u.RawTrafficDownBytes {
+			deltaDown = curRawDown
+		}
+
+		rateX10 := int64(plan.TrafficRateX10())
+		var billedDeltaUp, billedDeltaDown int64
+		if deltaUp > 0 {
+			billedDeltaUp = (deltaUp*rateX10 + 5) / 10
+		}
+		if deltaDown > 0 {
+			billedDeltaDown = (deltaDown*rateX10 + 5) / 10
+		}
+
+		newUp := u.TrafficUpBytes + billedDeltaUp
+		newDown := u.TrafficDownBytes + billedDeltaDown
+		totalUsed := newUp + newDown
+
+		if err := s.store.UpdateUserTrafficWithRaw(ctx, u.ID, newUp, newDown, curRawUp, curRawDown); err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("update traffic %s: %v", u.Username, err))
 		}
-		totalUsed := totalUp + totalDown
 
 		// 3. Enforce expiry
 		if expired {
@@ -267,7 +297,9 @@ func buildClientSpec(u model.User, b model.PlanInboundBinding, in xui.Inbound, e
 		Email:      xui.ClientEmailForInbound(u.XUIEmail, b.InboundID),
 		Enable:     enable,
 		LimitIP:    u.DeviceLimit,
-		TotalGB:    u.TrafficLimitBytes,
+		// Keep 3x-ui per-inbound totalGB unlimited (0) so portal syncer centrally enforces
+		// multi-inbound aggregated and rate-multiplied quota (traffic_used_bytes >= traffic_limit_bytes).
+		TotalGB:    0,
 		ExpiryTime: expMs,
 		Flow:       b.Flow,
 		SubID:      fmt.Sprintf("%s-in%d", u.SubToken, b.InboundID),

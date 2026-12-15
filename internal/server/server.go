@@ -87,12 +87,11 @@ func (s *Server) setupRoutes() {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Compress(5))
 
-	// Health & Subscription & Direct Download (unauthenticated)
+	// Health & Subscription (unauthenticated)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	r.Get("/sub/{token}", s.handleSubscription)
-	r.Get("/api/downloads/{id}/file", s.handleDownloadFile)
 	r.Get("/api/public/site", s.handlePublicSite)
 
 	// Setup & Auth
@@ -116,6 +115,7 @@ func (s *Server) setupRoutes() {
 		ar.Get("/api/member/nodes/status", s.handleMemberNodesStatus)
 		ar.Get("/api/tutorials", s.handleMemberTutorials)
 		ar.Get("/api/downloads", s.handleMemberDownloads)
+		ar.Get("/api/downloads/{id}/file", s.handleDownloadFile)
 
 		// Admin routes
 		ar.Route("/api/admin", func(adm chi.Router) {

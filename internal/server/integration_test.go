@@ -460,7 +460,7 @@ func TestEndToEndPortalFlow(t *testing.T) {
 		t.Fatalf("expected new UUID %s in rotated subscription, got:\n%s", resetResp.ClientUUID, string(newDecoded))
 	}
 
-	// 10. Admin uploads local installer -> unauthenticated bare-network client downloads exact file + SHA256
+	// 10. Admin uploads local installer -> unauthenticated rejected (401), authenticated member/admin downloads exact file + SHA256
 	sampleBytes := []byte("mock-clash-verge-installer-binary-payload-v1.0.0")
 	sum := sha256.Sum256(sampleBytes)
 	expectedHash := hex.EncodeToString(sum[:])
@@ -498,18 +498,39 @@ func TestEndToEndPortalFlow(t *testing.T) {
 		t.Fatalf("expected sha256 %s, got %s", expectedHash, dlResp.Download.SHA256)
 	}
 
-	// Fetch unauthenticated direct download (no login cookie!)
-	dlGetResp, err := anonCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
+	// Unauthenticated download MUST be rejected with 401
+	unauthDlResp, err := anonCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
 	if err != nil {
-		t.Fatalf("direct download: %v", err)
+		t.Fatalf("unauth download req: %v", err)
+	}
+	_ = unauthDlResp.Body.Close()
+	if unauthDlResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated installer download, got %d", unauthDlResp.StatusCode)
+	}
+
+	// Logged-in member downloads via HttpOnly session cookie
+	dlGetResp, err := memberCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
+	if err != nil {
+		t.Fatalf("authenticated member download: %v", err)
 	}
 	dlBytes, _ := io.ReadAll(dlGetResp.Body)
 	_ = dlGetResp.Body.Close()
 	if dlGetResp.StatusCode != http.StatusOK || !bytes.Equal(dlBytes, sampleBytes) {
-		t.Fatalf("direct download mismatch: status=%d len=%d", dlGetResp.StatusCode, len(dlBytes))
+		t.Fatalf("authenticated member download mismatch: status=%d len=%d", dlGetResp.StatusCode, len(dlBytes))
 	}
 	if dlGetResp.Header.Get("X-Content-SHA256") != expectedHash {
 		t.Fatalf("expected X-Content-SHA256=%s, got %q", expectedHash, dlGetResp.Header.Get("X-Content-SHA256"))
+	}
+
+	// Logged-in admin downloads via HttpOnly session cookie
+	adminDlResp, err := adminCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
+	if err != nil {
+		t.Fatalf("authenticated admin download: %v", err)
+	}
+	adminDlBytes, _ := io.ReadAll(adminDlResp.Body)
+	_ = adminDlResp.Body.Close()
+	if adminDlResp.StatusCode != http.StatusOK || !bytes.Equal(adminDlBytes, sampleBytes) {
+		t.Fatalf("authenticated admin download mismatch: status=%d len=%d", adminDlResp.StatusCode, len(adminDlBytes))
 	}
 
 	// 11. Member views default tutorials
