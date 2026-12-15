@@ -169,7 +169,7 @@
                 min="0"
                 step="0.5"
                 class="input"
-                @input="manualOverrides.traffic_limit_gb = true"
+                @input="onManualTrafficLimitInput"
               />
             </div>
             <div class="form-group">
@@ -183,7 +183,7 @@
                 type="number"
                 min="0"
                 class="input"
-                @input="manualOverrides.device_limit = true"
+                @input="onManualDeviceLimitInput"
               />
             </div>
           </div>
@@ -202,11 +202,19 @@
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">快捷续期（增加天数）</label>
-              <input v-model.number="editForm.extend_days" type="number" min="0" class="input" placeholder="例如 30" />
+              <input
+                v-model.number="editForm.extend_days"
+                type="number"
+                min="0"
+                class="input"
+                :disabled="editForm.clear_expiry"
+                placeholder="例如 30"
+                @input="onExtendDaysInput"
+              />
             </div>
             <div class="form-group" style="display: flex; align-items: flex-end; padding-bottom: 6px;">
               <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px;">
-                <input v-model="editForm.clear_expiry" type="checkbox" />
+                <input v-model="editForm.clear_expiry" type="checkbox" @change="onClearExpiryChange" />
                 设为长期有效（清除到期时间）
               </label>
             </div>
@@ -478,25 +486,69 @@ function openEdit(u: User) {
   editModal.visible = true
 }
 
+function onManualTrafficLimitInput() {
+  if (isPlanSwitching.value && selectedPlan.value) {
+    manualOverrides.traffic_limit_gb = Number(editForm.traffic_limit_gb) !== selectedPlan.value.traffic_limit_gb
+  } else {
+    manualOverrides.traffic_limit_gb = Number(editForm.traffic_limit_gb) !== editOriginal.traffic_limit_gb
+  }
+}
+
+function onManualDeviceLimitInput() {
+  if (isPlanSwitching.value && selectedPlan.value) {
+    manualOverrides.device_limit = Number(editForm.device_limit) !== selectedPlan.value.device_limit
+  } else {
+    manualOverrides.device_limit = Number(editForm.device_limit) !== editOriginal.device_limit
+  }
+}
+
+function onClearExpiryChange() {
+  if (editForm.clear_expiry) {
+    editForm.extend_days = 0
+    editForm.apply_plan_expiry = false
+  }
+}
+
+function onExtendDaysInput() {
+  if (Number(editForm.extend_days) > 0) {
+    editForm.apply_plan_expiry = false
+  }
+}
+
 function onPlanChange() {
+  editForm.clear_expiry = false
+  editForm.extend_days = 0
+  manualOverrides.traffic_limit_gb = false
+  manualOverrides.device_limit = false
+
   if (isPlanSwitching.value && selectedPlan.value) {
     editForm.traffic_limit_gb = selectedPlan.value.traffic_limit_gb
     editForm.device_limit = selectedPlan.value.device_limit
     editForm.apply_plan_expiry = true
-    editForm.clear_expiry = false
-    editForm.extend_days = 0
-    manualOverrides.traffic_limit_gb = false
-    manualOverrides.device_limit = false
   } else {
     editForm.traffic_limit_gb = editOriginal.traffic_limit_gb
     editForm.device_limit = editOriginal.device_limit
     editForm.apply_plan_expiry = false
-    manualOverrides.traffic_limit_gb = false
-    manualOverrides.device_limit = false
   }
 }
 
 async function onSaveEdit() {
+  const limitGB = Number(editForm.traffic_limit_gb)
+  const devLimit = Number(editForm.device_limit)
+  const extendDays = Number(editForm.extend_days || 0)
+  if (!Number.isFinite(limitGB) || limitGB < 0) {
+    showToast('流量上限不能小于 0', 'error')
+    return
+  }
+  if (!Number.isFinite(devLimit) || devLimit < 0 || !Number.isInteger(devLimit)) {
+    showToast('最大设备数必须为非负整数', 'error')
+    return
+  }
+  if (!Number.isFinite(extendDays) || extendDays < 0 || !Number.isInteger(extendDays)) {
+    showToast('快捷续期天数必须为非负整数', 'error')
+    return
+  }
+
   saving.value = true
   try {
     const payload: Record<string, any> = {}
@@ -509,31 +561,28 @@ async function onSaveEdit() {
     if (switchingPlan) {
       payload.plan_id = editForm.plan_id
       payload.apply_plan_defaults = true
-      if (!editForm.clear_expiry && !(editForm.extend_days > 0)) {
+      if (!editForm.clear_expiry && !(extendDays > 0)) {
         payload.apply_plan_expiry = editForm.apply_plan_expiry
       }
       if (manualOverrides.traffic_limit_gb) {
-        payload.traffic_limit_gb = editForm.traffic_limit_gb
+        payload.traffic_limit_gb = limitGB
       }
       if (manualOverrides.device_limit) {
-        payload.device_limit = editForm.device_limit
+        payload.device_limit = devLimit
       }
     } else {
-      if (editForm.plan_id > 0) {
-        payload.plan_id = editForm.plan_id
+      if (manualOverrides.traffic_limit_gb || limitGB !== editOriginal.traffic_limit_gb) {
+        payload.traffic_limit_gb = limitGB
       }
-      if (manualOverrides.traffic_limit_gb || editForm.traffic_limit_gb !== editOriginal.traffic_limit_gb) {
-        payload.traffic_limit_gb = editForm.traffic_limit_gb
-      }
-      if (manualOverrides.device_limit || editForm.device_limit !== editOriginal.device_limit) {
-        payload.device_limit = editForm.device_limit
+      if (manualOverrides.device_limit || devLimit !== editOriginal.device_limit) {
+        payload.device_limit = devLimit
       }
     }
 
     if (editForm.clear_expiry) {
       payload.clear_expiry = true
-    } else if (editForm.extend_days > 0) {
-      payload.extend_days = editForm.extend_days
+    } else if (extendDays > 0) {
+      payload.extend_days = extendDays
     }
 
     await apiPut(`/api/admin/users/${editModal.userId}`, payload)

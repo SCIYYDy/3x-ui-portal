@@ -94,7 +94,7 @@
           <button class="btn btn-sm" @click="showModal = false">关闭</button>
         </div>
 
-        <form @submit.prevent="onSave">
+        <form novalidate @submit.prevent="onSave">
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">套餐名称</label>
@@ -117,7 +117,15 @@
             </div>
             <div class="form-group">
               <label class="form-label">流量倍率（1.0–20.0）</label>
-              <input v-model.number="draft.traffic_rate" type="number" min="1" max="20" step="0.1" required class="input mono" />
+              <input
+                v-model="trafficRateInput"
+                type="text"
+                inputmode="decimal"
+                placeholder="例如 1.0 或 1.8"
+                class="input mono"
+                :class="{ 'is-invalid': Boolean(trafficRateError) }"
+              />
+              <div v-if="trafficRateError" class="form-error">{{ trafficRateError }}</div>
             </div>
             <div class="form-group">
               <label class="form-label">有效天数（0 表示长期）</label>
@@ -268,6 +276,30 @@ const draft = reactive<{
   inbound_bindings: [],
 })
 
+const trafficRateInput = ref('1')
+
+function parseTrafficRate(raw: string): { valid: boolean; value: number; error: string } {
+  const s = (raw ?? '').trim()
+  if (!s) {
+    return { valid: false, value: NaN, error: '请输入流量倍率（1.0 至 20.0）' }
+  }
+  if (!/^-?\d+(\.\d+)?$/.test(s)) {
+    return { valid: false, value: NaN, error: '流量倍率必须为有效数字（1.0 至 20.0，最多 1 位小数）' }
+  }
+  const num = Number(s)
+  if (!Number.isFinite(num) || num < 1 || num > 20) {
+    return { valid: false, value: NaN, error: '流量倍率必须在 1.0 至 20.0 之间' }
+  }
+  const dotIdx = s.indexOf('.')
+  if (dotIdx !== -1 && s.length - dotIdx - 1 > 1) {
+    return { valid: false, value: NaN, error: '流量倍率最多保留 1 位小数' }
+  }
+  return { valid: true, value: Number(num.toFixed(1)), error: '' }
+}
+
+const trafficRateCheck = computed(() => parseTrafficRate(trafficRateInput.value))
+const trafficRateError = computed(() => trafficRateCheck.value.error)
+
 function formatRate(rate?: number): string {
   const val = typeof rate === 'number' && Number.isFinite(rate) && rate >= 1 ? rate : 1
   return `${Number(val.toFixed(1))}x`
@@ -298,6 +330,7 @@ function openCreate() {
   draft.description = ''
   draft.traffic_limit_gb = 100
   draft.traffic_rate = 1
+  trafficRateInput.value = '1'
   draft.valid_days = 0
   draft.device_limit = 3
   draft.reset_cycle = 'monthly'
@@ -310,7 +343,9 @@ function openEdit(p: Plan) {
   draft.name = p.name
   draft.description = p.description
   draft.traffic_limit_gb = p.traffic_limit_gb
-  draft.traffic_rate = p.traffic_rate ?? 1
+  const rateVal = typeof p.traffic_rate === 'number' && Number.isFinite(p.traffic_rate) && p.traffic_rate >= 1 ? p.traffic_rate : 1
+  draft.traffic_rate = rateVal
+  trafficRateInput.value = String(Number(rateVal.toFixed(1)))
   draft.valid_days = p.valid_days
   draft.device_limit = p.device_limit
   draft.reset_cycle = p.reset_cycle
@@ -351,12 +386,39 @@ function addBindingFromInbound(inb: XUIInboundSummary) {
 }
 
 async function onSave() {
-  const rate = Number(draft.traffic_rate)
-  const scaled = rate * 10
-  if (!Number.isFinite(rate) || Math.abs(scaled - Math.round(scaled)) > 1e-6 || rate < 1 || rate > 20) {
-    showToast('流量倍率必须在 1.0 至 20.0 之间，且最多保留 1 位小数', 'error')
+  if (!draft.name.trim()) {
+    showToast('请输入套餐名称', 'error')
     return
   }
+  if (!trafficRateCheck.value.valid) {
+    showToast(trafficRateCheck.value.error, 'error')
+    return
+  }
+  const limitGb = Number(draft.traffic_limit_gb)
+  const validDays = Number(draft.valid_days)
+  const devLimit = Number(draft.device_limit)
+  if (!Number.isFinite(limitGb) || limitGb < 0) {
+    showToast('流量上限不能小于 0', 'error')
+    return
+  }
+  if (!Number.isFinite(validDays) || validDays < 0 || !Number.isInteger(validDays)) {
+    showToast('有效天数必须为非负整数', 'error')
+    return
+  }
+  if (!Number.isFinite(devLimit) || devLimit < 0 || !Number.isInteger(devLimit)) {
+    showToast('最大设备数必须为非负整数', 'error')
+    return
+  }
+  for (const b of draft.inbound_bindings) {
+    if (!Number.isFinite(Number(b.inbound_id)) || Number(b.inbound_id) < 1) {
+      showToast('绑定的 3x-ui 入站 ID 必须为正整数', 'error')
+      return
+    }
+  }
+  draft.traffic_rate = trafficRateCheck.value.value
+  draft.traffic_limit_gb = limitGb
+  draft.valid_days = validDays
+  draft.device_limit = devLimit
   saving.value = true
   try {
     if (editingId.value) {

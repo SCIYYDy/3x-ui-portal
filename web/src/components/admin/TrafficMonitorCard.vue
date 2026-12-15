@@ -105,7 +105,7 @@
                 fill="none"
                 :stroke="seg.color"
                 :stroke-width="hoveredSlice === seg.key ? donutStroke + 4 : donutStroke"
-                :stroke-dasharray="`${seg.length} ${donutCircumference - seg.length}`"
+                :stroke-dasharray="`${seg.length} ${seg.gap}`"
                 :stroke-dashoffset="-seg.offset"
                 class="traffic-donut-slice"
                 :class="{ 'is-clickable': seg.clickable, 'is-hovered': hoveredSlice === seg.key }"
@@ -122,8 +122,11 @@
             <div class="traffic-donut-label">
               {{ summary.pie.nic_total_bytes > 0 ? '网卡总流量' : '已观测流量' }}
             </div>
-            <div class="traffic-donut-total mono">
-              {{ formatBytes(donutDisplayTotal) }}
+            <div
+              class="traffic-donut-total mono"
+              :class="{ 'is-compact': donutTotalText.length >= 8 }"
+            >
+              {{ donutTotalText }}
             </div>
             <div
               class="traffic-donut-sub"
@@ -192,16 +195,15 @@
           </div>
         </div>
 
-        <div class="traffic-bar-stage" @mouseleave="hoveredBarIndex = null">
+        <div ref="barStageRef" class="traffic-bar-stage" @mouseleave="hoveredBarIndex = null">
           <svg
             class="traffic-bar-svg"
             :viewBox="`0 0 ${barChartW} ${barChartH}`"
-            preserveAspectRatio="none"
             role="img"
             aria-label="节点与非节点堆叠柱状图"
           >
             <!-- 水平网格线与 Y 轴刻度 -->
-            <g v-for="tick in yTicks" :key="tick.label">
+            <g v-for="(tick, tidx) in yTicks" :key="tidx">
               <line
                 :x1="barPad.left"
                 :x2="barChartW - barPad.right"
@@ -283,7 +285,7 @@
               <text
                 :x="xt.x"
                 :y="barChartH - 6"
-                text-anchor="middle"
+                :text-anchor="xt.anchor"
                 fill="var(--text-muted)"
                 font-size="10.5"
                 class="mono"
@@ -292,6 +294,11 @@
               </text>
             </g>
           </svg>
+
+          <!-- 空数据友好提示 -->
+          <div v-if="chartBars.length === 0" class="traffic-bar-empty">
+            当前时段暂无流量采样数据，可点击右上角「立即采样」获取最新记录
+          </div>
 
           <!-- 悬停 Tooltip -->
           <div
@@ -333,7 +340,7 @@
     </div>
 
     <!-- 非节点流量溯源 Top 弹窗 -->
-    <div v-if="modalOpen" class="modal-backdrop" @click.self="modalOpen = false">
+    <div v-if="modalOpen" class="modal-backdrop" @click.self="closeTopModal">
       <div class="modal-box wide traffic-modal-xl">
         <div class="modal-header">
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
@@ -345,10 +352,10 @@
               class="btn btn-sm"
               @click="switchToFullRange"
             >
-              切回整段（{{ range === '7d' ? '近 7 天' : '近 24 小时' }}）
+              切回整段（{{ range === '24h' ? '近 24 小时' : '近 7 天' }}）
             </button>
           </div>
-          <button type="button" class="btn btn-sm" @click="modalOpen = false">关闭</button>
+          <button type="button" class="btn btn-sm" @click="closeTopModal">关闭</button>
         </div>
 
         <div v-if="topLoading && !topData" style="color: var(--text-muted); padding: 16px 0;">
@@ -422,23 +429,23 @@
             当前时段该分类下暂无流量明细记录。
           </div>
           <div v-else class="table-wrap">
-            <table class="table">
+            <table class="table traffic-top-table">
               <thead>
                 <tr>
-                  <th style="width: 54px;">排名</th>
-                  <th>来源 IP</th>
-                  <th>端口 / 协议或目标路径</th>
-                  <th>关联账号 / 入站</th>
-                  <th>收 / 发 / 总流量</th>
-                  <th>占比</th>
-                  <th>连接 / 请求</th>
-                  <th>最近活跃</th>
+                  <th style="width: 52px;">排名</th>
+                  <th style="width: 19%;">来源 IP</th>
+                  <th style="width: 24%;">端口 / 协议或目标路径</th>
+                  <th style="width: 14%;">关联账号 / 入站</th>
+                  <th style="width: 13%;">收 / 发 / 总流量</th>
+                  <th style="width: 12%;">占比</th>
+                  <th style="width: 68px;">连接 / 请求</th>
+                  <th style="width: 112px;">最近活跃</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="item in topData.items" :key="`${item.category}-${item.item_key}`">
+                <tr v-for="item in topData.items" :key="`${item.rank}-${item.category}-${item.item_key}`">
                   <td class="mono">#{{ item.rank }}</td>
-                  <td class="mono">
+                  <td class="mono traffic-wrap-cell">
                     <template v-if="item.item_key === '__overflow__'">
                       <span class="badge badge-warning">溢出合并桶</span>
                     </template>
@@ -457,13 +464,13 @@
                       </span>
                     </div>
                   </td>
-                  <td class="mono" style="max-width: 240px; word-break: break-word;">
+                  <td class="mono traffic-wrap-cell">
                     <span v-if="item.proto" class="badge badge-purple" style="margin-right: 4px;">
                       {{ item.proto.toUpperCase() }}<template v-if="item.dst_port > 0">:{{ item.dst_port }}</template>
                     </span>
                     <span>{{ item.target || '-' }}</span>
                   </td>
-                  <td>
+                  <td class="traffic-wrap-cell">
                     <span v-if="item.actor">{{ item.actor }}</span>
                     <span v-else style="color: var(--text-muted);">-</span>
                   </td>
@@ -479,7 +486,7 @@
                         <div
                           class="traffic-share-fill"
                           :class="{ 'is-unmanaged': item.category === 'unmanaged_inbound' }"
-                          :style="{ width: `${Math.min(100, Math.round(item.share_ratio * 100))}%` }"
+                          :style="{ width: `${clampSharePercent(item.share_ratio)}%` }"
                         />
                       </div>
                       <span class="mono" style="font-size: 11.5px; min-width: 40px; text-align: right;">
@@ -500,7 +507,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiGet, apiPost } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type {
@@ -539,17 +546,58 @@ const modalHourTS = ref<number>(0)
 const topLoading = ref(false)
 const topData = ref<TrafficNonNodeTopResponse | null>(null)
 
+// Request sequencing & abort controllers to prevent out-of-order async overwrites
+let summaryReqSeq = 0
+let summaryAbortCtrl: AbortController | null = null
+let topReqSeq = 0
+let topAbortCtrl: AbortController | null = null
+
 // Donut SVG constants
 const donutRadius = 78
 const donutStroke = 26
 const donutCircumference = 2 * Math.PI * donutRadius
 
-// Stacked bar SVG constants
-const barChartW = 640
+// Stacked bar SVG responsive dimensions (1:1 CSS pixel viewBox, zero text squash)
+const barStageRef = ref<HTMLElement | null>(null)
+const barStageW = ref(640)
 const barChartH = 224
-const barPad = { top: 14, right: 10, bottom: 26, left: 56 }
-const plotW = barChartW - barPad.left - barPad.right
+const barPad = { top: 14, right: 12, bottom: 26, left: 56 }
+const barChartW = computed(() => Math.max(240, Math.round(barStageW.value)))
+const plotW = computed(() => Math.max(120, barChartW.value - barPad.left - barPad.right))
 const plotH = barChartH - barPad.top - barPad.bottom
+
+let resizeObserver: ResizeObserver | null = null
+
+function attachBarStageObserver() {
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
+  const el = barStageRef.value
+  if (!el) return
+  const update = () => {
+    const w = el.clientWidth
+    if (w > 0) barStageW.value = w
+  }
+  update()
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(update)
+    resizeObserver.observe(el)
+  }
+}
+
+watch(barStageRef, () => {
+  attachBarStageObserver()
+})
+
+function safeNonNeg(val: number | undefined | null): number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 0
+}
+
+function clampSharePercent(ratio: number | undefined | null): number {
+  const r = safeNonNeg(ratio)
+  return Math.max(0, Math.min(100, Math.round(r * 100)))
+}
 
 const nicSourceLabel = computed(() => {
   const src = summary.value?.collector.nic_source
@@ -567,31 +615,37 @@ const nicSourceBadgeClass = computed(() => {
 const donutDisplayTotal = computed(() => {
   if (!summary.value) return 0
   const p = summary.value.pie
-  if (p.nic_total_bytes > 0) return p.nic_total_bytes
-  return p.node_managed_nic_bytes + p.node_unmanaged_nic_bytes + p.non_node_total_bytes
+  const nic = safeNonNeg(p.nic_total_bytes)
+  if (nic > 0) return nic
+  return safeNonNeg(p.node_managed_nic_bytes) + safeNonNeg(p.node_unmanaged_nic_bytes) + safeNonNeg(p.non_node_total_bytes)
 })
+
+const donutTotalText = computed(() => formatBytes(donutDisplayTotal.value))
 
 const legendItems = computed(() => {
   if (!summary.value) return []
   const p = summary.value.pie
-  const total = p.node_managed_nic_bytes + p.node_unmanaged_nic_bytes + p.non_node_total_bytes
+  const managed = safeNonNeg(p.node_managed_nic_bytes)
+  const unmanaged = safeNonNeg(p.node_unmanaged_nic_bytes)
+  const nonNode = safeNonNeg(p.non_node_total_bytes)
+  const total = managed + unmanaged + nonNode
   const ratioOf = (v: number) => (total > 0 ? v / total : 0)
   const items: Array<{ key: string; label: string; bytes: number; ratio: number; color: string; clickable: boolean }> = [
     {
       key: 'managed',
       label: '门户节点流量',
-      bytes: p.node_managed_nic_bytes,
-      ratio: ratioOf(p.node_managed_nic_bytes),
+      bytes: managed,
+      ratio: ratioOf(managed),
       color: '#1677ff',
       clickable: false,
     },
   ]
-  if (p.node_unmanaged_nic_bytes > 0) {
+  if (unmanaged > 0) {
     items.push({
       key: 'unmanaged',
       label: '未纳管 3x-ui 流量',
-      bytes: p.node_unmanaged_nic_bytes,
-      ratio: ratioOf(p.node_unmanaged_nic_bytes),
+      bytes: unmanaged,
+      ratio: ratioOf(unmanaged),
       color: '#ff4d4f',
       clickable: true,
     })
@@ -599,8 +653,8 @@ const legendItems = computed(() => {
   items.push({
     key: 'non_node',
     label: '非节点流量',
-    bytes: p.non_node_total_bytes,
-    ratio: ratioOf(p.non_node_total_bytes),
+    bytes: nonNode,
+    ratio: ratioOf(nonNode),
     color: '#fa8c16',
     clickable: true,
   })
@@ -609,10 +663,43 @@ const legendItems = computed(() => {
 
 const donutSegments = computed(() => {
   const items = legendItems.value.filter((i) => i.bytes > 0)
+  if (items.length === 0) return []
+  const C = donutCircumference
+  if (items.length === 1) {
+    return [{ ...items[0], length: C, gap: 0, offset: 0 }]
+  }
+
+  // Ensure every non-zero slice has at least minArc visibility while keeping sum(lengths) === C
+  const minArc = Math.min(3, C / items.length)
+  const lengths = items.map((item) => Math.max(0, item.ratio) * C)
+  let deficit = 0
+  let reducible = 0
+  for (let i = 0; i < lengths.length; i++) {
+    if (lengths[i] < minArc) {
+      deficit += minArc - lengths[i]
+      lengths[i] = minArc
+    } else {
+      reducible += lengths[i] - minArc
+    }
+  }
+  if (deficit > 0 && reducible > 0) {
+    const deductRatio = Math.min(1, deficit / reducible)
+    for (let i = 0; i < lengths.length; i++) {
+      if (lengths[i] > minArc) {
+        lengths[i] -= (lengths[i] - minArc) * deductRatio
+      }
+    }
+  }
+
+  // Final normalization pass so cumulative offset never wraps past C
+  const sum = lengths.reduce((acc, v) => acc + v, 0)
+  const scale = sum > 0 ? C / sum : 0
   let offset = 0
-  return items.map((item) => {
-    const length = Math.max(2, item.ratio * donutCircumference)
-    const seg = { ...item, length, offset }
+  return items.map((item, idx) => {
+    const rawLen = idx === items.length - 1 ? Math.max(0, C - offset) : lengths[idx] * scale
+    const length = Math.max(0, Math.min(C, rawLen))
+    const gap = Math.max(0, C - length)
+    const seg = { ...item, length, gap, offset }
     offset += length
     return seg
   })
@@ -622,7 +709,7 @@ const maxBucketTotal = computed(() => {
   const pts = summary.value?.series || []
   let m = 0
   for (const pt of pts) {
-    const sum = pt.node_managed_nic_bytes + pt.node_unmanaged_nic_bytes + pt.non_node_total_bytes
+    const sum = safeNonNeg(pt.node_managed_nic_bytes) + safeNonNeg(pt.node_unmanaged_nic_bytes) + safeNonNeg(pt.non_node_total_bytes)
     if (sum > m) m = sum
   }
   return m
@@ -649,16 +736,29 @@ const chartBars = computed(() => {
   const count = pts.length
   if (count === 0) return []
   const maxVal = maxBucketTotal.value || 1
-  const slotW = plotW / count
-  const barW = Math.max(1.5, Math.min(20, slotW * (count > 80 ? 0.72 : 0.62)))
+  const slotW = plotW.value / count
+  const barW = Math.max(1.2, Math.min(20, slotW * (count > 80 ? 0.72 : 0.62)))
   const baseY = barPad.top + plotH
 
   return pts.map((pt, idx) => {
     const slotX = barPad.left + idx * slotW
     const x = slotX + (slotW - barW) / 2
-    const managedH = pt.node_managed_nic_bytes > 0 ? Math.max(1, (pt.node_managed_nic_bytes / maxVal) * plotH) : 0
-    const unmanagedH = pt.node_unmanaged_nic_bytes > 0 ? Math.max(1, (pt.node_unmanaged_nic_bytes / maxVal) * plotH) : 0
-    const nonNodeH = pt.non_node_total_bytes > 0 ? Math.max(1, (pt.non_node_total_bytes / maxVal) * plotH) : 0
+    const managedVal = safeNonNeg(pt.node_managed_nic_bytes)
+    const unmanagedVal = safeNonNeg(pt.node_unmanaged_nic_bytes)
+    const nonNodeVal = safeNonNeg(pt.non_node_total_bytes)
+
+    let managedH = managedVal > 0 ? Math.max(1, (managedVal / maxVal) * plotH) : 0
+    let unmanagedH = unmanagedVal > 0 ? Math.max(1, (unmanagedVal / maxVal) * plotH) : 0
+    let nonNodeH = nonNodeVal > 0 ? Math.max(1, (nonNodeVal / maxVal) * plotH) : 0
+
+    // Prevent min-1px clamping from pushing stacked total above plotH
+    const totalH = managedH + unmanagedH + nonNodeH
+    if (totalH > plotH && totalH > 0) {
+      const k = plotH / totalH
+      managedH *= k
+      unmanagedH *= k
+      nonNodeH *= k
+    }
 
     const managedY = baseY - managedH
     const unmanagedY = managedY - unmanagedH
@@ -684,24 +784,43 @@ const xTicks = computed(() => {
   const bars = chartBars.value
   const n = bars.length
   if (n === 0) return []
-  const desired = 6
-  const step = Math.max(1, Math.floor((n - 1) / (desired - 1)))
-  const out: Array<{ index: number; x: number; label: string }> = []
+  const minGapPx = summary.value?.granularity === 'hour' && range.value === '7d' ? 92 : 62
+  const maxTicks = Math.max(2, Math.min(6, Math.floor(plotW.value / minGapPx) + 1))
+  const step = Math.max(1, Math.ceil((n - 1) / Math.max(1, maxTicks - 1)))
+
+  const indices: number[] = []
   for (let i = 0; i < n; i += step) {
-    out.push({
+    indices.push(i)
+  }
+  const lastIdx = n - 1
+  if (indices[indices.length - 1] !== lastIdx) {
+    const prevX = bars[indices[indices.length - 1]].slotX + bars[indices[indices.length - 1]].slotW / 2
+    const lastX = bars[lastIdx].slotX + bars[lastIdx].slotW / 2
+    if (lastX - prevX < minGapPx * 0.85 && indices.length > 1) {
+      indices[indices.length - 1] = lastIdx
+    } else if (lastX - prevX >= minGapPx * 0.7) {
+      indices.push(lastIdx)
+    }
+  }
+
+  return indices.map((i, idx) => {
+    const centerX = bars[i].slotX + bars[i].slotW / 2
+    let anchor: 'start' | 'middle' | 'end' = 'middle'
+    let x = centerX
+    if (idx === 0 && centerX - barPad.left < minGapPx * 0.45) {
+      anchor = 'start'
+      x = barPad.left
+    } else if (idx === indices.length - 1 && barChartW.value - barPad.right - centerX < minGapPx * 0.45) {
+      anchor = 'end'
+      x = barChartW.value - barPad.right
+    }
+    return {
       index: i,
-      x: bars[i].slotX + bars[i].slotW / 2,
+      x,
+      anchor,
       label: formatXAxisLabel(bars[i].point),
-    })
-  }
-  if (out.length > 0 && out[out.length - 1].index !== n - 1 && n - 1 - out[out.length - 1].index >= Math.floor(step / 2)) {
-    out.push({
-      index: n - 1,
-      x: bars[n - 1].slotX + bars[n - 1].slotW / 2,
-      label: formatXAxisLabel(bars[n - 1].point),
-    })
-  }
-  return out
+    }
+  })
 })
 
 const hoveredBar = computed(() => {
@@ -710,12 +829,18 @@ const hoveredBar = computed(() => {
 })
 
 const tooltipStyle = computed(() => {
-  if (hoveredBarIndex.value === null || chartBars.value.length === 0) return {}
-  const ratio = hoveredBarIndex.value / Math.max(1, chartBars.value.length - 1)
-  if (ratio > 0.55) {
-    return { right: `${Math.max(4, Math.round((1 - ratio) * 78))}%` }
+  const bar = hoveredBar.value
+  if (!bar) return {}
+  const stageW = barChartW.value
+  const tipW = Math.min(228, Math.max(170, stageW - 8))
+  const barCenter = bar.slotX + bar.slotW / 2
+  const preferRight = barCenter < stageW * 0.52
+  const rawLeft = preferRight ? barCenter + 12 : barCenter - tipW - 12
+  const clampedLeft = Math.max(4, Math.min(stageW - tipW - 4, Math.round(rawLeft)))
+  return {
+    left: `${clampedLeft}px`,
+    width: `${tipW}px`,
   }
-  return { left: `${Math.max(8, Math.round(ratio * 78))}%` }
 })
 
 const modalScopeLabel = computed(() => {
@@ -727,7 +852,8 @@ const modalScopeLabel = computed(() => {
 })
 
 function formatPct(ratio: number | undefined): string {
-  const val = (ratio || 0) * 100
+  const safe = typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0 ? ratio : 0
+  const val = safe * 100
   return `${val >= 10 ? val.toFixed(1) : val.toFixed(2)}%`
 }
 
@@ -777,13 +903,29 @@ function categoryLabel(cat: string): string {
 }
 
 async function loadSummary() {
+  if (summaryAbortCtrl) {
+    summaryAbortCtrl.abort()
+  }
+  const ctrl = new AbortController()
+  summaryAbortCtrl = ctrl
+  const seq = ++summaryReqSeq
+  const reqRange = range.value
+
   loading.value = true
   try {
-    summary.value = await apiGet<TrafficSummaryResponse>(`/api/admin/traffic/summary?range=${range.value}`)
+    const res = await apiGet<TrafficSummaryResponse>(`/api/admin/traffic/summary?range=${reqRange}`, {
+      signal: ctrl.signal,
+    })
+    if (seq !== summaryReqSeq) return
+    summary.value = res
+    hoveredBarIndex.value = null
   } catch (err: any) {
+    if (err?.name === 'AbortError' || seq !== summaryReqSeq) return
     showToast(err?.message || '加载网卡流量监控失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === summaryReqSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -827,6 +969,16 @@ function onBarClick(pt: TrafficSeriesPoint) {
   openTopModal('source_ip', pt.ts)
 }
 
+function closeTopModal() {
+  modalOpen.value = false
+  if (topAbortCtrl) {
+    topAbortCtrl.abort()
+    topAbortCtrl = null
+  }
+  topReqSeq++
+  topLoading.value = false
+}
+
 async function openTopModal(tab: string, hourTS: number) {
   modalTab.value = tab
   modalHourTS.value = hourTS
@@ -835,6 +987,7 @@ async function openTopModal(tab: string, hourTS: number) {
 }
 
 async function selectModalTab(tab: string) {
+  if (modalTab.value === tab && topData.value && !topLoading.value) return
   modalTab.value = tab
   await loadTopData()
 }
@@ -845,6 +998,13 @@ async function switchToFullRange() {
 }
 
 async function loadTopData() {
+  if (topAbortCtrl) {
+    topAbortCtrl.abort()
+  }
+  const ctrl = new AbortController()
+  topAbortCtrl = ctrl
+  const seq = ++topReqSeq
+
   topLoading.value = true
   try {
     const params = new URLSearchParams()
@@ -854,13 +1014,38 @@ async function loadTopData() {
     if (modalHourTS.value > 0) {
       params.set('hour_ts', String(modalHourTS.value))
     }
-    topData.value = await apiGet<TrafficNonNodeTopResponse>(`/api/admin/traffic/non-node/top?${params.toString()}`)
+    const res = await apiGet<TrafficNonNodeTopResponse>(`/api/admin/traffic/non-node/top?${params.toString()}`, {
+      signal: ctrl.signal,
+    })
+    if (seq !== topReqSeq || !modalOpen.value) return
+    topData.value = res
   } catch (err: any) {
+    if (err?.name === 'AbortError' || seq !== topReqSeq || !modalOpen.value) return
     showToast(err?.message || '加载非节点溯源明细失败', 'error')
   } finally {
-    topLoading.value = false
+    if (seq === topReqSeq) {
+      topLoading.value = false
+    }
   }
 }
 
-onMounted(loadSummary)
+onMounted(() => {
+  attachBarStageObserver()
+  void loadSummary()
+})
+
+onBeforeUnmount(() => {
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
+  if (summaryAbortCtrl) {
+    summaryAbortCtrl.abort()
+    summaryAbortCtrl = null
+  }
+  if (topAbortCtrl) {
+    topAbortCtrl.abort()
+    topAbortCtrl = null
+  }
+})
 </script>

@@ -1005,6 +1005,26 @@ a:hover {
   margin-top: 3px;
 }
 
+.form-error {
+  font-size: 12px;
+  color: var(--danger);
+  margin-top: 4px;
+  line-height: 1.4;
+}
+
+.input.is-invalid,
+.select.is-invalid,
+.textarea.is-invalid {
+  border-color: var(--danger);
+}
+
+.input.is-invalid:focus,
+.select.is-invalid:focus,
+.textarea.is-invalid:focus {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-soft);
+}
+
 /* =========================================================
    Progress Bar
    ========================================================= */
@@ -1676,6 +1696,14 @@ a:hover {
   color: var(--text);
   line-height: 1.25;
   margin-top: 2px;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.traffic-donut-total.is-compact {
+  font-size: 15px;
 }
 
 .traffic-donut-sub {
@@ -1781,13 +1809,26 @@ a:hover {
   overflow: visible;
 }
 
+.traffic-bar-empty {
+  position: absolute;
+  inset: 14px 12px 28px 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 12px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
 .traffic-bar-tooltip {
   position: absolute;
   top: 6px;
   z-index: 20;
   pointer-events: none;
-  min-width: 196px;
-  max-width: 260px;
+  box-sizing: border-box;
+  max-width: calc(100% - 8px);
   padding: 9px 11px;
   border-radius: 8px;
   background: var(--bg-elevated);
@@ -1819,8 +1860,25 @@ a:hover {
   color: var(--accent);
 }
 
-.traffic-modal-xl {
+.modal-box.traffic-modal-xl {
   max-width: 960px;
+}
+
+.traffic-top-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.traffic-wrap-cell {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 780px) {
+  .traffic-top-table {
+    table-layout: auto;
+    min-width: 680px;
+  }
 }
 
 .traffic-share-cell {

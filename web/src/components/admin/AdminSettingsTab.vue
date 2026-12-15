@@ -83,13 +83,27 @@
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="form-label">成员每 7 天自助解绑上限</label>
-                <input v-model.number="form.self_unbind_weekly_limit" type="number" min="0" class="input" />
-                <div class="form-hint">默认 2 次；设为 0 仅管理员可操作。</div>
+                <input
+                  v-model.number="form.self_unbind_weekly_limit"
+                  type="number"
+                  min="0"
+                  class="input"
+                  :class="{ 'is-invalid': Boolean(fieldErrors.self_unbind_weekly_limit) }"
+                />
+                <div v-if="fieldErrors.self_unbind_weekly_limit" class="form-error">{{ fieldErrors.self_unbind_weekly_limit }}</div>
+                <div v-else class="form-hint">默认 2 次；设为 0 仅管理员可操作。</div>
               </div>
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="form-label">单机节点探活间隔（秒）</label>
-                <input v-model.number="form.probe_interval_seconds" type="number" min="10" class="input" />
-                <div class="form-hint">默认 120 秒（最低 10 秒）。</div>
+                <input
+                  v-model.number="form.probe_interval_seconds"
+                  type="number"
+                  min="10"
+                  class="input"
+                  :class="{ 'is-invalid': Boolean(fieldErrors.probe_interval_seconds) }"
+                />
+                <div v-if="fieldErrors.probe_interval_seconds" class="form-error">{{ fieldErrors.probe_interval_seconds }}</div>
+                <div v-else class="form-hint">默认 120 秒（最低 10 秒）。</div>
               </div>
             </div>
           </div>
@@ -99,25 +113,56 @@
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group">
                 <label class="form-label">采样周期（秒）</label>
-                <input v-model.number="form.traffic_sample_interval_seconds" type="number" min="30" class="input" />
-                <div class="form-hint">默认 300 秒（5 分钟，最低 30 秒）。</div>
+                <input
+                  v-model.number="form.traffic_sample_interval_seconds"
+                  type="number"
+                  min="30"
+                  class="input"
+                  :class="{ 'is-invalid': Boolean(fieldErrors.traffic_sample_interval_seconds) }"
+                />
+                <div v-if="fieldErrors.traffic_sample_interval_seconds" class="form-error">{{ fieldErrors.traffic_sample_interval_seconds }}</div>
+                <div v-else class="form-hint">默认 300 秒（5 分钟，最低 30 秒）。</div>
               </div>
               <div class="form-group">
                 <label class="form-label">网卡双向折算系数（1.0–4.0）</label>
-                <input v-model.number="form.traffic_nic_factor" type="number" min="1" max="4" step="0.1" class="input" />
-                <div class="form-hint">代理转发需进出两次网卡，默认 2.0；绝不影响套餐倍率。</div>
+                <input
+                  v-model.number="form.traffic_nic_factor"
+                  type="number"
+                  min="1"
+                  max="4"
+                  step="0.1"
+                  class="input"
+                  :class="{ 'is-invalid': Boolean(fieldErrors.traffic_nic_factor) }"
+                />
+                <div v-if="fieldErrors.traffic_nic_factor" class="form-error">{{ fieldErrors.traffic_nic_factor }}</div>
+                <div v-else class="form-hint">代理转发需进出两次网卡，默认 2.0；绝不影响套餐倍率。</div>
               </div>
             </div>
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="form-label">非节点异常告警占比（%）</label>
-                <input v-model.number="form.traffic_alert_ratio_percent" type="number" min="1" max="100" class="input" />
-                <div class="form-hint">默认 30%，超过占比且达阈值时触发警告徽章。</div>
+                <input
+                  v-model.number="form.traffic_alert_ratio_percent"
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="input"
+                  :class="{ 'is-invalid': Boolean(fieldErrors.traffic_alert_ratio_percent) }"
+                />
+                <div v-if="fieldErrors.traffic_alert_ratio_percent" class="form-error">{{ fieldErrors.traffic_alert_ratio_percent }}</div>
+                <div v-else class="form-hint">默认 30%，超过占比且达阈值时触发警告徽章。</div>
               </div>
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="form-label">非节点告警最低流量阈值（MB）</label>
-                <input v-model.number="form.traffic_alert_min_mb" type="number" min="0" class="input" />
-                <div class="form-hint">默认 1024 MB，防止低流量时段误报。</div>
+                <input
+                  v-model.number="form.traffic_alert_min_mb"
+                  type="number"
+                  min="0"
+                  class="input"
+                  :class="{ 'is-invalid': Boolean(fieldErrors.traffic_alert_min_mb) }"
+                />
+                <div v-if="fieldErrors.traffic_alert_min_mb" class="form-error">{{ fieldErrors.traffic_alert_min_mb }}</div>
+                <div v-else class="form-hint">默认 1024 MB，防止低流量时段误报。</div>
               </div>
             </div>
           </div>
@@ -201,7 +246,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiGet, apiPost, apiPut } from '../../api/client'
 import { authState, showToast } from '../../stores/auth'
 import type { SiteSettings, XUIInboundSummary } from '../../types'
@@ -254,7 +299,80 @@ async function load() {
   }
 }
 
+const fieldErrors = computed(() => {
+  const errs: Record<string, string> = {}
+
+  const unbindLimit = Number(form.self_unbind_weekly_limit)
+  if (
+    String(form.self_unbind_weekly_limit).trim() === '' ||
+    !Number.isFinite(unbindLimit) ||
+    !Number.isInteger(unbindLimit) ||
+    unbindLimit < 0
+  ) {
+    errs.self_unbind_weekly_limit = '自助解绑上限必须为不小于 0 的整数'
+  }
+
+  const probeSec = Number(form.probe_interval_seconds)
+  if (
+    String(form.probe_interval_seconds).trim() === '' ||
+    !Number.isFinite(probeSec) ||
+    !Number.isInteger(probeSec) ||
+    probeSec < 10
+  ) {
+    errs.probe_interval_seconds = '节点探活间隔必须为不少于 10 秒的整数'
+  }
+
+  const sampleSec = Number(form.traffic_sample_interval_seconds)
+  if (
+    String(form.traffic_sample_interval_seconds).trim() === '' ||
+    !Number.isFinite(sampleSec) ||
+    !Number.isInteger(sampleSec) ||
+    sampleSec < 30 ||
+    sampleSec > 86400
+  ) {
+    errs.traffic_sample_interval_seconds = '采样周期必须在 30 至 86400 秒之间（整数）'
+  }
+
+  const nicFactor = Number(form.traffic_nic_factor)
+  if (
+    String(form.traffic_nic_factor).trim() === '' ||
+    !Number.isFinite(nicFactor) ||
+    nicFactor < 1 ||
+    nicFactor > 4
+  ) {
+    errs.traffic_nic_factor = '网卡双向折算系数必须在 1.0 至 4.0 之间'
+  }
+
+  const alertRatio = Number(form.traffic_alert_ratio_percent)
+  if (
+    String(form.traffic_alert_ratio_percent).trim() === '' ||
+    !Number.isFinite(alertRatio) ||
+    !Number.isInteger(alertRatio) ||
+    alertRatio < 1 ||
+    alertRatio > 100
+  ) {
+    errs.traffic_alert_ratio_percent = '非节点异常告警占比必须在 1% 至 100% 之间（整数）'
+  }
+
+  const alertMinMB = Number(form.traffic_alert_min_mb)
+  if (
+    String(form.traffic_alert_min_mb).trim() === '' ||
+    !Number.isFinite(alertMinMB) ||
+    !Number.isInteger(alertMinMB) ||
+    alertMinMB < 0
+  ) {
+    errs.traffic_alert_min_mb = '非节点告警最低流量阈值必须为不小于 0 的整数'
+  }
+
+  return errs
+})
+
 async function onSave() {
+  const firstError = Object.values(fieldErrors.value)[0]
+  if (firstError) {
+    showToast(firstError, 'error')
+    return
+  }
   saving.value = true
   try {
     const res = await apiPut<{ settings: SiteSettings; api_token_set: boolean; xui_password_set: boolean }>('/api/admin/settings', form)
