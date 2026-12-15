@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -547,4 +548,491 @@ CREATE TABLE users (
 	if u.RawTrafficUpBytes != 30*MB || u.RawTrafficDownBytes != 70*MB {
 		t.Fatalf("raw traffic mismatch after upgrade sync: %+v", u)
 	}
+}
+
+func TestAdminReassignUserPlanFullSyncAndIncrementalBillingE2E(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := config.Config{
+		DataDir:      tmpDir,
+		DBPath:       filepath.Join(tmpDir, "plan_reassign.db"),
+		DownloadsDir: filepath.Join(tmpDir, "downloads"),
+		SessionTTL:   6 * time.Hour,
+		SyncInterval: time.Minute,
+	}
+
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var clockMu sync.Mutex
+	currentNow := time.Date(2026, 10, 10, 8, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentNow
+	}
+	setClock := func(ts time.Time) {
+		clockMu.Lock()
+		currentNow = ts
+		clockMu.Unlock()
+	}
+
+	authMgr := auth.NewManagerWithTTL("plan-reassign-jwt-secret", false, cfg.SessionTTL)
+	authMgr.SetNowFunc(nowFn)
+	sy := syncer.New(st, cfg.SyncInterval, nil)
+	srv := server.New(cfg, st, authMgr, sy, nil, nil)
+	srv.SetNowFunc(nowFn)
+
+	portalTS := httptest.NewServer(srv)
+	defer portalTS.Close()
+
+	mockXUI := newE2EMockXUI()
+	xuiTS := httptest.NewServer(mockXUI)
+	defer xuiTS.Close()
+
+	adminCli := newHTTPClient(t)
+	memberCli := newHTTPClient(t)
+	anonCli := newHTTPClient(t)
+
+	const MB int64 = 1024 * 1024
+	const GB int64 = 1024 * 1024 * 1024
+
+	// 1. Setup admin & 3x-ui settings
+	resp, raw := doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/setup", map[string]any{
+		"site_name": "套餐切换 E2E 门户",
+		"username":  "admin",
+		"password":  "AdminPass123",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup admin failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, portalTS.URL+"/api/admin/settings", model.SiteSettings{
+		SiteName:          "套餐切换 E2E 门户",
+		PublicBaseURL:     portalTS.URL,
+		SubTitle:          "PlanSwitchSub",
+		SubUpdateInterval: 12,
+		XUI: model.XUIConfig{
+			BaseURL:    xuiTS.URL,
+			AuthMode:   model.XUIAuthBearer,
+			APIToken:   "e2e-v3-bearer-token",
+			APIVersion: model.XUIAPIVersionV3,
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save settings failed (%d): %s", resp.StatusCode, string(raw))
+	}
+
+	// 2. Create Plan A (200GB / 3 devices / monthly / 1.0x / valid 30d / inbound [1]),
+	//    Plan B (500GB / 5 devices / every_30d / 2.0x / valid 90d / inbound [1, 2]),
+	//    Plan Perm (300GB / 4 devices / none / 1.5x / valid 0=permanent / inbound [1]),
+	//    Plan Tiny (0.05GB ~51.2MB / 1 device / none / 1.0x / valid 30d / inbound [1]) for exceed/recovery check.
+	createPlan := func(payload map[string]any) model.Plan {
+		r, b := doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/plans", payload)
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("create plan failed (%d): %s", r.StatusCode, string(b))
+		}
+		var out struct {
+			Plan model.Plan `json:"plan"`
+		}
+		_ = json.Unmarshal(b, &out)
+		return out.Plan
+	}
+
+	planA := createPlan(map[string]any{
+		"name":             "标准团队版",
+		"traffic_limit_gb": 200,
+		"traffic_rate":     1.0,
+		"valid_days":       30,
+		"device_limit":     3,
+		"reset_cycle":      model.ResetCycleMonthly,
+		"inbound_bindings": []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "Node-A1", PublicHost: "node1.example.com", PublicPort: 443},
+		},
+	})
+	planB := createPlan(map[string]any{
+		"name":             "高频专线版",
+		"traffic_limit_gb": 500,
+		"traffic_rate":     2.0,
+		"valid_days":       90,
+		"device_limit":     5,
+		"reset_cycle":      model.ResetCycleEvery30d,
+		"inbound_bindings": []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "Node-B1", PublicHost: "node1.example.com", PublicPort: 443},
+			{InboundID: 2, Remark: "Node-B2", PublicHost: "node2.example.com", PublicPort: 443},
+		},
+	})
+	planPerm := createPlan(map[string]any{
+		"name":             "长期内部版",
+		"traffic_limit_gb": 300,
+		"traffic_rate":     1.5,
+		"valid_days":       0,
+		"device_limit":     4,
+		"reset_cycle":      model.ResetCycleNone,
+		"inbound_bindings": []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "Node-P1", PublicHost: "node1.example.com", PublicPort: 443},
+		},
+	})
+	planTiny := createPlan(map[string]any{
+		"name":             "小额测试版",
+		"traffic_limit_gb": 0.05, // ~51.2 MiB
+		"traffic_rate":     1.0,
+		"valid_days":       30,
+		"device_limit":     1,
+		"reset_cycle":      model.ResetCycleNone,
+		"inbound_bindings": []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "Node-T1", PublicHost: "node1.example.com", PublicPort: 443},
+		},
+	})
+
+	// 3. Register member on Plan A
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/invites", map[string]any{
+		"code":     "REASSIGN-INV",
+		"plan_id":  planA.ID,
+		"max_uses": 1,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create invite failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSONReq(t, memberCli, http.MethodPost, portalTS.URL+"/api/auth/register", map[string]any{
+		"invite_code": "REASSIGN-INV",
+		"username":    "bob_plan",
+		"password":    "MemberPass123",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register member failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var regResp struct {
+		User model.User `json:"user"`
+	}
+	_ = json.Unmarshal(raw, &regResp)
+	memberID := regResp.User.ID
+	subToken := regResp.User.SubToken
+
+	// Run 10 MiB raw traffic on inbound 1 at Plan A (1.0x) -> billed = 10 MiB
+	mockXUI.mu.Lock()
+	mockXUI.clients["bob_plan-in1"].Up = 2 * MB
+	mockXUI.clients["bob_plan-in1"].Down = 8 * MB
+	mockXUI.mu.Unlock()
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/sync", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sync 1 failed (%d): %s", resp.StatusCode, string(raw))
+	}
+
+	type dashPayload struct {
+		User struct {
+			Status            string     `json:"status"`
+			PlanName          string     `json:"plan_name"`
+			TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
+			TrafficUsedBytes  int64      `json:"traffic_used_bytes"`
+			DeviceLimit       int        `json:"device_limit"`
+			ExpiresAt         *time.Time `json:"expires_at"`
+			NextResetAt       *time.Time `json:"next_reset_at"`
+		} `json:"user"`
+		Plan struct {
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
+		} `json:"plan"`
+		NodeCount int `json:"node_count"`
+	}
+	fetchDashboard := func() dashPayload {
+		r, b := doJSONReq(t, memberCli, http.MethodGet, portalTS.URL+"/api/member/dashboard", nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("dashboard failed (%d): %s", r.StatusCode, string(b))
+		}
+		var d dashPayload
+		if err := json.Unmarshal(b, &d); err != nil {
+			t.Fatalf("unmarshal dashboard: %v", err)
+		}
+		return d
+	}
+	fetchSub := func() (*http.Response, string) {
+		r, err := anonCli.Get(portalTS.URL + "/sub/" + subToken + "?format=v2ray")
+		if err != nil {
+			t.Fatalf("fetch sub: %v", err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		decoded, _ := base64.StdEncoding.DecodeString(string(b))
+		return r, string(decoded)
+	}
+
+	// 4. Switch Plan A -> Plan B (500GB / 5 devices / every_30d / 2.0x / 90d / inbounds [1,2])
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/users/%d", portalTS.URL, memberID), map[string]any{
+		"plan_id":             planB.ID,
+		"apply_plan_defaults": true,
+		"apply_plan_expiry":   true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch A->B failed (%d): %s", resp.StatusCode, string(raw))
+	}
+
+	wantExpB := nowFn().Add(90 * 24 * time.Hour)
+	wantResetB := model.ComputeNextReset(nowFn(), model.ResetCycleEvery30d)
+
+	dashB := fetchDashboard()
+	if dashB.Plan.Name != "高频专线版" ||
+		dashB.User.TrafficLimitBytes != 500*GB ||
+		dashB.User.DeviceLimit != 5 ||
+		dashB.User.TrafficUsedBytes != 10*MB ||
+		dashB.NodeCount != 2 {
+		t.Fatalf("dashboard after A->B mismatch: %+v", dashB)
+	}
+	if dashB.User.NextResetAt == nil || !dashB.User.NextResetAt.Equal(*wantResetB) {
+		t.Fatalf("expected next_reset_at=%v after A->B, got %v", wantResetB, dashB.User.NextResetAt)
+	}
+	if dashB.User.ExpiresAt == nil || !dashB.User.ExpiresAt.Equal(wantExpB) {
+		t.Fatalf("expected expires_at=%v after A->B, got %v", wantExpB, dashB.User.ExpiresAt)
+	}
+
+	// Check /api/member/nodes/status reflects 2 nodes immediately
+	resp, raw = doJSONReq(t, memberCli, http.MethodGet, portalTS.URL+"/api/member/nodes/status", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("member nodes status failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var nodesStatusB struct {
+		Nodes []struct {
+			InboundID int    `json:"inbound_id"`
+			Name      string `json:"name"`
+		} `json:"nodes"`
+	}
+	_ = json.Unmarshal(raw, &nodesStatusB)
+	if len(nodesStatusB.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes in /api/member/nodes/status after A->B, got %+v", nodesStatusB.Nodes)
+	}
+
+	// Check /sub/{token} headers & decoded node list reflect Plan B immediately
+	subRespB, subDecodedB := fetchSub()
+	if subRespB.StatusCode != http.StatusOK {
+		t.Fatalf("expected sub 200 after A->B, got %d", subRespB.StatusCode)
+	}
+	if got := subRespB.Header.Get("X-Traffic-Total"); got != strconv.FormatInt(500*GB, 10) {
+		t.Fatalf("expected X-Traffic-Total=%d, got %q", 500*GB, got)
+	}
+	if got := subRespB.Header.Get("X-Traffic-Reset-Date"); got != wantResetB.Format("2006-01-02") {
+		t.Fatalf("expected X-Traffic-Reset-Date=%s, got %q", wantResetB.Format("2006-01-02"), got)
+	}
+	if got := subRespB.Header.Get("X-Expire-Date"); got != wantExpB.Format("2006-01-02") {
+		t.Fatalf("expected X-Expire-Date=%s, got %q", wantExpB.Format("2006-01-02"), got)
+	}
+	if got := subRespB.Header.Get("Subscription-Userinfo"); !strings.Contains(got, fmt.Sprintf("total=%d; expire=%d", 500*GB, wantExpB.Unix())) {
+		t.Fatalf("unexpected Subscription-Userinfo after A->B: %q", got)
+	}
+	if !strings.Contains(subDecodedB, "node1.example.com:443") || !strings.Contains(subDecodedB, "node2.example.com:443") {
+		t.Fatalf("expected both node1 and node2 in subscription after A->B, got:\n%s", subDecodedB)
+	}
+
+	// Check Mock 3x-ui: inbound 1 updated (LimitIP=5, ExpiryTime=wantExpB), inbound 2 added (LimitIP=5, ExpiryTime=wantExpB)
+	mockXUI.mu.Lock()
+	c1B, ok1B := mockXUI.clients["bob_plan-in1"]
+	c2B, ok2B := mockXUI.clients["bob_plan-in2"]
+	mockXUI.mu.Unlock()
+	if !ok1B || !ok2B {
+		t.Fatalf("expected both in1 and in2 clients in mock 3x-ui after A->B, got ok1=%v ok2=%v", ok1B, ok2B)
+	}
+	if c1B.LimitIP != 5 || c1B.ExpiryTime != wantExpB.UnixMilli() || !c1B.Enable {
+		t.Fatalf("expected in1 updated to limitIp=5 expiry=%d enable=true, got %+v", wantExpB.UnixMilli(), c1B)
+	}
+	if c2B.LimitIP != 5 || c2B.ExpiryTime != wantExpB.UnixMilli() || !c2B.Enable || c2B.TotalGB != 0 {
+		t.Fatalf("expected in2 added with limitIp=5 expiry=%d enable=true totalGB=0, got %+v", wantExpB.UnixMilli(), c2B)
+	}
+
+	// 5. Generate +20 MiB raw traffic on Plan B (2.0x): +5 MiB on in1 (up=+1, down=+4) & +15 MiB on in2 (up=+5, down=+10)
+	//    Total raw on in1 = 15 MiB (up=3, down=12), on in2 = 15 MiB (up=5, down=10) => combined raw = 30 MiB.
+	//    Billed delta = 20 MiB * 2.0 = 40 MiB => billed used = 10 + 40 = 50 MiB.
+	mockXUI.mu.Lock()
+	mockXUI.clients["bob_plan-in1"].Up = 3 * MB
+	mockXUI.clients["bob_plan-in1"].Down = 12 * MB
+	mockXUI.clients["bob_plan-in2"].Up = 5 * MB
+	mockXUI.clients["bob_plan-in2"].Down = 10 * MB
+	mockXUI.mu.Unlock()
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/sync", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sync on Plan B failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	dashBAfterTraffic := fetchDashboard()
+	if dashBAfterTraffic.User.TrafficUsedBytes != 50*MB {
+		t.Fatalf("expected 50MB billed after +20MB at 2.0x, got %d", dashBAfterTraffic.User.TrafficUsedBytes)
+	}
+
+	// 6. Advance clock 1 day (and re-login since SessionTTL is 6h) and switch BACK Plan B -> Plan A
+	//    (200GB / 3 devices / monthly / 1.0x / 30d / inbound [1] only)
+	setClock(nowFn().Add(24 * time.Hour))
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/auth/login", map[string]any{
+		"username": "admin",
+		"password": "AdminPass123",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin re-login failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSONReq(t, memberCli, http.MethodPost, portalTS.URL+"/api/auth/login", map[string]any{
+		"username": "bob_plan",
+		"password": "MemberPass123",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("member re-login failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/users/%d", portalTS.URL, memberID), map[string]any{
+		"plan_id": planA.ID,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch B->A failed (%d): %s", resp.StatusCode, string(raw))
+	}
+
+	wantExpA := nowFn().Add(30 * 24 * time.Hour)
+	wantResetA := model.ComputeNextReset(nowFn(), model.ResetCycleMonthly)
+
+	dashA := fetchDashboard()
+	if dashA.Plan.Name != "标准团队版" ||
+		dashA.User.TrafficLimitBytes != 200*GB ||
+		dashA.User.DeviceLimit != 3 ||
+		dashA.User.TrafficUsedBytes != 50*MB ||
+		dashA.NodeCount != 1 {
+		t.Fatalf("dashboard after B->A mismatch: %+v", dashA)
+	}
+	if dashA.User.NextResetAt == nil || !dashA.User.NextResetAt.Equal(*wantResetA) {
+		t.Fatalf("expected next_reset_at=%v after B->A, got %v", wantResetA, dashA.User.NextResetAt)
+	}
+	if dashA.User.ExpiresAt == nil || !dashA.User.ExpiresAt.Equal(wantExpA) {
+		t.Fatalf("expected expires_at=%v after B->A, got %v", wantExpA, dashA.User.ExpiresAt)
+	}
+
+	// Verify /sub/{token} updated to Plan A & removed Node-B2
+	subRespA, subDecodedA := fetchSub()
+	if subRespA.StatusCode != http.StatusOK {
+		t.Fatalf("expected sub 200 after B->A, got %d", subRespA.StatusCode)
+	}
+	if got := subRespA.Header.Get("X-Traffic-Total"); got != strconv.FormatInt(200*GB, 10) {
+		t.Fatalf("expected X-Traffic-Total=%d after B->A, got %q", 200*GB, got)
+	}
+	if got := subRespA.Header.Get("X-Traffic-Reset-Date"); got != wantResetA.Format("2006-01-02") {
+		t.Fatalf("expected X-Traffic-Reset-Date=%s after B->A, got %q", wantResetA.Format("2006-01-02"), got)
+	}
+	if got := subRespA.Header.Get("X-Expire-Date"); got != wantExpA.Format("2006-01-02") {
+		t.Fatalf("expected X-Expire-Date=%s after B->A, got %q", wantExpA.Format("2006-01-02"), got)
+	}
+	if !strings.Contains(subDecodedA, "node1.example.com:443") || strings.Contains(subDecodedA, "node2.example.com:443") {
+		t.Fatalf("expected ONLY node1 in subscription after B->A, got:\n%s", subDecodedA)
+	}
+
+	// Verify Mock 3x-ui: bob_plan-in2 DELETED, bob_plan-in1 updated to LimitIP=3, ExpiryTime=wantExpA
+	mockXUI.mu.Lock()
+	c1A, ok1A := mockXUI.clients["bob_plan-in1"]
+	_, ok2A := mockXUI.clients["bob_plan-in2"]
+	mockXUI.mu.Unlock()
+	if !ok1A || ok2A {
+		t.Fatalf("expected in1 retained and in2 deleted in mock 3x-ui after B->A, got ok1=%v ok2=%v", ok1A, ok2A)
+	}
+	if c1A.LimitIP != 3 || c1A.ExpiryTime != wantExpA.UnixMilli() || !c1A.Enable {
+		t.Fatalf("expected in1 updated to limitIp=3 expiry=%d enable=true, got %+v", wantExpA.UnixMilli(), c1A)
+	}
+
+	// Verify DB raw baseline was reset to inbound 1's actual raw traffic (up=3MB, down=12MB = 15MB, NOT old 30MB!)
+	bobDB, err := st.GetUserByID(context.Background(), memberID)
+	if err != nil {
+		t.Fatalf("get user from db: %v", err)
+	}
+	if bobDB.RawTrafficUpBytes != 3*MB || bobDB.RawTrafficDownBytes != 12*MB || bobDB.TrafficUsedBytes != 50*MB {
+		t.Fatalf("expected raw baseline (3MB up, 12MB down) and billed 50MB after B->A, got %+v", bobDB)
+	}
+
+	// 7. CRITICAL incremental billing check after inbound shrink:
+	//    First add +5 MiB on in1 (in1 total = 20 MiB, STILL < old combined raw 30 MiB!).
+	//    If raw baseline had not been refreshed, syncer would treat 20 < 30 as reset and double-bill +20 MiB!
+	mockXUI.mu.Lock()
+	mockXUI.clients["bob_plan-in1"].Up = 4 * MB
+	mockXUI.clients["bob_plan-in1"].Down = 16 * MB
+	mockXUI.mu.Unlock()
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/sync", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sync after B->A (+5MB) failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	dashAfter5 := fetchDashboard()
+	if dashAfter5.User.TrafficUsedBytes != 55*MB {
+		t.Fatalf("double-billing regression! expected 55MB (50+5*1.0x), got %d", dashAfter5.User.TrafficUsedBytes)
+	}
+
+	//    Add another +15 MiB on in1 (total +20 MiB since switch) -> billed = 55 + 15 = 70 MiB at 1.0x
+	mockXUI.mu.Lock()
+	mockXUI.clients["bob_plan-in1"].Up = 8 * MB
+	mockXUI.clients["bob_plan-in1"].Down = 27 * MB
+	mockXUI.mu.Unlock()
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/sync", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sync after B->A (+15MB) failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	dashAfter20 := fetchDashboard()
+	if dashAfter20.User.TrafficUsedBytes != 70*MB {
+		t.Fatalf("expected 70MB (50+20*1.0x), got %d", dashAfter20.User.TrafficUsedBytes)
+	}
+
+	// 8. Downgrade to Plan Tiny (~51.2 MiB limit while used=70 MiB) -> immediately traffic_exceeded & disabled in 3x-ui;
+	//    then upgrade to Plan Perm (300 GiB, permanent) -> immediately recovers to active & enabled in 3x-ui with ExpiresAt=nil!
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/users/%d", portalTS.URL, memberID), map[string]any{
+		"plan_id": planTiny.ID,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch to planTiny failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	dashTiny := fetchDashboard()
+	if dashTiny.User.Status != model.UserStatusTrafficExceeded {
+		t.Fatalf("expected immediate traffic_exceeded when downgrading below used traffic, got %s", dashTiny.User.Status)
+	}
+	mockXUI.mu.Lock()
+	if mockXUI.clients["bob_plan-in1"].Enable {
+		mockXUI.mu.Unlock()
+		t.Fatalf("expected 3x-ui client disabled immediately when downgraded into traffic_exceeded")
+	}
+	mockXUI.mu.Unlock()
+
+	// Upgrade to permanent Plan Perm -> recovers to active, clears expiry, re-enables 3x-ui client
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/users/%d", portalTS.URL, memberID), map[string]any{
+		"plan_id": planPerm.ID,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch to planPerm failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	dashPerm := fetchDashboard()
+	if dashPerm.User.Status != model.UserStatusActive || dashPerm.User.ExpiresAt != nil || dashPerm.User.NextResetAt != nil {
+		t.Fatalf("expected active + permanent (nil expiry & reset) on planPerm, got %+v", dashPerm.User)
+	}
+	subRespPerm, _ := fetchSub()
+	if subRespPerm.StatusCode != http.StatusOK || subRespPerm.Header.Get("X-Expire-Date") != "never" || subRespPerm.Header.Get("X-Traffic-Reset-Date") != "none" {
+		t.Fatalf("expected sub 200 with X-Expire-Date=never X-Traffic-Reset-Date=none, got status=%d exp=%q reset=%q",
+			subRespPerm.StatusCode, subRespPerm.Header.Get("X-Expire-Date"), subRespPerm.Header.Get("X-Traffic-Reset-Date"))
+	}
+	mockXUI.mu.Lock()
+	if !mockXUI.clients["bob_plan-in1"].Enable || mockXUI.clients["bob_plan-in1"].ExpiryTime != 0 {
+		mockXUI.mu.Unlock()
+		t.Fatalf("expected 3x-ui client re-enabled with expiryTime=0 on planPerm, got %+v", mockXUI.clients["bob_plan-in1"])
+	}
+	mockXUI.mu.Unlock()
+
+	// 9. Explicit manual override during plan switch (Plan Perm -> Plan B with manual traffic_limit_gb=350 & device_limit=8)
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/users/%d", portalTS.URL, memberID), map[string]any{
+		"plan_id":             planB.ID,
+		"apply_plan_defaults": true,
+		"apply_plan_expiry":   true,
+		"traffic_limit_gb":    350,
+		"device_limit":        8,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch with manual overrides failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	dashOverride := fetchDashboard()
+	if dashOverride.Plan.Name != "高频专线版" ||
+		dashOverride.NodeCount != 2 ||
+		dashOverride.User.TrafficLimitBytes != 350*GB ||
+		dashOverride.User.DeviceLimit != 8 ||
+		dashOverride.User.ExpiresAt == nil {
+		t.Fatalf("manual override during plan switch mismatch: %+v", dashOverride)
+	}
+	mockXUI.mu.Lock()
+	if mockXUI.clients["bob_plan-in1"].LimitIP != 8 || mockXUI.clients["bob_plan-in2"].LimitIP != 8 {
+		mockXUI.mu.Unlock()
+		t.Fatalf("expected manual device_limit=8 synced to both 3x-ui inbounds, got in1=%+v in2=%+v",
+			mockXUI.clients["bob_plan-in1"], mockXUI.clients["bob_plan-in2"])
+	}
+	mockXUI.mu.Unlock()
 }

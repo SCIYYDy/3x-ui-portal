@@ -140,22 +140,63 @@
             </div>
             <div class="form-group">
               <label class="form-label">绑定套餐</label>
-              <select v-model.number="editForm.plan_id" class="select">
+              <select v-model.number="editForm.plan_id" class="select" @change="onPlanChange">
                 <option :value="0">不修改</option>
-                <option v-for="p in plans" :key="p.id" :value="p.id">{{ p.name }}</option>
+                <option v-for="p in plans" :key="p.id" :value="p.id">
+                  {{ p.name }}（{{ p.traffic_limit_gb > 0 ? `${p.traffic_limit_gb}GB` : '不限流量' }} / {{ p.device_limit > 0 ? `${p.device_limit}台` : '不限设备' }} / {{ p.inbound_bindings?.length || 0 }}节点）
+                </option>
               </select>
+            </div>
+          </div>
+
+          <div v-if="isPlanSwitching && selectedPlan" class="banner" style="margin-bottom: 14px; align-items: flex-start;">
+            <div style="font-size: 12.5px; line-height: 1.55;">
+              <strong>将切换至「{{ selectedPlan.name }}」：</strong>
+              已自动填充新套餐默认配置（流量上限 {{ selectedPlan.traffic_limit_gb > 0 ? `${selectedPlan.traffic_limit_gb} GB` : '不限' }}、设备上限 {{ selectedPlan.device_limit > 0 ? `${selectedPlan.device_limit} 台` : '不限' }}、重置周期「{{ resetCycleLabel(selectedPlan.reset_cycle) }}」、可用节点 {{ selectedPlan.inbound_bindings?.length || 0 }} 个），保存时将自动迁移 3x-ui 入站客户端；历史已用流量保持不变，后续流量按新套餐倍率增量计费。如需单独微调，可直接修改下方数值覆盖。
             </div>
           </div>
 
           <div class="grid-2">
             <div class="form-group">
-              <label class="form-label">流量上限 GB（0 表示不限）</label>
-              <input v-model.number="editForm.traffic_limit_gb" type="number" min="0" step="0.5" class="input" />
+              <label class="form-label">
+                流量上限 GB（0 表示不限）
+                <span v-if="isPlanSwitching && !manualOverrides.traffic_limit_gb" class="form-hint" style="display: inline; margin-left: 4px;">· 跟随新套餐</span>
+                <span v-else-if="isPlanSwitching && manualOverrides.traffic_limit_gb" class="form-hint" style="display: inline; margin-left: 4px; color: var(--accent);">· 手动覆盖</span>
+              </label>
+              <input
+                v-model.number="editForm.traffic_limit_gb"
+                type="number"
+                min="0"
+                step="0.5"
+                class="input"
+                @input="manualOverrides.traffic_limit_gb = true"
+              />
             </div>
             <div class="form-group">
-              <label class="form-label">最大设备数（0 表示不限）</label>
-              <input v-model.number="editForm.device_limit" type="number" min="0" class="input" />
+              <label class="form-label">
+                最大设备数（0 表示不限）
+                <span v-if="isPlanSwitching && !manualOverrides.device_limit" class="form-hint" style="display: inline; margin-left: 4px;">· 跟随新套餐</span>
+                <span v-else-if="isPlanSwitching && manualOverrides.device_limit" class="form-hint" style="display: inline; margin-left: 4px; color: var(--accent);">· 手动覆盖</span>
+              </label>
+              <input
+                v-model.number="editForm.device_limit"
+                type="number"
+                min="0"
+                class="input"
+                @input="manualOverrides.device_limit = true"
+              />
             </div>
+          </div>
+
+          <div v-if="isPlanSwitching && selectedPlan" class="form-group" style="margin-bottom: 12px;">
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px;">
+              <input
+                v-model="editForm.apply_plan_expiry"
+                type="checkbox"
+                :disabled="editForm.clear_expiry || editForm.extend_days > 0"
+              />
+              按新套餐重算到期时间（{{ selectedPlan.valid_days > 0 ? `自今日起 ${selectedPlan.valid_days} 天` : '长期有效' }}，当前：{{ formatShortDate(editOriginal.expires_at) }}）
+            </label>
           </div>
 
           <div class="grid-2">
@@ -306,7 +347,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { AdminUserDevicesResponse, DeviceUnbindLog, Plan, User, UserDevice } from '../../types'
-import { formatBytes, formatShortDate, formatTimeShort, shortHWID, statusLabel } from '../../utils/format'
+import { formatBytes, formatShortDate, formatTimeShort, resetCycleLabel, shortHWID, statusLabel } from '../../utils/format'
 
 const users = ref<User[]>([])
 const plans = ref<Plan[]>([])
@@ -315,6 +356,13 @@ const statusFilter = ref('')
 const saving = ref(false)
 
 const editModal = reactive({ visible: false, userId: 0, username: '' })
+const editOriginal = reactive({
+  status: 'active',
+  plan_id: 0,
+  traffic_limit_gb: 0,
+  device_limit: 0,
+  expires_at: null as string | null,
+})
 const editForm = reactive({
   status: 'active',
   plan_id: 0,
@@ -322,7 +370,19 @@ const editForm = reactive({
   device_limit: 0,
   extend_days: 0,
   clear_expiry: false,
+  apply_plan_expiry: false,
 })
+const manualOverrides = reactive({
+  traffic_limit_gb: false,
+  device_limit: false,
+})
+
+const selectedPlan = computed<Plan | null>(() => {
+  if (!editForm.plan_id) return null
+  return plans.value.find((p) => p.id === editForm.plan_id) || null
+})
+
+const isPlanSwitching = computed(() => editForm.plan_id > 0 && editForm.plan_id !== editOriginal.plan_id)
 
 const devicesModal = reactive<{
   visible: boolean
@@ -397,28 +457,85 @@ async function load() {
 }
 
 function openEdit(u: User) {
+  const limitGB = u.traffic_limit_bytes > 0 ? Number((u.traffic_limit_bytes / 1024 ** 3).toFixed(2)) : 0
   editModal.userId = u.id
   editModal.username = u.username
+  editOriginal.status = u.status
+  editOriginal.plan_id = u.plan_id || 0
+  editOriginal.traffic_limit_gb = limitGB
+  editOriginal.device_limit = u.device_limit
+  editOriginal.expires_at = u.expires_at || null
+
   editForm.status = u.status
   editForm.plan_id = u.plan_id || 0
-  editForm.traffic_limit_gb = u.traffic_limit_bytes > 0 ? Number((u.traffic_limit_bytes / 1024 ** 3).toFixed(2)) : 0
+  editForm.traffic_limit_gb = limitGB
   editForm.device_limit = u.device_limit
   editForm.extend_days = 0
   editForm.clear_expiry = false
+  editForm.apply_plan_expiry = false
+  manualOverrides.traffic_limit_gb = false
+  manualOverrides.device_limit = false
   editModal.visible = true
+}
+
+function onPlanChange() {
+  if (isPlanSwitching.value && selectedPlan.value) {
+    editForm.traffic_limit_gb = selectedPlan.value.traffic_limit_gb
+    editForm.device_limit = selectedPlan.value.device_limit
+    editForm.apply_plan_expiry = true
+    editForm.clear_expiry = false
+    editForm.extend_days = 0
+    manualOverrides.traffic_limit_gb = false
+    manualOverrides.device_limit = false
+  } else {
+    editForm.traffic_limit_gb = editOriginal.traffic_limit_gb
+    editForm.device_limit = editOriginal.device_limit
+    editForm.apply_plan_expiry = false
+    manualOverrides.traffic_limit_gb = false
+    manualOverrides.device_limit = false
+  }
 }
 
 async function onSaveEdit() {
   saving.value = true
   try {
-    const payload: any = {
-      status: editForm.status,
-      traffic_limit_gb: editForm.traffic_limit_gb,
-      device_limit: editForm.device_limit,
-      clear_expiry: editForm.clear_expiry,
+    const payload: Record<string, any> = {}
+    const switchingPlan = isPlanSwitching.value
+
+    if (editForm.status !== editOriginal.status) {
+      payload.status = editForm.status
     }
-    if (editForm.plan_id > 0) payload.plan_id = editForm.plan_id
-    if (editForm.extend_days > 0) payload.extend_days = editForm.extend_days
+
+    if (switchingPlan) {
+      payload.plan_id = editForm.plan_id
+      payload.apply_plan_defaults = true
+      if (!editForm.clear_expiry && !(editForm.extend_days > 0)) {
+        payload.apply_plan_expiry = editForm.apply_plan_expiry
+      }
+      if (manualOverrides.traffic_limit_gb) {
+        payload.traffic_limit_gb = editForm.traffic_limit_gb
+      }
+      if (manualOverrides.device_limit) {
+        payload.device_limit = editForm.device_limit
+      }
+    } else {
+      if (editForm.plan_id > 0) {
+        payload.plan_id = editForm.plan_id
+      }
+      if (manualOverrides.traffic_limit_gb || editForm.traffic_limit_gb !== editOriginal.traffic_limit_gb) {
+        payload.traffic_limit_gb = editForm.traffic_limit_gb
+      }
+      if (manualOverrides.device_limit || editForm.device_limit !== editOriginal.device_limit) {
+        payload.device_limit = editForm.device_limit
+      }
+    }
+
+    if (editForm.clear_expiry) {
+      payload.clear_expiry = true
+    } else if (editForm.extend_days > 0) {
+      payload.extend_days = editForm.extend_days
+    }
+
     await apiPut(`/api/admin/users/${editModal.userId}`, payload)
     showToast('成员信息已更新并同步 3x-ui')
     editModal.visible = false

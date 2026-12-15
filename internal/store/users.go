@@ -325,6 +325,33 @@ func (s *Store) UpdateUserAdminFields(ctx context.Context, u model.User) (model.
 	return s.GetUserByID(ctx, u.ID)
 }
 
+// UpdateUserAdminFieldsWithRawBaseline atomically updates admin-editable user fields together with
+// the raw 3x-ui traffic baseline. Used on plan switches so inbound additions/removals never cause
+// false upstream-reset double billing while keeping historical billed traffic_*_bytes untouched.
+func (s *Store) UpdateUserAdminFieldsWithRawBaseline(ctx context.Context, u model.User, rawUp, rawDown int64) (model.User, error) {
+	if rawUp < 0 {
+		rawUp = 0
+	}
+	if rawDown < 0 {
+		rawDown = 0
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE users
+		SET status = ?, plan_id = ?, traffic_limit_bytes = ?, device_limit = ?, expires_at = ?, next_reset_at = ?,
+		    raw_traffic_up_bytes = ?, raw_traffic_down_bytes = ?, updated_at = ?
+		WHERE id = ?
+	`, u.Status, u.PlanID, u.TrafficLimitBytes, u.DeviceLimit, formatTimePtr(u.ExpiresAt), formatTimePtr(u.NextResetAt),
+		rawUp, rawDown, formatTime(time.Now()), u.ID)
+	if err != nil {
+		return model.User{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return model.User{}, ErrNotFound
+	}
+	return s.GetUserByID(ctx, u.ID)
+}
+
 func (s *Store) ResetUserTrafficAndSchedule(ctx context.Context, userID int64, nextResetAt *time.Time, newStatus string) error {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE users

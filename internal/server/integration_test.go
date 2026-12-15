@@ -30,20 +30,25 @@ import (
 )
 
 type e2eClient struct {
-	InboundID int
-	UUID      string
-	Email     string
-	Enable    bool
-	LimitIP   int
-	Up        int64
-	Down      int64
+	InboundID  int
+	UUID       string
+	Email      string
+	Enable     bool
+	LimitIP    int
+	TotalGB    int64
+	ExpiryTime int64
+	Up         int64
+	Down       int64
 }
 
 type e2eMockXUI struct {
-	mu       sync.Mutex
-	token    string
-	inbounds []xui.Inbound
-	clients  map[string]*e2eClient
+	mu          sync.Mutex
+	token       string
+	inbounds    []xui.Inbound
+	clients     map[string]*e2eClient
+	addCalls    []string
+	updateCalls []string
+	deleteCalls []string
 }
 
 func newE2EMockXUI() *e2eMockXUI {
@@ -119,8 +124,19 @@ func (m *e2eMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id, _ := cl["id"].(string)
 		en, _ := cl["enable"].(bool)
 		lip, _ := cl["limitIp"].(float64)
+		tgb, _ := cl["totalGB"].(float64)
+		exp, _ := cl["expiryTime"].(float64)
 		m.mu.Lock()
-		m.clients[email] = &e2eClient{InboundID: inID, UUID: id, Email: email, Enable: en, LimitIP: int(lip)}
+		m.clients[email] = &e2eClient{
+			InboundID:  inID,
+			UUID:       id,
+			Email:      email,
+			Enable:     en,
+			LimitIP:    int(lip),
+			TotalGB:    int64(tgb),
+			ExpiryTime: int64(exp),
+		}
+		m.addCalls = append(m.addCalls, email)
 		m.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
 
@@ -129,15 +145,43 @@ func (m *e2eMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var cl map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&cl)
 		m.mu.Lock()
-		if existing, ok := m.clients[email]; ok {
+		existing, ok := m.clients[email]
+		if ok {
 			if id, ok := cl["id"].(string); ok && id != "" {
 				existing.UUID = id
 			}
 			if en, ok := cl["enable"].(bool); ok {
 				existing.Enable = en
 			}
+			if lip, ok := cl["limitIp"].(float64); ok {
+				existing.LimitIP = int(lip)
+			}
+			if tgb, ok := cl["totalGB"].(float64); ok {
+				existing.TotalGB = int64(tgb)
+			}
+			if exp, ok := cl["expiryTime"].(float64); ok {
+				existing.ExpiryTime = int64(exp)
+			}
+			m.updateCalls = append(m.updateCalls, email)
 		}
 		m.mu.Unlock()
+		if !ok {
+			_, _ = w.Write([]byte(`{"success":false,"msg":"client not found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true}`))
+
+	case strings.HasPrefix(p, "/panel/api/clients/del/") && r.Method == http.MethodPost:
+		email := strings.TrimPrefix(p, "/panel/api/clients/del/")
+		m.mu.Lock()
+		_, existed := m.clients[email]
+		delete(m.clients, email)
+		m.deleteCalls = append(m.deleteCalls, email)
+		m.mu.Unlock()
+		if !existed {
+			_, _ = w.Write([]byte(`{"success":false,"msg":"client not found"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"success":true}`))
 
 	case strings.HasPrefix(p, "/panel/api/clients/traffic/") && r.Method == http.MethodGet:
