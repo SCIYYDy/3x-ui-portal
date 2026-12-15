@@ -149,6 +149,7 @@ For protocol coverage, HTTP subscription headers, auth modes, and technical para
 | **Hardware-Based Member Device Limits (HWID)** | Extracts `X-HWID`, `X-Device-Model`, `X-Device-OS`, `X-Ver-OS`, `X-App-Version`, and real client IP (`CF-Connecting-IP` / `X-Forwarded-For`) to enforce hardware device limits accurately even behind Cloudflare or office NAT. Three modes (`off` / `track` / `strict`), rolling 7-day member self-unbind quota (default `2`), admin force-kick & audit logs, and automatic device wipe on subscription reset. |
 | **Single-Node Real-Time Health Probing** | Periodic TCP and TCP+TLS (with SNI, self-signed tolerant) probes across deduplicated endpoints, graded as `online` (`<1500ms`), `degraded` (`>=1500ms`), `offline`, or `unknown` with a 10-sample uptime history. Members see strictly sanitized status lights; admins see target details, raw errors, and an instant **Probe Now** button. |
 | **Client Installer Uploads & Markdown Tutorials** | Upload client installers directly to `downloads/` (path-traversal protected, up to 512 MB, auto SHA256) with authenticated local direct downloads at `/api/downloads/:id/file`, plus external links and editable XSS-sanitized Markdown guides (`v2rayN`, `Clash Verge Rev`, `Shadowrocket`, `v2rayNG` / `Hiddify`). |
+| **Host `nftables` Port-Scan Honeypot (Read-Only UI)** | Ships an interactive host script [`scripts/honeypot-nft.sh`](./scripts/honeypot-nft.sh) featuring pre-flight SSH / `3x-ui` / listening port safety checks (anti-lockout), isolated `table inet xui_honeypot`, dual-stack IPv4/IPv6 dynamic banning, optional Cloudflare origin whitelist, systemd/cron atomic JSON export, and clean one-command `uninstall`. Portal remains non-root (UID `10001`) with zero firewall write permissions and renders bait hits & top scanner IPs read-only (with clear setup guidance when not enabled). |
 
 ---
 
@@ -216,6 +217,7 @@ All runtime variables below match [`internal/config/config.go`](./internal/confi
 | `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | Host NIC traffic monitor sampling interval in seconds (default `300`, min `30`; also editable in Admin UI) |
 | `PORTAL_ACCESS_LOG_PATH` | *(empty)* | Optional read-only Nginx/Caddy access log path for reverse-proxy source IP attribution |
 | `PORTAL_CONNTRACK_MODE` | `auto` | Linux `nf_conntrack` destroy-event accounting mode: `auto` (auto-detect & graceful fallback) \| `off` |
+| `PORTAL_HONEYPOT_STATUS_PATH` | `<PORTAL_DATA_DIR>/honeypot-status.json` | Read-only JSON snapshot path exported by host `scripts/honeypot-nft.sh` (Portal keeps zero firewall write permissions) |
 | `PORTAL_ADMIN_USER` | *(empty)* | Optional first-startup admin username; leave blank to use `/setup` |
 | `PORTAL_ADMIN_PASS` | *(empty)* | Optional first-startup admin password; leave blank to use `/setup` |
 | `PORTAL_XUI_BASE_URL` | *(empty)* | Optional initial `3x-ui` base URL (supports sub-paths like `/panel-path`) |

@@ -25,6 +25,7 @@ type Config struct {
 	TrafficSampleIntervalSet bool
 	AccessLogPath            string
 	ConntrackMode            string
+	HoneypotStatusPath       string
 	PublicBaseURL            string
 	CookieSecure     bool
 	TrustProxy       bool
@@ -43,6 +44,7 @@ func Load() Config {
 	dataDir := getEnv("PORTAL_DATA_DIR", "./data")
 	dbPath := getEnv("PORTAL_DB_PATH", filepath.Join(dataDir, "portal.db"))
 	downloadsDir := getEnv("PORTAL_DOWNLOADS_DIR", filepath.Join(dataDir, "downloads"))
+	honeypotStatusPath := getEnv("PORTAL_HONEYPOT_STATUS_PATH", filepath.Join(dataDir, "honeypot-status.json"))
 
 	syncSec := getEnvInt("PORTAL_SYNC_INTERVAL", 60)
 	if syncSec < 5 {
@@ -90,6 +92,7 @@ func Load() Config {
 		TrafficSampleIntervalSet: trafficEnvRaw != "",
 		AccessLogPath:            strings.TrimSpace(os.Getenv("PORTAL_ACCESS_LOG_PATH")),
 		ConntrackMode:            conntrackMode,
+		HoneypotStatusPath:       honeypotStatusPath,
 		PublicBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_PUBLIC_BASE_URL")), "/"),
 		CookieSecure:          getEnvBool("PORTAL_COOKIE_SECURE", false),
 		TrustProxy:            getEnvBool("PORTAL_TRUST_PROXY", true),

@@ -134,6 +134,9 @@
       <!-- 网卡流量监控与来源溯源卡片 -->
       <TrafficMonitorCard />
 
+      <!-- 宿主机 nftables 端口扫描蜜罐只读状态卡片 -->
+      <HoneypotStatusCard />
+
       <!-- 全宽节点探活状态表格卡片 -->
       <div class="card">
         <div class="card-header">
@@ -224,6 +227,7 @@ import { showToast } from '../../stores/auth'
 import type { AdminNodesStatusResponse, AdminOverview, SyncReport } from '../../types'
 import { formatBytes, formatDate, formatTimeShort, probeStatusLabel } from '../../utils/format'
 import TrafficMonitorCard from './TrafficMonitorCard.vue'
+import HoneypotStatusCard from './HoneypotStatusCard.vue'
 
 const loading = ref(true)
 const testing = ref(false)
