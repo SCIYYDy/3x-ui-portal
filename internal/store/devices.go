@@ -183,13 +183,39 @@ func (s *Store) CountUserDevices(ctx context.Context, userID int64) (int, error)
 	return count, err
 }
 
-func (s *Store) CountMemberUnbindsSince(ctx context.Context, userID int64, since time.Time) (int, error) {
-	var count int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM device_unbind_logs
+func countMemberUnbindsSinceQuery(ctx context.Context, q interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}, userID int64, since time.Time) (int, error) {
+	sinceUTC := since.UTC()
+	// Prefilter with a 24h margin so legacy variable-width RFC3339Nano rows (where '.' < 'Z')
+	// are never dropped prematurely by SQLite's lexicographical TEXT comparison, then filter
+	// accurately by parsed time.Time in Go.
+	prefilter := formatTime(sinceUTC.Add(-24 * time.Hour))
+	rows, err := q.QueryContext(ctx, `
+		SELECT created_at FROM device_unbind_logs
 		WHERE user_id = ? AND actor = ? AND created_at >= ?
-	`, userID, model.DeviceUnbindActorMember, formatTime(since.UTC())).Scan(&count)
-	return count, err
+	`, userID, model.DeviceUnbindActorMember, prefilter)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return 0, err
+		}
+		ts := parseTime(raw)
+		if !ts.IsZero() && !ts.Before(sinceUTC) {
+			count++
+		}
+	}
+	return count, rows.Err()
+}
+
+func (s *Store) CountMemberUnbindsSince(ctx context.Context, userID int64, since time.Time) (int, error) {
+	return countMemberUnbindsSinceQuery(ctx, s.db, userID, since)
 }
 
 func (s *Store) ListDeviceUnbindLogs(ctx context.Context, userID int64, limit int) ([]model.DeviceUnbindLog, error) {
@@ -265,11 +291,8 @@ func (s *Store) MemberUnbindDevice(ctx context.Context, userID, deviceID int64, 
 	dev.LastSeenAt = parseTime(lastRaw)
 
 	since := now.Add(-7 * 24 * time.Hour)
-	var used int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM device_unbind_logs
-		WHERE user_id = ? AND actor = ? AND created_at >= ?
-	`, userID, model.DeviceUnbindActorMember, formatTime(since)).Scan(&used); err != nil {
+	used, err := countMemberUnbindsSinceQuery(ctx, tx, userID, since)
+	if err != nil {
 		return model.UserDevice{}, err
 	}
 	if used >= weeklyLimit {

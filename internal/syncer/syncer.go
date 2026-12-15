@@ -37,8 +37,23 @@ type Syncer struct {
 	interval time.Duration
 	logger   *slog.Logger
 
+	opMu       sync.Mutex
 	mu         sync.Mutex
 	lastReport *SyncReport
+}
+
+// Lock serializes 3x-ui + store user traffic/plan/credential mutations against SyncOnce.
+func (s *Syncer) Lock() {
+	if s != nil {
+		s.opMu.Lock()
+	}
+}
+
+// Unlock releases the serialization lock acquired by Lock.
+func (s *Syncer) Unlock() {
+	if s != nil {
+		s.opMu.Unlock()
+	}
 }
 
 func New(st *store.Store, interval time.Duration, logger *slog.Logger) *Syncer {
@@ -103,6 +118,9 @@ func (s *Syncer) newXUIClient(ctx context.Context) (*xui.Client, model.SiteSetti
 
 // SyncOnce aggregates multi-inbound traffic from 3x-ui, enforces quota & expiry, and executes scheduled resets.
 func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -195,26 +213,21 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 			deltaDown = curRawDown
 		}
 
-		rateX10 := int64(plan.TrafficRateX10())
-		var billedDeltaUp, billedDeltaDown int64
-		if deltaUp > 0 {
-			billedDeltaUp = (deltaUp*rateX10 + 5) / 10
-		}
-		if deltaDown > 0 {
-			billedDeltaDown = (deltaDown*rateX10 + 5) / 10
-		}
+		rateX10 := plan.TrafficRateX10()
+		billedDeltaUp := model.ScaleTrafficBytes(deltaUp, rateX10)
+		billedDeltaDown := model.ScaleTrafficBytes(deltaDown, rateX10)
 
-		newUp := u.TrafficUpBytes + billedDeltaUp
-		newDown := u.TrafficDownBytes + billedDeltaDown
-		totalUsed := newUp + newDown
+		newUp := model.SaturatingAddInt64(u.TrafficUpBytes, billedDeltaUp)
+		newDown := model.SaturatingAddInt64(u.TrafficDownBytes, billedDeltaDown)
+		totalUsed := model.SaturatingAddInt64(newUp, newDown)
 
 		if err := s.store.UpdateUserTrafficWithRaw(ctx, u.ID, newUp, newDown, curRawUp, curRawDown); err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("update traffic %s: %v", u.Username, err))
 		}
 
-		// 3. Enforce expiry
+		// 3. Enforce expiry (never overwrite a manual admin disable)
 		if expired {
-			if u.Status != model.UserStatusExpired {
+			if u.Status != model.UserStatusExpired && u.Status != model.UserStatusDisabled {
 				if err := s.setUserEnabledInbounds(ctx, cli, u, plan, inboundMap, false); err != nil {
 					report.Errors = append(report.Errors, fmt.Sprintf("disable expired %s: %v", u.Username, err))
 				}
@@ -428,6 +441,43 @@ func inboundHasClient(in xui.Inbound, email, clientKey string) bool {
 		}
 	}
 	return false
+}
+
+// SettleUserTrafficBeforePlanChange computes any unsynced raw traffic delta on oldPlan at oldPlan's
+// multiplier so switching plans (including removing or replacing inbounds) never drops unsynced usage.
+func (s *Syncer) SettleUserTrafficBeforePlanChange(ctx context.Context, u model.User, oldPlan *model.Plan) (billedUp, billedDown int64, settled bool, err error) {
+	if oldPlan == nil || len(oldPlan.InboundBindings) == 0 {
+		return u.TrafficUpBytes, u.TrafficDownBytes, false, nil
+	}
+	cli, _, err := s.newXUIClient(ctx)
+	if err != nil {
+		if err == xui.ErrNotConfigured {
+			return u.TrafficUpBytes, u.TrafficDownBytes, false, nil
+		}
+		return u.TrafficUpBytes, u.TrafficDownBytes, false, err
+	}
+	inbounds, err := cli.ListInbounds(ctx)
+	if err != nil {
+		return u.TrafficUpBytes, u.TrafficDownBytes, false, err
+	}
+	_, statsByInboundEmail, statsByEmail := buildTrafficStatsMaps(inbounds)
+	curRawUp, curRawDown := aggregateUserPlanRawTraffic(u, oldPlan, statsByInboundEmail, statsByEmail)
+
+	deltaUp := curRawUp - u.RawTrafficUpBytes
+	if curRawUp < u.RawTrafficUpBytes {
+		deltaUp = curRawUp
+	}
+	deltaDown := curRawDown - u.RawTrafficDownBytes
+	if curRawDown < u.RawTrafficDownBytes {
+		deltaDown = curRawDown
+	}
+
+	rateX10 := oldPlan.TrafficRateX10()
+	billedDeltaUp := model.ScaleTrafficBytes(deltaUp, rateX10)
+	billedDeltaDown := model.ScaleTrafficBytes(deltaDown, rateX10)
+	return model.SaturatingAddInt64(u.TrafficUpBytes, billedDeltaUp),
+		model.SaturatingAddInt64(u.TrafficDownBytes, billedDeltaDown),
+		true, nil
 }
 
 // SyncUserPlanChange reconciles a user's 3x-ui clients when their plan/status/quota changes.

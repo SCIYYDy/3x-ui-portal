@@ -130,7 +130,23 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
-	u := currentUser(r)
+	authUser := currentUser(r)
+	if rejectDisabledMember(w, authUser, "重置订阅") {
+		return
+	}
+
+	s.syncer.Lock()
+	defer s.syncer.Unlock()
+
+	u, err := s.store.GetUserByID(r.Context(), authUser.ID)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "账号不存在或已失效")
+		return
+	}
+	if rejectDisabledMember(w, u, "重置订阅") {
+		return
+	}
+
 	newToken, err := auth.GenerateTokenHex(24)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成新订阅凭证失败")
@@ -180,6 +196,9 @@ func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMemberListDevices(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	if rejectDisabledMember(w, u, "管理设备") {
+		return
+	}
 	settings, err := s.store.GetSiteSettings(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取站点配置失败")
@@ -213,6 +232,9 @@ func (s *Server) handleMemberListDevices(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleMemberUnbindDevice(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	if rejectDisabledMember(w, u, "解绑设备") {
+		return
+	}
 	deviceID, err := parseIDParam(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "无效的设备 ID")
@@ -304,6 +326,9 @@ func (s *Server) handleMemberDownloads(w http.ResponseWriter, r *http.Request) {
 
 // handleDownloadFile serves locally hosted installers to authenticated users.
 func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
+	if rejectDisabledMember(w, currentUser(r), "下载安装包") {
+		return
+	}
 	id, err := parseIDParam(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "无效的下载 ID")
@@ -324,17 +349,17 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "外链地址为空")
 			return
 		}
+		if err := validateExternalDownloadURL(item.ExternalURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		http.Redirect(w, r, item.ExternalURL, http.StatusFound)
 		return
 	}
 
-	safePath, err := s.resolveSafeDownloadPath(item.StoredName)
+	safePath, err := s.resolveSafeDownloadPathForRead(item.StoredName)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "本地文件不可用")
-		return
-	}
-	if _, err := os.Stat(safePath); err != nil {
-		writeError(w, http.StatusNotFound, "本地文件不存在")
 		return
 	}
 
@@ -357,14 +382,19 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) resolveSafeDownloadPath(storedName string) (string, error) {
 	storedName = strings.TrimSpace(storedName)
-	if storedName == "" || strings.Contains(storedName, "/") || strings.Contains(storedName, `\`) || strings.Contains(storedName, "..") {
+	if storedName == "" || storedName == "." || storedName == ".." ||
+		strings.Contains(storedName, "/") || strings.Contains(storedName, `\`) ||
+		strings.Contains(storedName, "..") || strings.ContainsRune(storedName, 0) {
+		return "", errors.New("unsafe stored filename")
+	}
+	if filepath.Base(storedName) != storedName {
 		return "", errors.New("unsafe stored filename")
 	}
 	baseDir, err := filepath.Abs(s.cfg.DownloadsDir)
 	if err != nil {
 		return "", err
 	}
-	target := filepath.Join(baseDir, filepath.Base(storedName))
+	target := filepath.Join(baseDir, storedName)
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return "", err
@@ -373,4 +403,35 @@ func (s *Server) resolveSafeDownloadPath(storedName string) (string, error) {
 		return "", errors.New("path traversal detected")
 	}
 	return absTarget, nil
+}
+
+// resolveSafeDownloadPathForRead verifies the target exists as a regular non-symlink file
+// whose resolved real path stays strictly within the resolved downloads directory.
+func (s *Server) resolveSafeDownloadPathForRead(storedName string) (string, error) {
+	absTarget, err := s.resolveSafeDownloadPath(storedName)
+	if err != nil {
+		return "", err
+	}
+	linfo, err := os.Lstat(absTarget)
+	if err != nil {
+		return "", err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("symlink download not allowed")
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", errors.New("not a regular file")
+	}
+	realBase, err := filepath.EvalSymlinks(s.cfg.DownloadsDir)
+	if err != nil {
+		return "", err
+	}
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(realTarget, realBase+string(os.PathSeparator)) {
+		return "", errors.New("symlink escape detected")
+	}
+	return realTarget, nil
 }

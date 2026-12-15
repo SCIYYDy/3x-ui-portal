@@ -68,8 +68,8 @@ func (s *Server) handleSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "用户名需为 3-32 位字母、数字或 ._- 且以字母数字开头")
 		return
 	}
-	if len(req.Password) < 6 {
-		writeError(w, http.StatusBadRequest, "密码长度至少 6 位")
+	if err := validatePassword(req.Password); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -84,7 +84,7 @@ func (s *Server) handleSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	admin, err := s.store.CreateUser(r.Context(), model.User{
+	admin, err := s.store.CreateFirstAdmin(r.Context(), model.User{
 		Username:     req.Username,
 		PasswordHash: hash,
 		Role:         model.RoleAdmin,
@@ -93,6 +93,10 @@ func (s *Server) handleSetupAdmin(w http.ResponseWriter, r *http.Request) {
 		ClientUUID:   uuid.NewString(),
 		XUIEmail:     req.Username,
 	})
+	if errors.Is(err, store.ErrAdminExists) {
+		writeError(w, http.StatusForbidden, "管理员已初始化，无法重复设置")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, "创建管理员失败")
 		return
@@ -121,7 +125,7 @@ func (s *Server) handleSetupAdmin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.loginLimiter.Allow(ip) {
+	if !s.loginLimiter.AllowAt(ip, s.nowFunc()) {
 		writeError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
 		return
 	}
@@ -160,7 +164,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.regLimiter.Allow(ip) {
+	if !s.regLimiter.AllowAt(ip, s.nowFunc()) {
 		writeError(w, http.StatusTooManyRequests, "注册请求过于频繁，请稍后再试")
 		return
 	}
@@ -184,8 +188,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "用户名需为 3-32 位字母、数字或 ._- 且以字母数字开头")
 		return
 	}
-	if len(req.Password) < 6 {
-		writeError(w, http.StatusBadRequest, "密码长度至少 6 位")
+	if err := validatePassword(req.Password); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -259,6 +263,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	if rejectDisabledMember(w, u, "修改密码") {
+		return
+	}
 	var req struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -271,8 +278,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "原密码不正确")
 		return
 	}
-	if len(req.NewPassword) < 6 {
-		writeError(w, http.StatusBadRequest, "新密码长度至少 6 位")
+	if err := validatePassword(req.NewPassword); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	hash, err := auth.HashPassword(req.NewPassword)

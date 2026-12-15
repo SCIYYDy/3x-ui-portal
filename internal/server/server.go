@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -40,8 +41,9 @@ type Server struct {
 	logger       *slog.Logger
 	loginLimiter *auth.RateLimiter
 	regLimiter   *auth.RateLimiter
-	router       chi.Router
-	nowFunc      func() time.Time
+	router         chi.Router
+	nowFunc        func() time.Time
+	maxUploadBytes int64
 }
 
 func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.Syncer, pr *probe.Prober, logger *slog.Logger) *Server {
@@ -60,9 +62,10 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 		prober:       pr,
 		traffic:      tc,
 		logger:       logger,
-		loginLimiter: auth.NewRateLimiter(20, time.Minute),
-		regLimiter:   auth.NewRateLimiter(15, time.Minute),
-		nowFunc:      func() time.Time { return time.Now().UTC() },
+		loginLimiter:   auth.NewRateLimiter(20, time.Minute),
+		regLimiter:     auth.NewRateLimiter(15, time.Minute),
+		nowFunc:        func() time.Time { return time.Now().UTC() },
+		maxUploadBytes: 512 << 20,
 	}
 	s.setupRoutes()
 	return s
@@ -94,6 +97,13 @@ func (s *Server) TrafficCollector() *traffic.Collector {
 func (s *Server) SetRateLimits(loginLimit, regLimit int, window time.Duration) {
 	s.loginLimiter = auth.NewRateLimiter(loginLimit, window)
 	s.regLimiter = auth.NewRateLimiter(regLimit, window)
+}
+
+// SetMaxUploadBytes overrides the local installer upload size limit (primarily for tests).
+func (s *Server) SetMaxUploadBytes(n int64) {
+	if n > 0 {
+		s.maxUploadBytes = n
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -273,6 +283,40 @@ func currentUser(r *http.Request) model.User {
 		return u
 	}
 	return model.User{}
+}
+
+func rejectDisabledMember(w http.ResponseWriter, u model.User, action string) bool {
+	if u.Role != model.RoleAdmin && u.Status == model.UserStatusDisabled {
+		writeError(w, http.StatusForbidden, "账号已被停用，无法"+action)
+		return true
+	}
+	return false
+}
+
+func validatePassword(password string) error {
+	if len(password) < 6 {
+		return errors.New("密码长度至少 6 位")
+	}
+	if len(password) > 72 {
+		return errors.New("密码长度不能超过 72 字节")
+	}
+	if strings.TrimSpace(password) == "" {
+		return errors.New("密码不能全为空白字符")
+	}
+	return nil
+}
+
+func validateExternalDownloadURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return errors.New("外部下载链接格式无效")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return nil
+	default:
+		return errors.New("外部下载链接仅支持 http 或 https 协议")
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

@@ -49,12 +49,12 @@ var ErrInvalidTrafficRate = errors.New("流量倍率必须在 1.0 至 20.0 之�
 // ParseTrafficRateX10 validates that rate is within [1.0, 20.0] with at most 1 decimal place,
 // returning its fixed-point integer representation (10..200).
 func ParseTrafficRateX10(rate float64) (int, error) {
-	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 1.0 || rate > 20.0 {
 		return 0, ErrInvalidTrafficRate
 	}
 	scaled := rate * 10
 	rounded := math.Round(scaled)
-	if math.Abs(scaled-rounded) > 1e-6 {
+	if math.Abs(scaled-rounded) > 1e-9 {
 		return 0, ErrInvalidTrafficRate
 	}
 	rateX10 := int(rounded)
@@ -62,6 +62,66 @@ func ParseTrafficRateX10(rate float64) (int, error) {
 		return 0, ErrInvalidTrafficRate
 	}
 	return rateX10, nil
+}
+
+// SaturatingAddInt64 adds two non-negative int64 values without overflowing math.MaxInt64.
+func SaturatingAddInt64(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// ScaleTrafficBytes multiplies a raw byte delta by rateX10/10 with half-up rounding
+// without intermediate int64 overflow, saturating at math.MaxInt64.
+func ScaleTrafficBytes(delta int64, rateX10 int) int64 {
+	if delta <= 0 {
+		return 0
+	}
+	if rateX10 < MinTrafficRateX10 {
+		rateX10 = DefaultTrafficRateX10
+	}
+	if rateX10 > MaxTrafficRateX10 {
+		rateX10 = MaxTrafficRateX10
+	}
+	r := int64(rateX10)
+	q := delta / 10
+	rem := delta % 10
+	if q > math.MaxInt64/r {
+		return math.MaxInt64
+	}
+	base := q * r
+	extra := (rem*r + 5) / 10
+	if base > math.MaxInt64-extra {
+		return math.MaxInt64
+	}
+	return base + extra
+}
+
+// IsValidUserStatus reports whether status is one of the known user lifecycle states.
+func IsValidUserStatus(status string) bool {
+	switch status {
+	case UserStatusActive, UserStatusDisabled, UserStatusExpired, UserStatusTrafficExceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidResetCycle reports whether cycle is a supported traffic reset cycle.
+func IsValidResetCycle(cycle string) bool {
+	switch cycle {
+	case ResetCycleMonthly, ResetCycleEvery30d, ResetCycleNone:
+		return true
+	default:
+		return false
+	}
 }
 
 // TrafficRateFromX10 converts a fixed-point x10 integer (10..200) to float64 (1.0..20.0).
@@ -132,10 +192,15 @@ type Plan struct {
 }
 
 func (p Plan) TrafficLimitBytes() int64 {
-	if p.TrafficLimitGB <= 0 {
+	if p.TrafficLimitGB <= 0 || math.IsNaN(p.TrafficLimitGB) || math.IsInf(p.TrafficLimitGB, 0) {
 		return 0
 	}
-	return int64(p.TrafficLimitGB * 1024 * 1024 * 1024)
+	const bytesPerGiB = float64(1024 * 1024 * 1024)
+	bytes := p.TrafficLimitGB * bytesPerGiB
+	if bytes >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(bytes)
 }
 
 func (p Plan) TrafficRateX10() int {

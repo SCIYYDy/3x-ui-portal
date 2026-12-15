@@ -18,6 +18,54 @@ func (s *Store) CountAdmins(ctx context.Context) (int, error) {
 }
 
 func (s *Store) CreateUser(ctx context.Context, u model.User) (model.User, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.User{}, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	id, err := insertUserTx(ctx, tx, u)
+	if err != nil {
+		return model.User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.User{}, err
+	}
+	return s.GetUserByID(ctx, id)
+}
+
+// CreateFirstAdmin atomically checks that no admin account exists yet and creates the initial admin.
+func (s *Store) CreateFirstAdmin(ctx context.Context, u model.User) (model.User, error) {
+	u.Role = model.RoleAdmin
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.User{}, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var cnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role = ?`, model.RoleAdmin).Scan(&cnt); err != nil {
+		return model.User{}, err
+	}
+	if cnt > 0 {
+		return model.User{}, ErrAdminExists
+	}
+
+	id, err := insertUserTx(ctx, tx, u)
+	if err != nil {
+		return model.User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.User{}, err
+	}
+	return s.GetUserByID(ctx, id)
+}
+
+func insertUserTx(ctx context.Context, tx *sql.Tx, u model.User) (int64, error) {
 	now := time.Now().UTC()
 	u.Username = strings.TrimSpace(u.Username)
 	if u.Role == "" {
@@ -29,12 +77,21 @@ func (s *Store) CreateUser(ctx context.Context, u model.User) (model.User, error
 	if u.XUIEmail == "" {
 		u.XUIEmail = u.Username
 	}
+
+	var dupCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE LOWER(username) = LOWER(?)`, u.Username).Scan(&dupCount); err != nil {
+		return 0, err
+	}
+	if dupCount > 0 {
+		return 0, ErrUsernameExists
+	}
+
 	devJSON, _ := json.Marshal(u.Devices)
 	if len(devJSON) == 0 || string(devJSON) == "null" {
 		devJSON = []byte("[]")
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO users(
 			username, password_hash, role, status, plan_id, sub_token, client_uuid, xui_email,
 			traffic_limit_bytes, traffic_used_bytes, traffic_up_bytes, traffic_down_bytes,
@@ -50,15 +107,11 @@ func (s *Store) CreateUser(ctx context.Context, u model.User) (model.User, error
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return model.User{}, ErrUsernameExists
+			return 0, ErrUsernameExists
 		}
-		return model.User{}, err
+		return 0, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return model.User{}, err
-	}
-	return s.GetUserByID(ctx, id)
+	return res.LastInsertId()
 }
 
 type RegisterMemberParams struct {
@@ -112,6 +165,15 @@ func (s *Store) RegisterMemberWithInvite(ctx context.Context, params RegisterMem
 	}
 	if inv.MaxUses > 0 && inv.UsedCount >= inv.MaxUses {
 		return model.User{}, model.Plan{}, 0, ErrInviteExhausted
+	}
+
+	// Enforce case-insensitive username uniqueness before consuming invite usage
+	var dupCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE LOWER(username) = LOWER(?)`, username).Scan(&dupCount); err != nil {
+		return model.User{}, model.Plan{}, 0, err
+	}
+	if dupCount > 0 {
+		return model.User{}, model.Plan{}, 0, ErrUsernameExists
 	}
 
 	// Guarded atomic increment
@@ -292,7 +354,19 @@ func (s *Store) UpdateUserTraffic(ctx context.Context, userID int64, up, down in
 }
 
 func (s *Store) UpdateUserTrafficWithRaw(ctx context.Context, userID int64, billedUp, billedDown, rawUp, rawDown int64) error {
-	total := billedUp + billedDown
+	if billedUp < 0 {
+		billedUp = 0
+	}
+	if billedDown < 0 {
+		billedDown = 0
+	}
+	if rawUp < 0 {
+		rawUp = 0
+	}
+	if rawDown < 0 {
+		rawDown = 0
+	}
+	total := model.SaturatingAddInt64(billedUp, billedDown)
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE users
 		SET traffic_up_bytes = ?, traffic_down_bytes = ?, traffic_used_bytes = ?,
@@ -342,6 +416,42 @@ func (s *Store) UpdateUserAdminFieldsWithRawBaseline(ctx context.Context, u mode
 		WHERE id = ?
 	`, u.Status, u.PlanID, u.TrafficLimitBytes, u.DeviceLimit, formatTimePtr(u.ExpiresAt), formatTimePtr(u.NextResetAt),
 		rawUp, rawDown, formatTime(time.Now()), u.ID)
+	if err != nil {
+		return model.User{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return model.User{}, ErrNotFound
+	}
+	return s.GetUserByID(ctx, u.ID)
+}
+
+// UpdateUserAdminFieldsWithTrafficAndRawBaseline atomically persists admin-editable fields,
+// settled billed traffic counters, and the fresh raw 3x-ui traffic baseline in a single UPDATE.
+func (s *Store) UpdateUserAdminFieldsWithTrafficAndRawBaseline(ctx context.Context, u model.User, rawUp, rawDown int64) (model.User, error) {
+	billedUp := u.TrafficUpBytes
+	if billedUp < 0 {
+		billedUp = 0
+	}
+	billedDown := u.TrafficDownBytes
+	if billedDown < 0 {
+		billedDown = 0
+	}
+	totalUsed := model.SaturatingAddInt64(billedUp, billedDown)
+	if rawUp < 0 {
+		rawUp = 0
+	}
+	if rawDown < 0 {
+		rawDown = 0
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE users
+		SET status = ?, plan_id = ?, traffic_limit_bytes = ?, device_limit = ?, expires_at = ?, next_reset_at = ?,
+		    traffic_up_bytes = ?, traffic_down_bytes = ?, traffic_used_bytes = ?,
+		    raw_traffic_up_bytes = ?, raw_traffic_down_bytes = ?, updated_at = ?
+		WHERE id = ?
+	`, u.Status, u.PlanID, u.TrafficLimitBytes, u.DeviceLimit, formatTimePtr(u.ExpiresAt), formatTimePtr(u.NextResetAt),
+		billedUp, billedDown, totalUsed, rawUp, rawDown, formatTime(time.Now()), u.ID)
 	if err != nil {
 		return model.User{}, err
 	}

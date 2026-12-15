@@ -16,6 +16,7 @@ import (
 var (
 	ErrNotFound               = errors.New("record not found")
 	ErrConflict               = errors.New("record already exists")
+	ErrAdminExists            = errors.New("admin already initialized")
 	ErrInviteInvalid          = errors.New("invite code not found")
 	ErrInviteRevoked          = errors.New("invite code revoked")
 	ErrInviteExpired          = errors.New("invite code expired")
@@ -358,15 +359,17 @@ func (s *Store) backfillLegacyRawTrafficOnce(ctx context.Context) error {
 	return tx.Commit()
 }
 
+const timeFormatUTC = "2006-01-02T15:04:05.000000000Z"
+
 func formatTimePtr(t *time.Time) any {
 	if t == nil {
 		return nil
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format(timeFormatUTC)
 }
 
 func formatTime(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format(timeFormatUTC)
 }
 
 func parseTime(raw string) time.Time {
