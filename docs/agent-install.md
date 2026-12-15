@@ -386,7 +386,7 @@ systemctl status 3x-ui-portal --no-pager
 
 ---
 
-## Complete Environment Variables Reference (All 20 Variables)
+## Complete Environment Variables Reference (All 23 Variables)
 
 Exact match with [`internal/config/config.go`](../internal/config/config.go):
 
@@ -403,6 +403,9 @@ Exact match with [`internal/config/config.go`](../internal/config/config.go):
 | `PORTAL_TRUST_PROXY` | `true` | Trusts `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` |
 | `PORTAL_SYNC_INTERVAL` | `60` | Multi-inbound traffic sync interval in seconds (min `5`) |
 | `PORTAL_PROBE_INTERVAL` | `120` | Single-node TCP/TLS probe interval in seconds (min `10`) |
+| `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | Host NIC traffic monitor sampling interval in seconds (default `300`, min `30`) |
+| `PORTAL_ACCESS_LOG_PATH` | *(empty)* | Optional read-only Nginx/Caddy access log path for reverse-proxy source IP attribution |
+| `PORTAL_CONNTRACK_MODE` | `auto` | Linux `nf_conntrack` connection-destroy accounting mode (`auto` \| `off`) |
 | `PORTAL_ADMIN_USER` | *(leave blank)* | Leave blank to use `/setup` web wizard |
 | `PORTAL_ADMIN_PASS` | *(leave blank)* | Leave blank to use `/setup` web wizard |
 | `PORTAL_XUI_BASE_URL` | `<XUI_PANEL_URL>` | Supports sub-paths, e.g. `http://3x-ui:2053/panel-path` |

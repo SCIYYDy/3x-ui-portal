@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
@@ -43,9 +44,13 @@ func DefaultSiteSettings() model.SiteSettings {
 		Announcement:          "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
 		SubTitle:              "团队节点订阅",
 		SubUpdateInterval:     24,
-		HWIDEnforceMode:       model.HWIDModeTrack,
-		SelfUnbindWeeklyLimit: 2,
-		ProbeIntervalSeconds:  120,
+		HWIDEnforceMode:              model.HWIDModeTrack,
+		SelfUnbindWeeklyLimit:        2,
+		ProbeIntervalSeconds:         120,
+		TrafficSampleIntervalSeconds: 300,
+		TrafficNICFactor:             2.0,
+		TrafficAlertRatioPercent:     30,
+		TrafficAlertMinMB:            1024,
 		XUI: model.XUIConfig{
 			AuthMode:   model.XUIAuthSession,
 			APIVersion: model.XUIAPIVersionAuto,
@@ -76,6 +81,29 @@ func normalizeSiteSettings(cfg *model.SiteSettings) {
 		cfg.ProbeIntervalSeconds = 120
 	} else if cfg.ProbeIntervalSeconds < 10 {
 		cfg.ProbeIntervalSeconds = 10
+	}
+	if cfg.TrafficSampleIntervalSeconds <= 0 {
+		cfg.TrafficSampleIntervalSeconds = 300
+	} else if cfg.TrafficSampleIntervalSeconds < 30 {
+		cfg.TrafficSampleIntervalSeconds = 30
+	}
+	if cfg.TrafficNICFactor <= 0 || math.IsNaN(cfg.TrafficNICFactor) || math.IsInf(cfg.TrafficNICFactor, 0) {
+		cfg.TrafficNICFactor = 2.0
+	} else {
+		if cfg.TrafficNICFactor < 1.0 {
+			cfg.TrafficNICFactor = 1.0
+		} else if cfg.TrafficNICFactor > 4.0 {
+			cfg.TrafficNICFactor = 4.0
+		}
+		cfg.TrafficNICFactor = math.Round(cfg.TrafficNICFactor*100) / 100
+	}
+	if cfg.TrafficAlertRatioPercent <= 0 {
+		cfg.TrafficAlertRatioPercent = 30
+	} else if cfg.TrafficAlertRatioPercent > 100 {
+		cfg.TrafficAlertRatioPercent = 100
+	}
+	if cfg.TrafficAlertMinMB < 0 {
+		cfg.TrafficAlertMinMB = 0
 	}
 	if cfg.XUI.AuthMode == "" {
 		cfg.XUI.AuthMode = model.XUIAuthSession

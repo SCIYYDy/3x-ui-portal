@@ -176,26 +176,41 @@ router.beforeEach(async (to) => {
   return true
 })
 
+let lastSessionExpiredAt = 0
+let redirectingToLogin = false
+
 setUnauthorizedHandler((url) => {
   if (!authState.initialized && url.startsWith('/api/auth/me')) {
     authState.user = null
     return false
   }
+  const now = Date.now()
   const hadSession = authState.user !== null
+  const withinExpiryBurst = lastSessionExpiredAt > 0 && now - lastSessionExpiredAt < 2500
+  const isSessionExpired = hadSession || withinExpiryBurst
+
   authState.user = null
   const currentPath = router.currentRoute.value.path
   const isPublicPage = currentPath === '/login' || currentPath === '/register' || currentPath === '/setup'
+
   if (hadSession) {
+    lastSessionExpiredAt = now
     showToast('登录已过期，请重新登录', 'error')
   }
-  if (!isPublicPage) {
+
+  if (!isPublicPage && !redirectingToLogin) {
+    redirectingToLogin = true
     const redirect = router.currentRoute.value.fullPath
-    void router.replace({
-      path: '/login',
-      query: redirect && redirect !== '/login' ? { redirect } : undefined,
-    })
+    void router
+      .replace({
+        path: '/login',
+        query: redirect && redirect !== '/login' ? { redirect } : undefined,
+      })
+      .finally(() => {
+        redirectingToLogin = false
+      })
   }
-  return hadSession
+  return isSessionExpired
 })
 
 export default router

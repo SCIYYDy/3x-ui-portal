@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
+	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 	"github.com/SCIYYDy/3x-ui-portal/internal/webui"
 )
 
@@ -35,11 +37,13 @@ type Server struct {
 	auth         *auth.Manager
 	syncer       *syncer.Syncer
 	prober       *probe.Prober
+	traffic      *traffic.Collector
 	logger       *slog.Logger
 	loginLimiter *auth.RateLimiter
 	regLimiter   *auth.RateLimiter
-	router       chi.Router
-	nowFunc      func() time.Time
+	router         chi.Router
+	nowFunc        func() time.Time
+	maxUploadBytes int64
 }
 
 func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.Syncer, pr *probe.Prober, logger *slog.Logger) *Server {
@@ -49,16 +53,19 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 	if pr == nil {
 		pr = probe.New(st, cfg.ProbeInterval, logger)
 	}
+	tc := traffic.New(st, cfg, logger)
 	s := &Server{
 		cfg:          cfg,
 		store:        st,
 		auth:         authMgr,
 		syncer:       sy,
 		prober:       pr,
+		traffic:      tc,
 		logger:       logger,
-		loginLimiter: auth.NewRateLimiter(20, time.Minute),
-		regLimiter:   auth.NewRateLimiter(15, time.Minute),
-		nowFunc:      func() time.Time { return time.Now().UTC() },
+		loginLimiter:   auth.NewRateLimiter(20, time.Minute),
+		regLimiter:     auth.NewRateLimiter(15, time.Minute),
+		nowFunc:        func() time.Time { return time.Now().UTC() },
+		maxUploadBytes: 512 << 20,
 	}
 	s.setupRoutes()
 	return s
@@ -68,13 +75,35 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 func (s *Server) SetNowFunc(fn func() time.Time) {
 	if fn != nil {
 		s.nowFunc = fn
+		if s.traffic != nil {
+			s.traffic.SetNowFunc(fn)
+		}
 	}
+}
+
+// SetTrafficCollector replaces the server's traffic collector (e.g. shared with background Run loop).
+func (s *Server) SetTrafficCollector(tc *traffic.Collector) {
+	if tc != nil {
+		s.traffic = tc
+	}
+}
+
+// TrafficCollector returns the active traffic collector attached to this server.
+func (s *Server) TrafficCollector() *traffic.Collector {
+	return s.traffic
 }
 
 // SetRateLimits allows tests to customize rate limit thresholds.
 func (s *Server) SetRateLimits(loginLimit, regLimit int, window time.Duration) {
 	s.loginLimiter = auth.NewRateLimiter(loginLimit, window)
 	s.regLimiter = auth.NewRateLimiter(regLimit, window)
+}
+
+// SetMaxUploadBytes overrides the local installer upload size limit (primarily for tests).
+func (s *Server) SetMaxUploadBytes(n int64) {
+	if n > 0 {
+		s.maxUploadBytes = n
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +114,7 @@ func (s *Server) setupRoutes() {
 	r := chi.NewRouter()
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	r.Use(s.trafficMetricsMiddleware)
 	r.Use(middleware.Compress(5))
 
 	// Health & Subscription (unauthenticated)
@@ -133,6 +163,9 @@ func (s *Server) setupRoutes() {
 			adm.Post("/sync", s.handleAdminTriggerSync)
 			adm.Get("/nodes/status", s.handleAdminNodesStatus)
 			adm.Post("/nodes/probe", s.handleAdminTriggerProbe)
+			adm.Get("/traffic/summary", s.handleAdminTrafficSummary)
+			adm.Get("/traffic/non-node/top", s.handleAdminTrafficNonNodeTop)
+			adm.Post("/traffic/sample", s.handleAdminTrafficSample)
 
 			adm.Get("/plans", s.handleAdminListPlans)
 			adm.Post("/plans", s.handleAdminCreatePlan)
@@ -228,6 +261,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "账号不存在或已失效")
 			return
 		}
+		setTrafficActor(r.Context(), u.Username)
 		ctx := context.WithValue(r.Context(), ctxKeyUser, u)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -249,6 +283,40 @@ func currentUser(r *http.Request) model.User {
 		return u
 	}
 	return model.User{}
+}
+
+func rejectDisabledMember(w http.ResponseWriter, u model.User, action string) bool {
+	if u.Role != model.RoleAdmin && u.Status == model.UserStatusDisabled {
+		writeError(w, http.StatusForbidden, "账号已被停用，无法"+action)
+		return true
+	}
+	return false
+}
+
+func validatePassword(password string) error {
+	if len(password) < 6 {
+		return errors.New("密码长度至少 6 位")
+	}
+	if len(password) > 72 {
+		return errors.New("密码长度不能超过 72 字节")
+	}
+	if strings.TrimSpace(password) == "" {
+		return errors.New("密码不能全为空白字符")
+	}
+	return nil
+}
+
+func validateExternalDownloadURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return errors.New("外部下载链接格式无效")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return nil
+	default:
+		return errors.New("外部下载链接仅支持 http 或 https 协议")
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -189,6 +191,7 @@ func NewClient(cfg model.XUIConfig) (*Client, error) {
 		return nil, err
 	}
 	transport := &http.Transport{
+		IdleConnTimeout: 30 * time.Second,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // user-configured for self-signed panel certs
 		},
@@ -305,6 +308,11 @@ func isRouteNotFound(err error) bool {
 	return false
 }
 
+// IsRouteNotFound reports whether err represents an HTTP 404 or 405 from 3x-ui.
+func IsRouteNotFound(err error) bool {
+	return isRouteNotFound(err)
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (apiEnvelope, error) {
 	if err := c.ensureAuth(ctx); err != nil {
 		return apiEnvelope{}, err
@@ -368,7 +376,9 @@ func (c *Client) doJSONOnce(ctx context.Context, method, path string, payload an
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		// Some panels return HTML login page with 200 OK when session expired.
-		if strings.Contains(strings.ToLower(string(raw)), "<html") {
+		lowerBody := strings.ToLower(string(raw))
+		contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(lowerBody, "<html") || strings.Contains(lowerBody, "<!doctype html") || strings.Contains(contentType, "text/html") {
 			return apiEnvelope{}, true, fmt.Errorf("%w: received HTML instead of JSON", ErrAuthFailed)
 		}
 		return apiEnvelope{}, false, fmt.Errorf("decode 3x-ui response: %w", err)
@@ -849,4 +859,139 @@ func (c *Client) ResetClientTraffic(ctx context.Context, inboundID int, email st
 		return fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
 	}
 	return nil
+}
+
+// NetTraffic holds cumulative host NIC counters reported by 3x-ui /panel/api/server/status.
+type NetTraffic struct {
+	Sent int64 `json:"sent"`
+	Recv int64 `json:"recv"`
+}
+
+// NetIO holds instantaneous host NIC rates reported by 3x-ui /panel/api/server/status.
+type NetIO struct {
+	Up   int64 `json:"up"`
+	Down int64 `json:"down"`
+}
+
+// ServerStatus represents host status metrics returned by GET /panel/api/server/status.
+type ServerStatus struct {
+	NetTraffic    NetTraffic `json:"netTraffic"`
+	NetIO         NetIO      `json:"netIO"`
+	Uptime        int64      `json:"uptime"`
+	HasNetTraffic bool       `json:"-"`
+}
+
+func (s *ServerStatus) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		NetTraffic json.RawMessage `json:"netTraffic"`
+		NetIO      json.RawMessage `json:"netIO"`
+		Uptime     json.RawMessage `json:"uptime"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	if v, ok := parseFlexInt64(raw.Uptime); ok {
+		s.Uptime = v
+	}
+
+	if trimmed := bytes.TrimSpace(raw.NetTraffic); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var nt struct {
+			Sent json.RawMessage `json:"sent"`
+			Recv json.RawMessage `json:"recv"`
+		}
+		if err := json.Unmarshal(trimmed, &nt); err == nil {
+			sent, hasSent := parseFlexInt64(nt.Sent)
+			recv, hasRecv := parseFlexInt64(nt.Recv)
+			if hasSent {
+				s.NetTraffic.Sent = sent
+			}
+			if hasRecv {
+				s.NetTraffic.Recv = recv
+			}
+			s.HasNetTraffic = hasSent || hasRecv
+		}
+	}
+
+	if trimmed := bytes.TrimSpace(raw.NetIO); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var nio struct {
+			Up   json.RawMessage `json:"up"`
+			Down json.RawMessage `json:"down"`
+		}
+		if err := json.Unmarshal(trimmed, &nio); err == nil {
+			if up, ok := parseFlexInt64(nio.Up); ok {
+				s.NetIO.Up = up
+			}
+			if down, ok := parseFlexInt64(nio.Down); ok {
+				s.NetIO.Down = down
+			}
+		}
+	}
+	return nil
+}
+
+const maxSafeFloat64Int64 = float64(1 << 63) // 9223372036854775808.0; anything >= overflows int64
+
+func parseFlexInt64(raw json.RawMessage) (int64, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false
+	}
+	var i int64
+	if err := json.Unmarshal(trimmed, &i); err == nil {
+		if i < 0 {
+			i = 0
+		}
+		return i, true
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f >= maxSafeFloat64Int64 {
+			return 0, false
+		}
+		if f < 0 {
+			f = 0
+		}
+		return int64(math.Round(f)), true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, false
+		}
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if i < 0 {
+				i = 0
+			}
+			return i, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f < maxSafeFloat64Int64 {
+			if f < 0 {
+				f = 0
+			}
+			return int64(math.Round(f)), true
+		}
+	}
+	return 0, false
+}
+
+// GetServerStatus queries GET /panel/api/server/status for host-level NIC counters.
+func (c *Client) GetServerStatus(ctx context.Context) (*ServerStatus, error) {
+	env, err := c.doJSON(ctx, http.MethodGet, "/panel/api/server/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
+	}
+	trimmed := bytes.TrimSpace(env.Obj)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return &ServerStatus{}, nil
+	}
+	var st ServerStatus
+	if err := json.Unmarshal(trimmed, &st); err != nil {
+		return nil, fmt.Errorf("parse server status: %w", err)
+	}
+	return &st, nil
 }

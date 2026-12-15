@@ -213,6 +213,9 @@ All runtime variables below match [`internal/config/config.go`](./internal/confi
 | `PORTAL_TRUST_PROXY` | `true` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Real-IP` headers |
 | `PORTAL_SYNC_INTERVAL` | `60` | Background multi-inbound traffic sync & quota check interval in seconds (min `5`) |
 | `PORTAL_PROBE_INTERVAL` | `120` | Single-node TCP/TLS probe interval in seconds (min `10`; also editable in Admin UI) |
+| `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | Host NIC traffic monitor sampling interval in seconds (default `300`, min `30`; also editable in Admin UI) |
+| `PORTAL_ACCESS_LOG_PATH` | *(empty)* | Optional read-only Nginx/Caddy access log path for reverse-proxy source IP attribution |
+| `PORTAL_CONNTRACK_MODE` | `auto` | Linux `nf_conntrack` destroy-event accounting mode: `auto` (auto-detect & graceful fallback) \| `off` |
 | `PORTAL_ADMIN_USER` | *(empty)* | Optional first-startup admin username; leave blank to use `/setup` |
 | `PORTAL_ADMIN_PASS` | *(empty)* | Optional first-startup admin password; leave blank to use `/setup` |
 | `PORTAL_XUI_BASE_URL` | *(empty)* | Optional initial `3x-ui` base URL (supports sub-paths like `/panel-path`) |

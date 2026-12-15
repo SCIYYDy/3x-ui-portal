@@ -18,6 +18,7 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null) {
 function isAuthPublicEndpoint(url: string): boolean {
   return (
     url.startsWith('/api/auth/login') ||
+    url.startsWith('/api/auth/logout') ||
     url.startsWith('/api/auth/register') ||
     url.startsWith('/api/setup')
   )
@@ -44,11 +45,16 @@ async function handleResponse<T>(res: Response, url: string): Promise<T> {
   return data as T
 }
 
-export async function apiGet<T>(url: string): Promise<T> {
+export interface ApiRequestOptions {
+  signal?: AbortSignal
+}
+
+export async function apiGet<T>(url: string, options?: ApiRequestOptions): Promise<T> {
   const res = await fetch(url, {
     method: 'GET',
     credentials: 'include',
     headers: { Accept: 'application/json' },
+    signal: options?.signal,
   })
   return handleResponse<T>(res, url)
 }

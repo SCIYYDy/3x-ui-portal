@@ -1005,6 +1005,26 @@ a:hover {
   margin-top: 3px;
 }
 
+.form-error {
+  font-size: 12px;
+  color: var(--danger);
+  margin-top: 4px;
+  line-height: 1.4;
+}
+
+.input.is-invalid,
+.select.is-invalid,
+.textarea.is-invalid {
+  border-color: var(--danger);
+}
+
+.input.is-invalid:focus,
+.select.is-invalid:focus,
+.textarea.is-invalid:focus {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-soft);
+}
+
 /* =========================================================
    Progress Bar
    ========================================================= */
@@ -1546,6 +1566,350 @@ a:hover {
   flex-direction: column;
   justify-content: space-between;
   gap: 10px;
+}
+
+/* =========================================================
+   Traffic Monitor Native SVG Charts & Attribution Modal
+   ========================================================= */
+.traffic-monitor-card {
+  margin-bottom: 12px;
+}
+
+.traffic-range-group {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-muted);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+
+.traffic-range-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-family: inherit;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, box-shadow 0.15s;
+  white-space: nowrap;
+}
+
+.traffic-range-btn:hover {
+  color: var(--text);
+}
+
+.traffic-range-btn.active {
+  background: var(--bg-card);
+  color: var(--accent);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.traffic-layer-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 7px 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.traffic-layer-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.traffic-charts-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 370px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.traffic-pie-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+
+.traffic-donut-wrap {
+  position: relative;
+  width: 196px;
+  height: 196px;
+  flex-shrink: 0;
+}
+
+.traffic-donut-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.traffic-donut-slice {
+  transition: stroke-width 0.15s ease, opacity 0.15s ease;
+}
+
+.traffic-donut-slice.is-clickable {
+  cursor: pointer;
+}
+
+.traffic-donut-slice.is-hovered {
+  opacity: 0.9;
+}
+
+.traffic-donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  text-align: center;
+  padding: 18px;
+}
+
+.traffic-donut-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.traffic-donut-total {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.25;
+  margin-top: 2px;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.traffic-donut-total.is-compact {
+  font-size: 15px;
+}
+
+.traffic-donut-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.traffic-legend-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.traffic-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.traffic-legend-row.is-clickable {
+  cursor: pointer;
+}
+
+.traffic-legend-row.is-clickable:hover {
+  border-color: var(--accent);
+}
+
+.traffic-legend-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.traffic-color-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.traffic-legend-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.traffic-sub-chips {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.traffic-sub-chip {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--surface-muted);
+}
+
+.traffic-bar-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  min-width: 0;
+}
+
+.traffic-bar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.traffic-bar-stage {
+  position: relative;
+  width: 100%;
+  min-height: 224px;
+}
+
+.traffic-bar-svg {
+  width: 100%;
+  height: 224px;
+  display: block;
+  overflow: visible;
+}
+
+.traffic-bar-empty {
+  position: absolute;
+  inset: 14px 12px 28px 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 12px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.traffic-bar-tooltip {
+  position: absolute;
+  top: 6px;
+  z-index: 20;
+  pointer-events: none;
+  box-sizing: border-box;
+  max-width: calc(100% - 8px);
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.traffic-tooltip-title {
+  font-weight: 600;
+  margin-bottom: 5px;
+  color: var(--text);
+}
+
+.traffic-tooltip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  line-height: 1.65;
+}
+
+.traffic-tooltip-hint {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.modal-box.traffic-modal-xl {
+  max-width: 960px;
+}
+
+.traffic-top-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.traffic-wrap-cell {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 780px) {
+  .traffic-top-table {
+    table-layout: auto;
+    min-width: 680px;
+  }
+}
+
+.traffic-share-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 96px;
+}
+
+.traffic-share-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+
+.traffic-share-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #fa8c16;
+}
+
+.traffic-share-fill.is-unmanaged {
+  background: #ff4d4f;
+}
+
+@media (max-width: 960px) {
+  .traffic-charts-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* =========================================================

@@ -21,6 +21,10 @@ export interface SiteSettings {
   hwid_enforce_mode: HWIDEnforceMode
   self_unbind_weekly_limit: number
   probe_interval_seconds: number
+  traffic_sample_interval_seconds: number
+  traffic_nic_factor: number
+  traffic_alert_ratio_percent: number
+  traffic_alert_min_mb: number
   xui: XUIConfig
 }
 
@@ -278,4 +282,109 @@ export interface AdminNodesStatusResponse {
   nodes: AdminNodeStatus[]
   last_probed_at: string | null
   interval_seconds: number
+}
+
+export type TrafficRangeKey = '24h' | '7d' | '30d' | '90d'
+
+export interface TrafficPieSummary {
+  node_managed_nic_bytes: number
+  node_unmanaged_nic_bytes: number
+  non_node_total_bytes: number
+  nic_total_bytes: number
+  node_managed_raw_bytes: number
+  node_unmanaged_raw_bytes: number
+  portal_download_bytes: number
+  portal_web_bytes: number
+  non_node_other_bytes: number
+  non_node_ratio: number
+  alert: boolean
+  alert_ratio_percent: number
+  alert_min_mb: number
+}
+
+export interface TrafficSeriesPoint {
+  ts: number
+  label: string
+  day_date?: string
+  nic_rx_bytes: number
+  nic_tx_bytes: number
+  nic_total_bytes: number
+  node_managed_raw_bytes: number
+  node_managed_nic_bytes: number
+  node_unmanaged_raw_bytes: number
+  node_unmanaged_nic_bytes: number
+  portal_download_bytes: number
+  portal_web_bytes: number
+  non_node_other_bytes: number
+  non_node_total_bytes: number
+  non_node_ratio: number
+  peak_non_node_hour_bytes?: number
+  sample_count: number
+}
+
+export interface TrafficCollectorStatus {
+  interval_seconds: number
+  nic_source: string
+  layers: string[]
+  conntrack_active: boolean
+  conntrack_status: string
+  access_log_active: boolean
+  access_log_path?: string
+  last_sample_at: string | null
+  baseline_ready: boolean
+}
+
+export interface TrafficSummaryResponse {
+  range: TrafficRangeKey
+  granularity: 'hour' | 'day'
+  nic_factor: number
+  pie: TrafficPieSummary
+  series: TrafficSeriesPoint[]
+  collector: TrafficCollectorStatus
+}
+
+export interface TrafficTopItem {
+  rank: number
+  category: string
+  categories?: string[]
+  item_key: string
+  source_ip: string
+  dst_port: number
+  proto: string
+  actor: string
+  target: string
+  rx_bytes: number
+  tx_bytes: number
+  total_bytes: number
+  conn_count: number
+  share_ratio: number
+  last_seen_at: string
+}
+
+export interface TrafficNonNodeTopResponse {
+  range: string
+  detail_clamped_7d: boolean
+  hour_ts: number
+  start_hour_ts: number
+  end_hour_ts: number
+  category: string
+  nic_total_bytes: number
+  non_node_total_bytes: number
+  portal_download_bytes: number
+  portal_web_bytes: number
+  non_node_other_bytes: number
+  attributed_bytes: number
+  attributed_ratio: number
+  unattributed_bytes: number
+  unmanaged_raw_bytes: number
+  unmanaged_nic_bytes: number
+  items: TrafficTopItem[]
+  collector: TrafficCollectorStatus
+}
+
+export interface TrafficManualSampleResponse {
+  throttled: boolean
+  cooldown_remaining_seconds?: number
+  message?: string
+  collector: TrafficCollectorStatus
 }

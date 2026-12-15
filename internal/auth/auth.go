@@ -128,11 +128,15 @@ func (m *Manager) Verify(tokenString string) (*Claims, error) {
 		return nil, ErrInvalidToken
 	}
 	parsed, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, ErrInvalidToken
 		}
 		return m.secret, nil
-	}, jwt.WithTimeFunc(m.now))
+	},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+		jwt.WithTimeFunc(m.now),
+	)
 	if err != nil || !parsed.Valid {
 		return nil, ErrInvalidToken
 	}
@@ -168,8 +172,10 @@ func (m *Manager) ClearSessionCookie(w http.ResponseWriter) {
 }
 
 func ReadTokenFromRequest(r *http.Request) string {
-	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
-		return c.Value
+	if c, err := r.Cookie(SessionCookieName); err == nil {
+		if v := strings.TrimSpace(c.Value); v != "" {
+			return v
+		}
 	}
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {

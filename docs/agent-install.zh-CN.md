@@ -386,7 +386,7 @@ systemctl status 3x-ui-portal --no-pager
 
 ---
 
-## 完整环境变量核对表（全部 20 项）
+## 完整环境变量核对表（全部 23 项）
 
 与 [`internal/config/config.go`](../internal/config/config.go) 源码 100% 一致：
 
@@ -403,6 +403,9 @@ systemctl status 3x-ui-portal --no-pager
 | `PORTAL_TRUST_PROXY` | `true` | 信任 `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` |
 | `PORTAL_SYNC_INTERVAL` | `60` | 多入站流量聚合与状态检查周期（秒，最低 `5`） |
 | `PORTAL_PROBE_INTERVAL` | `120` | 单机节点 TCP/TLS 实时探活周期（秒，最低 `10`） |
+| `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | 网卡流量监控采样周期（秒，默认 `300`，最低 `30`） |
+| `PORTAL_ACCESS_LOG_PATH` | *（空）* | 可选：Nginx / Caddy 访问日志只读路径（留空关闭，用于反代层来源 IP 溯源） |
+| `PORTAL_CONNTRACK_MODE` | `auto` | Linux 内核 `nf_conntrack` 连接销毁记账模式（`auto` \| `off`） |
 | `PORTAL_ADMIN_USER` | *（留空）* | 留空后通过 `/setup` 网页向导安全创建首个管理员 |
 | `PORTAL_ADMIN_PASS` | *（留空）* | 留空后通过 `/setup` 网页向导安全创建首个管理员 |
 | `PORTAL_XUI_BASE_URL` | `<XUI_PANEL_URL>` | 支持子路径地址，如 `http://3x-ui:2053/panel-path` |

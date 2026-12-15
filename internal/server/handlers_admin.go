@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -779,11 +780,24 @@ type adminPlanRequest struct {
 	InboundBindings []model.PlanInboundBinding `json:"inbound_bindings"`
 }
 
-func buildPlanFromRequest(req adminPlanRequest) (model.Plan, error) {
+func buildPlanFromRequest(req adminPlanRequest, existing *model.Plan) (model.Plan, error) {
 	if strings.TrimSpace(req.Name) == "" {
 		return model.Plan{}, errors.New("套餐名称不能为空")
 	}
+	if math.IsNaN(req.TrafficLimitGB) || math.IsInf(req.TrafficLimitGB, 0) || req.TrafficLimitGB < 0 {
+		return model.Plan{}, errors.New("流量配额不能为负数或非法数值")
+	}
+	if req.ValidDays < 0 {
+		return model.Plan{}, errors.New("有效天数不能为负数")
+	}
+	if req.DeviceLimit < 0 {
+		return model.Plan{}, errors.New("设备上限不能为负数")
+	}
+
 	rate := 1.0
+	if existing != nil && existing.TrafficRate > 0 {
+		rate = existing.TrafficRate
+	}
 	if req.TrafficRate != nil {
 		rateX10, err := model.ParseTrafficRateX10(*req.TrafficRate)
 		if err != nil {
@@ -791,6 +805,20 @@ func buildPlanFromRequest(req adminPlanRequest) (model.Plan, error) {
 		}
 		rate = model.TrafficRateFromX10(rateX10)
 	}
+
+	resetCycle := strings.TrimSpace(req.ResetCycle)
+	if resetCycle == "" && existing != nil {
+		resetCycle = existing.ResetCycle
+	}
+	if resetCycle != "" && !model.IsValidResetCycle(resetCycle) {
+		return model.Plan{}, errors.New("无效的流量重置周期")
+	}
+
+	bindings := req.InboundBindings
+	if bindings == nil && existing != nil {
+		bindings = existing.InboundBindings
+	}
+
 	return model.Plan{
 		Name:            req.Name,
 		Description:     req.Description,
@@ -798,8 +826,8 @@ func buildPlanFromRequest(req adminPlanRequest) (model.Plan, error) {
 		TrafficRate:     rate,
 		ValidDays:       req.ValidDays,
 		DeviceLimit:     req.DeviceLimit,
-		ResetCycle:      req.ResetCycle,
-		InboundBindings: req.InboundBindings,
+		ResetCycle:      resetCycle,
+		InboundBindings: bindings,
 	}, nil
 }
 
@@ -809,7 +837,7 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	p, err := buildPlanFromRequest(req)
+	p, err := buildPlanFromRequest(req, nil)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -836,12 +864,21 @@ func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的套餐 ID")
 		return
 	}
+	existing, err := s.store.GetPlan(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "套餐不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取套餐失败")
+		return
+	}
 	var req adminPlanRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	p, err := buildPlanFromRequest(req)
+	p, err := buildPlanFromRequest(req, &existing)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1039,15 +1076,6 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的用户 ID")
 		return
 	}
-	existing, err := s.store.GetUserByID(r.Context(), id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "用户不存在")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "查询用户失败")
-		return
-	}
 
 	var req struct {
 		Status            *string    `json:"status"`
@@ -1063,6 +1091,27 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.Status != nil && *req.Status != "" && !model.IsValidUserStatus(*req.Status) {
+		writeError(w, http.StatusBadRequest, "无效的用户状态")
+		return
+	}
+	if req.TrafficLimitGB != nil && (math.IsNaN(*req.TrafficLimitGB) || math.IsInf(*req.TrafficLimitGB, 0)) {
+		writeError(w, http.StatusBadRequest, "无效的流量配额")
+		return
+	}
+
+	s.syncer.Lock()
+	defer s.syncer.Unlock()
+
+	existing, err := s.store.GetUserByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "用户不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询用户失败")
 		return
 	}
 
@@ -1136,7 +1185,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if *req.TrafficLimitGB <= 0 {
 			updated.TrafficLimitBytes = 0
 		} else {
-			updated.TrafficLimitBytes = int64(*req.TrafficLimitGB * 1024 * 1024 * 1024)
+			updated.TrafficLimitBytes = model.Plan{TrafficLimitGB: *req.TrafficLimitGB}.TrafficLimitBytes()
 		}
 	}
 	if req.DeviceLimit != nil {
@@ -1158,6 +1207,22 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		t := base.Add(time.Duration(req.ExtendDays) * 24 * time.Hour)
 		updated.ExpiresAt = &t
+	}
+
+	// Settle any unsynced raw traffic incurred under oldPlan before mutating 3x-ui inbounds
+	// so switching plans never loses unsynced traffic or bills it at the wrong plan's multiplier.
+	if planChanged && oldPlan != nil {
+		settledUp, settledDown, settled, settleErr := s.syncer.SettleUserTrafficBeforePlanChange(r.Context(), existing, oldPlan)
+		if settleErr != nil {
+			s.logger.Warn("settle unsynced traffic before plan switch failed", "user", updated.Username, "error", settleErr)
+			writeError(w, http.StatusBadGateway, "同步到 3x-ui 失败: "+settleErr.Error())
+			return
+		}
+		if settled {
+			updated.TrafficUpBytes = settledUp
+			updated.TrafficDownBytes = settledDown
+			updated.TrafficUsedBytes = model.SaturatingAddInt64(settledUp, settledDown)
+		}
 	}
 
 	// Reconcile quota/expiry-driven status unless the account is manually disabled.
@@ -1199,7 +1264,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	var saved model.User
 	if planChanged && syncRes.XUIConfigured {
-		saved, err = s.store.UpdateUserAdminFieldsWithRawBaseline(r.Context(), updated, syncRes.RawTrafficUp, syncRes.RawTrafficDown)
+		saved, err = s.store.UpdateUserAdminFieldsWithTrafficAndRawBaseline(r.Context(), updated, syncRes.RawTrafficUp, syncRes.RawTrafficDown)
 	} else {
 		saved, err = s.store.UpdateUserAdminFields(r.Context(), updated)
 	}
@@ -1216,6 +1281,10 @@ func (s *Server) handleAdminResetUserTraffic(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "无效的用户 ID")
 		return
 	}
+
+	s.syncer.Lock()
+	defer s.syncer.Unlock()
+
 	u, err := s.store.GetUserByID(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "用户不存在")
@@ -1239,13 +1308,17 @@ func (s *Server) handleAdminResetUserTraffic(w http.ResponseWriter, r *http.Requ
 
 	newStatus := u.Status
 	if newStatus == model.UserStatusTrafficExceeded {
-		newStatus = model.UserStatusActive
+		if u.ExpiresAt != nil && !s.nowFunc().Before(*u.ExpiresAt) {
+			newStatus = model.UserStatusExpired
+		} else {
+			newStatus = model.UserStatusActive
+		}
 	}
 	if err := s.store.ResetUserTrafficAndSchedule(r.Context(), u.ID, u.NextResetAt, newStatus); err != nil {
 		writeError(w, http.StatusInternalServerError, "更新本地流量记录失败")
 		return
 	}
-	if u.Status == model.UserStatusTrafficExceeded && plan != nil {
+	if u.Status == model.UserStatusTrafficExceeded && newStatus == model.UserStatusActive && plan != nil {
 		u.Status = model.UserStatusActive
 		_ = s.syncer.SyncUserPlanChange(r.Context(), u, plan, plan)
 	}
@@ -1260,6 +1333,10 @@ func (s *Server) handleAdminResetUserSub(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "无效的用户 ID")
 		return
 	}
+
+	s.syncer.Lock()
+	defer s.syncer.Unlock()
+
 	u, err := s.store.GetUserByID(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "用户不存在")
@@ -1397,8 +1474,12 @@ func (s *Server) handleAdminResetUserPassword(w http.ResponseWriter, r *http.Req
 	var req struct {
 		NewPassword string `json:"new_password"`
 	}
-	if err := decodeJSON(r, &req); err != nil || len(req.NewPassword) < 6 {
-		writeError(w, http.StatusBadRequest, "新密码长度至少 6 位")
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := validatePassword(req.NewPassword); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	hash, err := auth.HashPassword(req.NewPassword)
@@ -1426,6 +1507,10 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "不能删除当前登录的管理员账号")
 		return
 	}
+
+	s.syncer.Lock()
+	defer s.syncer.Unlock()
+
 	u, err := s.store.GetUserByID(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "用户不存在")
@@ -1567,8 +1652,13 @@ func (s *Server) handleAdminCreateDownload(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	d.StorageMode = model.StorageModeExternal
-	if strings.TrimSpace(d.ExternalURL) == "" {
+	d.ExternalURL = strings.TrimSpace(d.ExternalURL)
+	if d.ExternalURL == "" {
 		writeError(w, http.StatusBadRequest, "请提供下载链接或上传本地安装包")
+		return
+	}
+	if err := validateExternalDownloadURL(d.ExternalURL); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	created, err := s.store.CreateDownload(r.Context(), d)
@@ -1580,12 +1670,25 @@ func (s *Server) handleAdminCreateDownload(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAdminUploadLocalDownload(w http.ResponseWriter, r *http.Request) {
-	// Cap upload size at 512 MB
-	r.Body = http.MaxBytesReader(w, r.Body, 512<<20)
+	limit := s.maxUploadBytes
+	if limit <= 0 {
+		limit = 512 << 20
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "上传文件超过大小限制")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "解析上传文件失败: "+err.Error())
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 
 	name := strings.TrimSpace(r.FormValue("name"))
 	platform := strings.TrimSpace(r.FormValue("platform"))
@@ -1632,7 +1735,17 @@ func (s *Server) handleAdminUploadLocalDownload(w http.ResponseWriter, r *http.R
 	closeErr := outFile.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(destPath)
+		var maxErr *http.MaxBytesError
+		if errors.As(copyErr, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "上传文件超过大小限制")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "写入文件失败")
+		return
+	}
+	if written == 0 {
+		_ = os.Remove(destPath)
+		writeError(w, http.StatusBadRequest, "上传的文件不能为空")
 		return
 	}
 
@@ -1693,8 +1806,12 @@ func (s *Server) handleAdminUpdateDownload(w http.ResponseWriter, r *http.Reques
 	existing.Version = req.Version
 	existing.Description = req.Description
 	existing.SortOrder = req.SortOrder
-	if existing.StorageMode == model.StorageModeExternal && req.ExternalURL != "" {
-		existing.ExternalURL = req.ExternalURL
+	if existing.StorageMode == model.StorageModeExternal && strings.TrimSpace(req.ExternalURL) != "" {
+		if err := validateExternalDownloadURL(req.ExternalURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		existing.ExternalURL = strings.TrimSpace(req.ExternalURL)
 	}
 
 	updated, err := s.store.UpdateDownload(r.Context(), existing)

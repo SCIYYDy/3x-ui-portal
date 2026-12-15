@@ -131,6 +131,9 @@
         </div>
       </div>
 
+      <!-- 网卡流量监控与来源溯源卡片 -->
+      <TrafficMonitorCard />
+
       <!-- 全宽节点探活状态表格卡片 -->
       <div class="card">
         <div class="card-header">
@@ -220,6 +223,7 @@ import { apiGet, apiPost } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { AdminNodesStatusResponse, AdminOverview, SyncReport } from '../../types'
 import { formatBytes, formatDate, formatTimeShort, probeStatusLabel } from '../../utils/format'
+import TrafficMonitorCard from './TrafficMonitorCard.vue'
 
 const loading = ref(true)
 const testing = ref(false)
