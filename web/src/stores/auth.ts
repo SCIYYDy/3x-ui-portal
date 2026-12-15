@@ -21,6 +21,9 @@ export const authState = reactive({
 })
 
 export function showToast(message: string, type: 'success' | 'error' | 'info' = 'success') {
+  if (authState.toasts.some((t) => t.message === message && t.type === type)) {
+    return
+  }
   const id = toastSeq++
   authState.toasts.push({ id, type, message })
   setTimeout(() => {

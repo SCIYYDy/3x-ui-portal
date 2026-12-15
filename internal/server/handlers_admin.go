@@ -768,19 +768,59 @@ func (s *Server) handleAdminListPlans(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"plans": list})
 }
 
+type adminPlanRequest struct {
+	Name            string                     `json:"name"`
+	Description     string                     `json:"description"`
+	TrafficLimitGB  float64                    `json:"traffic_limit_gb"`
+	TrafficRate     *float64                   `json:"traffic_rate"`
+	ValidDays       int                        `json:"valid_days"`
+	DeviceLimit     int                        `json:"device_limit"`
+	ResetCycle      string                     `json:"reset_cycle"`
+	InboundBindings []model.PlanInboundBinding `json:"inbound_bindings"`
+}
+
+func buildPlanFromRequest(req adminPlanRequest) (model.Plan, error) {
+	if strings.TrimSpace(req.Name) == "" {
+		return model.Plan{}, errors.New("套餐名称不能为空")
+	}
+	rate := 1.0
+	if req.TrafficRate != nil {
+		rateX10, err := model.ParseTrafficRateX10(*req.TrafficRate)
+		if err != nil {
+			return model.Plan{}, err
+		}
+		rate = model.TrafficRateFromX10(rateX10)
+	}
+	return model.Plan{
+		Name:            req.Name,
+		Description:     req.Description,
+		TrafficLimitGB:  req.TrafficLimitGB,
+		TrafficRate:     rate,
+		ValidDays:       req.ValidDays,
+		DeviceLimit:     req.DeviceLimit,
+		ResetCycle:      req.ResetCycle,
+		InboundBindings: req.InboundBindings,
+	}, nil
+}
+
 func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
-	var p model.Plan
-	if err := decodeJSON(r, &p); err != nil {
+	var req adminPlanRequest
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if strings.TrimSpace(p.Name) == "" {
-		writeError(w, http.StatusBadRequest, "套餐名称不能为空")
+	p, err := buildPlanFromRequest(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	created, err := s.store.CreatePlan(r.Context(), p)
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "同名套餐已存在")
+		return
+	}
+	if errors.Is(err, model.ErrInvalidTrafficRate) {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {
@@ -796,16 +836,17 @@ func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的套餐 ID")
 		return
 	}
-	var p model.Plan
-	if err := decodeJSON(r, &p); err != nil {
+	var req adminPlanRequest
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	p.ID = id
-	if strings.TrimSpace(p.Name) == "" {
-		writeError(w, http.StatusBadRequest, "套餐名称不能为空")
+	p, err := buildPlanFromRequest(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	p.ID = id
 	updated, err := s.store.UpdatePlan(r.Context(), p)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "套餐不存在")
@@ -813,6 +854,10 @@ func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "同名套餐已存在")
+		return
+	}
+	if errors.Is(err, model.ErrInvalidTrafficRate) {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {
@@ -1007,6 +1052,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Status            *string    `json:"status"`
 		PlanID            *int64     `json:"plan_id"`
+		ApplyPlanDefaults *bool      `json:"apply_plan_defaults"`
+		ApplyPlanExpiry   *bool      `json:"apply_plan_expiry"`
 		TrafficLimitGB    *float64   `json:"traffic_limit_gb"`
 		TrafficLimitBytes *int64     `json:"traffic_limit_bytes"`
 		DeviceLimit       *int       `json:"device_limit"`
@@ -1027,10 +1074,13 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	now := s.nowFunc()
 	updated := existing
 	if req.Status != nil && *req.Status != "" {
 		updated.Status = *req.Status
 	}
+
+	planChanged := false
 	if req.PlanID != nil && *req.PlanID > 0 {
 		p, err := s.store.GetPlan(r.Context(), *req.PlanID)
 		if err != nil {
@@ -1040,19 +1090,48 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		pid := p.ID
 		updated.PlanID = &pid
 		newPlan = &p
-		// If switching to a different plan and caller did not override quotas, inherit plan defaults
-		if existing.PlanID == nil || *existing.PlanID != p.ID {
-			if req.TrafficLimitGB == nil && req.TrafficLimitBytes == nil {
-				updated.TrafficLimitBytes = p.TrafficLimitBytes()
+		planChanged = existing.PlanID == nil || *existing.PlanID != p.ID
+	}
+
+	applyDefaults := planChanged
+	if req.ApplyPlanDefaults != nil {
+		applyDefaults = *req.ApplyPlanDefaults
+	}
+	if applyDefaults && newPlan != nil {
+		if req.TrafficLimitGB == nil && req.TrafficLimitBytes == nil {
+			updated.TrafficLimitBytes = newPlan.TrafficLimitBytes()
+		}
+		if req.DeviceLimit == nil {
+			updated.DeviceLimit = newPlan.DeviceLimit
+		}
+		updated.NextResetAt = model.ComputeNextReset(now, newPlan.ResetCycle)
+
+		if !req.ClearExpiry && req.ExpiresAt == nil && req.ExtendDays <= 0 {
+			applyExpiry := false
+			if req.ApplyPlanExpiry != nil {
+				applyExpiry = *req.ApplyPlanExpiry
+			} else if planChanged {
+				applyExpiry = oldPlan == nil ||
+					oldPlan.ValidDays != newPlan.ValidDays ||
+					(newPlan.ValidDays > 0 && (existing.ExpiresAt == nil || !now.Before(*existing.ExpiresAt)))
 			}
-			if req.DeviceLimit == nil {
-				updated.DeviceLimit = p.DeviceLimit
+			if applyExpiry {
+				if newPlan.ValidDays > 0 {
+					t := now.Add(time.Duration(newPlan.ValidDays) * 24 * time.Hour)
+					updated.ExpiresAt = &t
+				} else {
+					updated.ExpiresAt = nil
+				}
 			}
-			updated.NextResetAt = model.ComputeNextReset(s.nowFunc(), p.ResetCycle)
 		}
 	}
+
 	if req.TrafficLimitBytes != nil {
-		updated.TrafficLimitBytes = *req.TrafficLimitBytes
+		if *req.TrafficLimitBytes < 0 {
+			updated.TrafficLimitBytes = 0
+		} else {
+			updated.TrafficLimitBytes = *req.TrafficLimitBytes
+		}
 	} else if req.TrafficLimitGB != nil {
 		if *req.TrafficLimitGB <= 0 {
 			updated.TrafficLimitBytes = 0
@@ -1061,7 +1140,11 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.DeviceLimit != nil {
-		updated.DeviceLimit = *req.DeviceLimit
+		if *req.DeviceLimit < 0 {
+			updated.DeviceLimit = 0
+		} else {
+			updated.DeviceLimit = *req.DeviceLimit
+		}
 	}
 	if req.ClearExpiry {
 		updated.ExpiresAt = nil
@@ -1069,24 +1152,57 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		t := req.ExpiresAt.UTC()
 		updated.ExpiresAt = &t
 	} else if req.ExtendDays > 0 {
-		base := s.nowFunc()
+		base := now
 		if updated.ExpiresAt != nil && updated.ExpiresAt.After(base) {
 			base = *updated.ExpiresAt
 		}
 		t := base.Add(time.Duration(req.ExtendDays) * 24 * time.Hour)
 		updated.ExpiresAt = &t
-		if updated.Status == model.UserStatusExpired {
-			updated.Status = model.UserStatusActive
+	}
+
+	// Reconcile quota/expiry-driven status unless the account is manually disabled.
+	if updated.Status != model.UserStatusDisabled {
+		isExpired := updated.ExpiresAt != nil && !now.Before(*updated.ExpiresAt)
+		isExceeded := updated.TrafficLimitBytes > 0 && updated.TrafficUsedBytes >= updated.TrafficLimitBytes
+		switch updated.Status {
+		case model.UserStatusTrafficExceeded:
+			if !isExceeded {
+				if isExpired {
+					updated.Status = model.UserStatusExpired
+				} else {
+					updated.Status = model.UserStatusActive
+				}
+			}
+		case model.UserStatusExpired:
+			if !isExpired {
+				if isExceeded {
+					updated.Status = model.UserStatusTrafficExceeded
+				} else {
+					updated.Status = model.UserStatusActive
+				}
+			}
+		case model.UserStatusActive:
+			if isExpired {
+				updated.Status = model.UserStatusExpired
+			} else if isExceeded {
+				updated.Status = model.UserStatusTrafficExceeded
+			}
 		}
 	}
 
-	if err := s.syncer.SyncUserPlanChange(r.Context(), updated, oldPlan, newPlan); err != nil {
+	syncRes, err := s.syncer.SyncUserPlanChangeWithBaseline(r.Context(), updated, oldPlan, newPlan)
+	if err != nil {
 		s.logger.Warn("sync user update to 3x-ui failed", "user", updated.Username, "error", err)
 		writeError(w, http.StatusBadGateway, "同步到 3x-ui 失败: "+err.Error())
 		return
 	}
 
-	saved, err := s.store.UpdateUserAdminFields(r.Context(), updated)
+	var saved model.User
+	if planChanged && syncRes.XUIConfigured {
+		saved, err = s.store.UpdateUserAdminFieldsWithRawBaseline(r.Context(), updated, syncRes.RawTrafficUp, syncRes.RawTrafficDown)
+	} else {
+		saved, err = s.store.UpdateUserAdminFields(r.Context(), updated)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "更新用户失败")
 		return

@@ -18,17 +18,23 @@ import (
 )
 
 type fakeClientState struct {
-	InboundID int
-	Email     string
-	UUID      string
-	Enable    bool
-	Up        int64
-	Down      int64
+	InboundID  int
+	Email      string
+	UUID       string
+	Enable     bool
+	LimitIP    int
+	TotalGB    int64
+	ExpiryTime int64
+	Up         int64
+	Down       int64
 }
 
 type fakeXUIBackend struct {
-	mu      sync.Mutex
-	clients map[string]*fakeClientState
+	mu          sync.Mutex
+	clients     map[string]*fakeClientState
+	addCalls    []string
+	updateCalls []string
+	deleteCalls []string
 }
 
 func newFakeXUIBackend() *fakeXUIBackend {
@@ -59,17 +65,73 @@ func (f *fakeXUIBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 
+	case r.URL.Path == "/panel/api/clients/add":
+		var body struct {
+			Client struct {
+				Email      string `json:"email"`
+				UUID       string `json:"id"`
+				Enable     bool   `json:"enable"`
+				LimitIP    int    `json:"limitIp"`
+				TotalGB    int64  `json:"totalGB"`
+				ExpiryTime int64  `json:"expiryTime"`
+			} `json:"client"`
+			InboundIds []int `json:"inboundIds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		inID := 0
+		if len(body.InboundIds) > 0 {
+			inID = body.InboundIds[0]
+		}
+		f.mu.Lock()
+		f.clients[body.Client.Email] = &fakeClientState{
+			InboundID:  inID,
+			Email:      body.Client.Email,
+			UUID:       body.Client.UUID,
+			Enable:     body.Client.Enable,
+			LimitIP:    body.Client.LimitIP,
+			TotalGB:    body.Client.TotalGB,
+			ExpiryTime: body.Client.ExpiryTime,
+		}
+		f.addCalls = append(f.addCalls, body.Client.Email)
+		f.mu.Unlock()
+		_, _ = w.Write([]byte(`{"success":true}`))
+
 	case strings.HasPrefix(r.URL.Path, "/panel/api/clients/update/"):
 		email := strings.TrimPrefix(r.URL.Path, "/panel/api/clients/update/")
 		var cl struct {
-			Enable bool `json:"enable"`
+			Enable     bool  `json:"enable"`
+			LimitIP    int   `json:"limitIp"`
+			TotalGB    int64 `json:"totalGB"`
+			ExpiryTime int64 `json:"expiryTime"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&cl)
 		f.mu.Lock()
-		if c, ok := f.clients[email]; ok {
+		c, ok := f.clients[email]
+		if ok {
 			c.Enable = cl.Enable
+			c.LimitIP = cl.LimitIP
+			c.TotalGB = cl.TotalGB
+			c.ExpiryTime = cl.ExpiryTime
+			f.updateCalls = append(f.updateCalls, email)
 		}
 		f.mu.Unlock()
+		if !ok {
+			_, _ = w.Write([]byte(`{"success":false,"msg":"client not found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true}`))
+
+	case strings.HasPrefix(r.URL.Path, "/panel/api/clients/del/"):
+		email := strings.TrimPrefix(r.URL.Path, "/panel/api/clients/del/")
+		f.mu.Lock()
+		_, existed := f.clients[email]
+		delete(f.clients, email)
+		f.deleteCalls = append(f.deleteCalls, email)
+		f.mu.Unlock()
+		if !existed {
+			_, _ = w.Write([]byte(`{"success":false,"msg":"client not found"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"success":true}`))
 
 	case strings.HasPrefix(r.URL.Path, "/panel/api/clients/resetTraffic/"):
@@ -226,4 +288,312 @@ func TestSyncerQuotaExpiryAndPeriodicReset(t *testing.T) {
 		t.Fatalf("expected alice 3x-ui counters zeroed after reset")
 	}
 	backend.mu.Unlock()
+}
+
+func TestSyncerIncrementalTrafficRateAndUpstreamReset(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "rate_syncer.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	backend := newFakeXUIBackend()
+	ts := httptest.NewServer(backend)
+	defer ts.Close()
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{
+		BaseURL:    ts.URL,
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   "test-token",
+		APIVersion: model.XUIAPIVersionV3,
+	}
+	if err := st.SaveSiteSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	const MB int64 = 1024 * 1024
+	plan, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "增量倍率测试套餐",
+		TrafficLimitGB: 1,
+		TrafficRate:    1.0,
+		ValidDays:      30,
+		ResetCycle:     model.ResetCycleEvery30d,
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "Node1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	expFuture := t0.Add(60 * 24 * time.Hour)
+	resetAt := t0.Add(30 * 24 * time.Hour)
+	u, err := st.CreateUser(ctx, model.User{
+		Username:          "rate_user",
+		PasswordHash:      "h",
+		Role:              model.RoleMember,
+		Status:            model.UserStatusActive,
+		PlanID:            &plan.ID,
+		SubToken:          "tok_rate",
+		ClientUUID:        "uuid-rate",
+		XUIEmail:          "rate_user",
+		TrafficLimitBytes: 200 * MB,
+		ExpiresAt:         &expFuture,
+		NextResetAt:       &resetAt,
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	sy := syncer.New(st, time.Minute, nil)
+	if err := sy.ProvisionUser(ctx, u, plan); err != nil {
+		t.Fatalf("provision user: %v", err)
+	}
+	backend.mu.Lock()
+	if got := backend.clients["rate_user-in1"].TotalGB; got != 0 {
+		backend.mu.Unlock()
+		t.Fatalf("expected 3x-ui provisioned client TotalGB=0 for portal-managed rate billing, got %d", got)
+	}
+	// Step 1: 1.0x runs 100MB real traffic
+	backend.clients["rate_user-in1"].Down = 100 * MB
+	backend.mu.Unlock()
+
+	if _, err := sy.SyncOnce(ctx, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	u1, _ := st.GetUserByID(ctx, u.ID)
+	if u1.TrafficUsedBytes != 100*MB || u1.RawTrafficDownBytes != 100*MB || u1.Status != model.UserStatusActive {
+		t.Fatalf("step 1 mismatch: used=%d rawDown=%d status=%s", u1.TrafficUsedBytes, u1.RawTrafficDownBytes, u1.Status)
+	}
+
+	// Step 2: Change plan rate from 1.0x -> 2.0x; historical 100MB MUST NOT be retroactively re-billed!
+	plan.TrafficRate = 2.0
+	if _, err := st.UpdatePlan(ctx, plan); err != nil {
+		t.Fatalf("update plan rate to 2.0: %v", err)
+	}
+	if _, err := sy.SyncOnce(ctx, t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	u2, _ := st.GetUserByID(ctx, u.ID)
+	if u2.TrafficUsedBytes != 100*MB || u2.RawTrafficDownBytes != 100*MB {
+		t.Fatalf("step 2 (rate change with 0 delta) mismatch: used=%d rawDown=%d", u2.TrafficUsedBytes, u2.RawTrafficDownBytes)
+	}
+
+	// Step 3: Run +50MB real traffic (curRaw=150MB) at 2.0x -> billed += 100MB -> used=200MB (hits 200MB limit!)
+	backend.mu.Lock()
+	backend.clients["rate_user-in1"].Down = 150 * MB
+	backend.mu.Unlock()
+
+	rep3, err := sy.SyncOnce(ctx, t0.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("sync 3: %v", err)
+	}
+	if rep3.DisabledExceeded != 1 {
+		t.Fatalf("expected 1 disabled_exceeded, got %+v", rep3)
+	}
+	u3, _ := st.GetUserByID(ctx, u.ID)
+	if u3.TrafficUsedBytes != 200*MB || u3.RawTrafficDownBytes != 150*MB || u3.Status != model.UserStatusTrafficExceeded {
+		t.Fatalf("step 3 mismatch: used=%d rawDown=%d status=%s", u3.TrafficUsedBytes, u3.RawTrafficDownBytes, u3.Status)
+	}
+	backend.mu.Lock()
+	if backend.clients["rate_user-in1"].Enable {
+		backend.mu.Unlock()
+		t.Fatalf("expected client disabled in 3x-ui when billed traffic reached 200MB")
+	}
+	backend.mu.Unlock()
+
+	// Step 4: Periodic reset zeroes BOTH billed and raw traffic and re-enables user
+	rep4, err := sy.SyncOnce(ctx, resetAt.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("sync 4 (reset): %v", err)
+	}
+	if rep4.ResetUsers != 1 {
+		t.Fatalf("expected 1 reset user, got %+v", rep4)
+	}
+	u4, _ := st.GetUserByID(ctx, u.ID)
+	if u4.TrafficUsedBytes != 0 || u4.TrafficUpBytes != 0 || u4.TrafficDownBytes != 0 ||
+		u4.RawTrafficUpBytes != 0 || u4.RawTrafficDownBytes != 0 || u4.Status != model.UserStatusActive {
+		t.Fatalf("step 4 reset mismatch: %+v", u4)
+	}
+
+	// Step 5: Fractional rate (1.8x) + upstream counter reset recovery
+	plan.TrafficRate = 1.8
+	if _, err := st.UpdatePlan(ctx, plan); err != nil {
+		t.Fatalf("update plan rate to 1.8: %v", err)
+	}
+	backend.mu.Lock()
+	backend.clients["rate_user-in1"].Up = 100
+	backend.clients["rate_user-in1"].Down = 200
+	backend.mu.Unlock()
+	if _, err := sy.SyncOnce(ctx, resetAt.Add(2*time.Minute)); err != nil {
+		t.Fatalf("sync 5a: %v", err)
+	}
+	u5a, _ := st.GetUserByID(ctx, u.ID)
+	// 100*1.8=180, 200*1.8=360, total=540
+	if u5a.TrafficUpBytes != 180 || u5a.TrafficDownBytes != 360 || u5a.TrafficUsedBytes != 540 ||
+		u5a.RawTrafficUpBytes != 100 || u5a.RawTrafficDownBytes != 200 {
+		t.Fatalf("step 5a mismatch: %+v", u5a)
+	}
+
+	// Upstream counter drops (reset/rebuilt) to up=10, down=20 -> delta = 10, 20 -> billed += 18, 36
+	backend.mu.Lock()
+	backend.clients["rate_user-in1"].Up = 10
+	backend.clients["rate_user-in1"].Down = 20
+	backend.mu.Unlock()
+	if _, err := sy.SyncOnce(ctx, resetAt.Add(3*time.Minute)); err != nil {
+		t.Fatalf("sync 5b: %v", err)
+	}
+	u5b, _ := st.GetUserByID(ctx, u.ID)
+	if u5b.TrafficUpBytes != 198 || u5b.TrafficDownBytes != 396 || u5b.TrafficUsedBytes != 594 ||
+		u5b.RawTrafficUpBytes != 10 || u5b.RawTrafficDownBytes != 20 {
+		t.Fatalf("step 5b upstream-drop mismatch: %+v", u5b)
+	}
+}
+
+func TestSyncerPlanChangeBaselinePreventsDoubleBilling(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "plan_switch_syncer.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	backend := newFakeXUIBackend()
+	ts := httptest.NewServer(backend)
+	defer ts.Close()
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{
+		BaseURL:    ts.URL,
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   "test-token",
+		APIVersion: model.XUIAPIVersionV3,
+	}
+	if err := st.SaveSiteSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	const MB int64 = 1024 * 1024
+	planA, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "单节点1x",
+		TrafficLimitGB: 200,
+		TrafficRate:    1.0,
+		ValidDays:      30,
+		DeviceLimit:    3,
+		ResetCycle:     model.ResetCycleMonthly,
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "In1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create planA: %v", err)
+	}
+	planB, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "双节点2x",
+		TrafficLimitGB: 500,
+		TrafficRate:    2.0,
+		ValidDays:      90,
+		DeviceLimit:    5,
+		ResetCycle:     model.ResetCycleEvery30d,
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "In1"},
+			{InboundID: 2, Remark: "In2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create planB: %v", err)
+	}
+
+	t0 := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	expB := t0.Add(90 * 24 * time.Hour)
+	u, err := st.CreateUser(ctx, model.User{
+		Username:          "mover",
+		PasswordHash:      "h",
+		Role:              model.RoleMember,
+		Status:            model.UserStatusActive,
+		PlanID:            &planB.ID,
+		SubToken:          "tok_mover",
+		ClientUUID:        "uuid-mover",
+		XUIEmail:          "mover",
+		TrafficLimitBytes: planB.TrafficLimitBytes(),
+		DeviceLimit:       planB.DeviceLimit,
+		ExpiresAt:         &expB,
+		NextResetAt:       model.ComputeNextReset(t0, planB.ResetCycle),
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	sy := syncer.New(st, time.Minute, nil)
+	if err := sy.ProvisionUser(ctx, u, planB); err != nil {
+		t.Fatalf("provision on planB: %v", err)
+	}
+
+	// Accumulate 10MB on in1 (2up/8down) and 5MB on in2 (1up/4down) at 2.0x => billed = 30MB, raw = 15MB (3up/12down)
+	backend.mu.Lock()
+	backend.clients["mover-in1"].Up = 2 * MB
+	backend.clients["mover-in1"].Down = 8 * MB
+	backend.clients["mover-in2"].Up = 1 * MB
+	backend.clients["mover-in2"].Down = 4 * MB
+	backend.mu.Unlock()
+
+	if _, err := sy.SyncOnce(ctx, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("sync on planB: %v", err)
+	}
+	uSynced, _ := st.GetUserByID(ctx, u.ID)
+	if uSynced.TrafficUsedBytes != 30*MB || uSynced.RawTrafficUpBytes != 3*MB || uSynced.RawTrafficDownBytes != 12*MB {
+		t.Fatalf("unexpected traffic before switch: %+v", uSynced)
+	}
+
+	// Shrink from Plan B [1,2] -> Plan A [1]
+	expA := t0.Add(30 * 24 * time.Hour)
+	uSwitched := uSynced
+	uSwitched.PlanID = &planA.ID
+	uSwitched.TrafficLimitBytes = planA.TrafficLimitBytes()
+	uSwitched.DeviceLimit = planA.DeviceLimit
+	uSwitched.ExpiresAt = &expA
+	uSwitched.NextResetAt = model.ComputeNextReset(t0, planA.ResetCycle)
+
+	res, err := sy.SyncUserPlanChangeWithBaseline(ctx, uSwitched, &planB, &planA)
+	if err != nil {
+		t.Fatalf("SyncUserPlanChangeWithBaseline B->A: %v", err)
+	}
+	if !res.XUIConfigured || res.RawTrafficUp != 2*MB || res.RawTrafficDown != 8*MB {
+		t.Fatalf("expected refreshed raw baseline (2MB up, 8MB down), got %+v", res)
+	}
+	if _, err := st.UpdateUserAdminFieldsWithRawBaseline(ctx, uSwitched, res.RawTrafficUp, res.RawTrafficDown); err != nil {
+		t.Fatalf("save switched user with baseline: %v", err)
+	}
+
+	// Verify in2 deleted & in1 updated
+	backend.mu.Lock()
+	if _, stillExists := backend.clients["mover-in2"]; stillExists {
+		backend.mu.Unlock()
+		t.Fatalf("expected mover-in2 deleted after shrinking to planA")
+	}
+	c1 := backend.clients["mover-in1"]
+	if c1 == nil || c1.LimitIP != 3 || c1.ExpiryTime != expA.UnixMilli() {
+		backend.mu.Unlock()
+		t.Fatalf("expected mover-in1 updated to limitIp=3 expiry=%d, got %+v", expA.UnixMilli(), c1)
+	}
+	// Now generate ONLY +2MB raw traffic on in1 (total in1 = 12MB, which is STILL < old 15MB raw!)
+	c1.Up = 2*MB + 512*1024
+	c1.Down = 8*MB + 1536*1024
+	backend.mu.Unlock()
+
+	if _, err := sy.SyncOnce(ctx, t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("sync after shrink to planA: %v", err)
+	}
+	uAfter, _ := st.GetUserByID(ctx, u.ID)
+	// Historical 30MB + 2MB * 1.0x = 32MB (MUST NOT double-bill the 10MB retained on in1!)
+	if uAfter.TrafficUsedBytes != 32*MB {
+		t.Fatalf("double-billing after inbound removal! expected 32MB, got %d (up=%d down=%d rawUp=%d rawDown=%d)",
+			uAfter.TrafficUsedBytes, uAfter.TrafficUpBytes, uAfter.TrafficDownBytes, uAfter.RawTrafficUpBytes, uAfter.RawTrafficDownBytes)
+	}
+	if uAfter.RawTrafficUpBytes != 2*MB+512*1024 || uAfter.RawTrafficDownBytes != 8*MB+1536*1024 {
+		t.Fatalf("unexpected raw baseline after sync: up=%d down=%d", uAfter.RawTrafficUpBytes, uAfter.RawTrafficDownBytes)
+	}
 }

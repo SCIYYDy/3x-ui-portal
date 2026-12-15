@@ -386,7 +386,7 @@ systemctl status 3x-ui-portal --no-pager
 
 ---
 
-## 完整环境变量核对表（全部 19 项）
+## 完整环境变量核对表（全部 20 项）
 
 与 [`internal/config/config.go`](../internal/config/config.go) 源码 100% 一致：
 
@@ -398,6 +398,7 @@ systemctl status 3x-ui-portal --no-pager
 | `PORTAL_DOWNLOADS_DIR` | `<PORTAL_DATA_DIR>/downloads` | 可选：自定义本地托管安装包目录 |
 | `PORTAL_PUBLIC_BASE_URL` | `https://<PORTAL_DOMAIN>` | 对外域名，用于拼接 `/sub/:token` 与邀请链接 |
 | `PORTAL_JWT_SECRET` | `$(openssl rand -hex 32)` | 强随机 64 位十六进制会话签名密钥（留空自动生成并持久化） |
+| `PORTAL_SESSION_TTL_HOURS` | `6` | 登录会话有效期（小时，范围 `1`–`720`，默认 `6` 小时） |
 | `PORTAL_COOKIE_SECURE` | `true` *（HTTPS 场景）* | 默认 `false`，HTTPS 反代场景须设为 `true` |
 | `PORTAL_TRUST_PROXY` | `true` | 信任 `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` |
 | `PORTAL_SYNC_INTERVAL` | `60` | 多入站流量聚合与状态检查周期（秒，最低 `5`） |

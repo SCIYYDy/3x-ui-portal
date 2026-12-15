@@ -14,7 +14,10 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const SessionCookieName = "portal_session"
+const (
+	SessionCookieName = "portal_session"
+	DefaultTokenTTL   = 6 * time.Hour
+)
 
 var (
 	ErrInvalidToken = errors.New("invalid or expired token")
@@ -31,14 +34,39 @@ type Manager struct {
 	secret       []byte
 	cookieSecure bool
 	tokenTTL     time.Duration
+	nowFunc      func() time.Time
 }
 
 func NewManager(secret string, cookieSecure bool) *Manager {
+	return NewManagerWithTTL(secret, cookieSecure, DefaultTokenTTL)
+}
+
+func NewManagerWithTTL(secret string, cookieSecure bool, ttl time.Duration) *Manager {
+	if ttl <= 0 {
+		ttl = DefaultTokenTTL
+	}
 	return &Manager{
 		secret:       []byte(secret),
 		cookieSecure: cookieSecure,
-		tokenTTL:     7 * 24 * time.Hour,
+		tokenTTL:     ttl,
 	}
+}
+
+// TokenTTL returns the configured session token TTL.
+func (m *Manager) TokenTTL() time.Duration {
+	return m.tokenTTL
+}
+
+// SetNowFunc overrides the clock used for signing and verifying JWTs (primarily for tests).
+func (m *Manager) SetNowFunc(fn func() time.Time) {
+	m.nowFunc = fn
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func HashPassword(password string) (string, error) {
@@ -80,7 +108,7 @@ func GenerateInviteCode(length int) (string, error) {
 }
 
 func (m *Manager) Sign(userID int64, username, role string) (string, error) {
-	now := time.Now().UTC()
+	now := m.now()
 	claims := Claims{
 		UserID:   userID,
 		Username: username,
@@ -104,7 +132,7 @@ func (m *Manager) Verify(tokenString string) (*Claims, error) {
 			return nil, ErrInvalidToken
 		}
 		return m.secret, nil
-	})
+	}, jwt.WithTimeFunc(m.now))
 	if err != nil || !parsed.Valid {
 		return nil, ErrInvalidToken
 	}

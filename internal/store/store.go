@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS plans (
 	name TEXT NOT NULL UNIQUE,
 	description TEXT NOT NULL DEFAULT '',
 	traffic_limit_gb REAL NOT NULL DEFAULT 0,
+	traffic_rate_x10 INTEGER NOT NULL DEFAULT 10,
 	valid_days INTEGER NOT NULL DEFAULT 0,
 	device_limit INTEGER NOT NULL DEFAULT 0,
 	reset_cycle TEXT NOT NULL DEFAULT 'monthly',
@@ -109,6 +111,8 @@ CREATE TABLE IF NOT EXISTS users (
 	traffic_used_bytes INTEGER NOT NULL DEFAULT 0,
 	traffic_up_bytes INTEGER NOT NULL DEFAULT 0,
 	traffic_down_bytes INTEGER NOT NULL DEFAULT 0,
+	raw_traffic_up_bytes INTEGER NOT NULL DEFAULT 0,
+	raw_traffic_down_bytes INTEGER NOT NULL DEFAULT 0,
 	device_limit INTEGER NOT NULL DEFAULT 0,
 	devices_json TEXT NOT NULL DEFAULT '[]',
 	expires_at DATETIME,
@@ -201,8 +205,105 @@ CREATE TABLE IF NOT EXISTS device_unbind_logs (
 
 CREATE INDEX IF NOT EXISTS idx_device_unbind_logs_user_created ON device_unbind_logs(user_id, actor, created_at);
 `
-	_, err := s.db.ExecContext(ctx, schema)
-	return err
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+
+	// Idempotent additive column migrations for existing SQLite databases.
+	if _, err := s.ensureColumn(ctx, "plans", "traffic_rate_x10", "INTEGER NOT NULL DEFAULT 10"); err != nil {
+		return fmt.Errorf("ensure plans.traffic_rate_x10: %w", err)
+	}
+	if _, err := s.ensureColumn(ctx, "users", "raw_traffic_up_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("ensure users.raw_traffic_up_bytes: %w", err)
+	}
+	if _, err := s.ensureColumn(ctx, "users", "raw_traffic_down_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("ensure users.raw_traffic_down_bytes: %w", err)
+	}
+
+	// One-time upgrade backfill: initialize raw_traffic_* from historical 1.0x traffic_*
+	// so the first sync after upgrading never double-bills pre-existing traffic.
+	if err := s.backfillLegacyRawTrafficOnce(ctx); err != nil {
+		return fmt.Errorf("backfill legacy raw traffic: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) tableHasColumn(ctx context.Context, tableName, colName string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, colName) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (s *Store) ensureColumn(ctx context.Context, tableName, colName, colDef string) (bool, error) {
+	has, err := s.tableHasColumn(ctx, tableName, colName)
+	if err != nil {
+		return false, err
+	}
+	if has {
+		return false, nil
+	}
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableName, colName, colDef)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+const settingMigrationRawTrafficV1 = "migration.raw_traffic_backfilled_v1"
+
+func (s *Store) backfillLegacyRawTrafficOnce(ctx context.Context) error {
+	var done string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, settingMigrationRawTrafficV1).Scan(&done)
+	if err == nil && done == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE users
+		SET raw_traffic_up_bytes = traffic_up_bytes,
+		    raw_traffic_down_bytes = traffic_down_bytes
+		WHERE raw_traffic_up_bytes = 0
+		  AND raw_traffic_down_bytes = 0
+		  AND (traffic_up_bytes > 0 OR traffic_down_bytes > 0)
+	`); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO settings(key, value, updated_at) VALUES(?, '1', ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, settingMigrationRawTrafficV1, formatTime(time.Now())); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 func formatTimePtr(t *time.Time) any {

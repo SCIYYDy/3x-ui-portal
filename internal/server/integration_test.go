@@ -30,20 +30,25 @@ import (
 )
 
 type e2eClient struct {
-	InboundID int
-	UUID      string
-	Email     string
-	Enable    bool
-	LimitIP   int
-	Up        int64
-	Down      int64
+	InboundID  int
+	UUID       string
+	Email      string
+	Enable     bool
+	LimitIP    int
+	TotalGB    int64
+	ExpiryTime int64
+	Up         int64
+	Down       int64
 }
 
 type e2eMockXUI struct {
-	mu       sync.Mutex
-	token    string
-	inbounds []xui.Inbound
-	clients  map[string]*e2eClient
+	mu          sync.Mutex
+	token       string
+	inbounds    []xui.Inbound
+	clients     map[string]*e2eClient
+	addCalls    []string
+	updateCalls []string
+	deleteCalls []string
 }
 
 func newE2EMockXUI() *e2eMockXUI {
@@ -119,8 +124,19 @@ func (m *e2eMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id, _ := cl["id"].(string)
 		en, _ := cl["enable"].(bool)
 		lip, _ := cl["limitIp"].(float64)
+		tgb, _ := cl["totalGB"].(float64)
+		exp, _ := cl["expiryTime"].(float64)
 		m.mu.Lock()
-		m.clients[email] = &e2eClient{InboundID: inID, UUID: id, Email: email, Enable: en, LimitIP: int(lip)}
+		m.clients[email] = &e2eClient{
+			InboundID:  inID,
+			UUID:       id,
+			Email:      email,
+			Enable:     en,
+			LimitIP:    int(lip),
+			TotalGB:    int64(tgb),
+			ExpiryTime: int64(exp),
+		}
+		m.addCalls = append(m.addCalls, email)
 		m.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
 
@@ -129,15 +145,43 @@ func (m *e2eMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var cl map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&cl)
 		m.mu.Lock()
-		if existing, ok := m.clients[email]; ok {
+		existing, ok := m.clients[email]
+		if ok {
 			if id, ok := cl["id"].(string); ok && id != "" {
 				existing.UUID = id
 			}
 			if en, ok := cl["enable"].(bool); ok {
 				existing.Enable = en
 			}
+			if lip, ok := cl["limitIp"].(float64); ok {
+				existing.LimitIP = int(lip)
+			}
+			if tgb, ok := cl["totalGB"].(float64); ok {
+				existing.TotalGB = int64(tgb)
+			}
+			if exp, ok := cl["expiryTime"].(float64); ok {
+				existing.ExpiryTime = int64(exp)
+			}
+			m.updateCalls = append(m.updateCalls, email)
 		}
 		m.mu.Unlock()
+		if !ok {
+			_, _ = w.Write([]byte(`{"success":false,"msg":"client not found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true}`))
+
+	case strings.HasPrefix(p, "/panel/api/clients/del/") && r.Method == http.MethodPost:
+		email := strings.TrimPrefix(p, "/panel/api/clients/del/")
+		m.mu.Lock()
+		_, existed := m.clients[email]
+		delete(m.clients, email)
+		m.deleteCalls = append(m.deleteCalls, email)
+		m.mu.Unlock()
+		if !existed {
+			_, _ = w.Write([]byte(`{"success":false,"msg":"client not found"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"success":true}`))
 
 	case strings.HasPrefix(p, "/panel/api/clients/traffic/") && r.Method == http.MethodGet:
@@ -460,7 +504,7 @@ func TestEndToEndPortalFlow(t *testing.T) {
 		t.Fatalf("expected new UUID %s in rotated subscription, got:\n%s", resetResp.ClientUUID, string(newDecoded))
 	}
 
-	// 10. Admin uploads local installer -> unauthenticated bare-network client downloads exact file + SHA256
+	// 10. Admin uploads local installer -> unauthenticated rejected (401), authenticated member/admin downloads exact file + SHA256
 	sampleBytes := []byte("mock-clash-verge-installer-binary-payload-v1.0.0")
 	sum := sha256.Sum256(sampleBytes)
 	expectedHash := hex.EncodeToString(sum[:])
@@ -498,18 +542,39 @@ func TestEndToEndPortalFlow(t *testing.T) {
 		t.Fatalf("expected sha256 %s, got %s", expectedHash, dlResp.Download.SHA256)
 	}
 
-	// Fetch unauthenticated direct download (no login cookie!)
-	dlGetResp, err := anonCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
+	// Unauthenticated download MUST be rejected with 401
+	unauthDlResp, err := anonCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
 	if err != nil {
-		t.Fatalf("direct download: %v", err)
+		t.Fatalf("unauth download req: %v", err)
+	}
+	_ = unauthDlResp.Body.Close()
+	if unauthDlResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated installer download, got %d", unauthDlResp.StatusCode)
+	}
+
+	// Logged-in member downloads via HttpOnly session cookie
+	dlGetResp, err := memberCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
+	if err != nil {
+		t.Fatalf("authenticated member download: %v", err)
 	}
 	dlBytes, _ := io.ReadAll(dlGetResp.Body)
 	_ = dlGetResp.Body.Close()
 	if dlGetResp.StatusCode != http.StatusOK || !bytes.Equal(dlBytes, sampleBytes) {
-		t.Fatalf("direct download mismatch: status=%d len=%d", dlGetResp.StatusCode, len(dlBytes))
+		t.Fatalf("authenticated member download mismatch: status=%d len=%d", dlGetResp.StatusCode, len(dlBytes))
 	}
 	if dlGetResp.Header.Get("X-Content-SHA256") != expectedHash {
 		t.Fatalf("expected X-Content-SHA256=%s, got %q", expectedHash, dlGetResp.Header.Get("X-Content-SHA256"))
+	}
+
+	// Logged-in admin downloads via HttpOnly session cookie
+	adminDlResp, err := adminCli.Get(portalTS.URL + dlResp.Download.DownloadURL)
+	if err != nil {
+		t.Fatalf("authenticated admin download: %v", err)
+	}
+	adminDlBytes, _ := io.ReadAll(adminDlResp.Body)
+	_ = adminDlResp.Body.Close()
+	if adminDlResp.StatusCode != http.StatusOK || !bytes.Equal(adminDlBytes, sampleBytes) {
+		t.Fatalf("authenticated admin download mismatch: status=%d len=%d", adminDlResp.StatusCode, len(adminDlBytes))
 	}
 
 	// 11. Member views default tutorials

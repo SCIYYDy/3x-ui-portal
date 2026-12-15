@@ -47,7 +47,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	authMgr := auth.NewManager(jwtSecret, cfg.CookieSecure)
+	authMgr := auth.NewManagerWithTTL(jwtSecret, cfg.CookieSecure, cfg.SessionTTL)
 	sy := syncer.New(st, cfg.SyncInterval, logger)
 	pr := probe.New(st, cfg.ProbeInterval, logger)
 	srv := server.New(cfg, st, authMgr, sy, pr, logger)

@@ -39,6 +39,7 @@
             <tr>
               <th>名称</th>
               <th>流量上限</th>
+              <th>流量倍率</th>
               <th>有效天数</th>
               <th>设备数</th>
               <th>重置周期</th>
@@ -54,6 +55,11 @@
               </td>
               <td>
                 <span class="badge badge-purple mono">{{ p.traffic_limit_gb > 0 ? `${p.traffic_limit_gb} GB` : '不限' }}</span>
+              </td>
+              <td>
+                <span class="badge mono" :class="(p.traffic_rate ?? 1) > 1 ? 'badge-warning' : 'badge-muted'">
+                  {{ formatRate(p.traffic_rate) }}
+                </span>
               </td>
               <td>
                 <span class="badge badge-purple">{{ p.valid_days > 0 ? `${p.valid_days} 天` : '长期' }}</span>
@@ -73,7 +79,7 @@
               </td>
             </tr>
             <tr v-if="filteredPlans.length === 0">
-              <td colspan="7" style="text-align: center; color: var(--text-muted);">暂无套餐，请点击左上角「+ 新建套餐」。</td>
+              <td colspan="8" style="text-align: center; color: var(--text-muted);">暂无套餐，请点击左上角「+ 新建套餐」。</td>
             </tr>
           </tbody>
         </table>
@@ -104,10 +110,14 @@
             </div>
           </div>
 
-          <div class="grid-3">
+          <div class="grid-4">
             <div class="form-group">
               <label class="form-label">流量上限 GB（0 表示不限）</label>
               <input v-model.number="draft.traffic_limit_gb" type="number" min="0" step="0.5" class="input" />
+            </div>
+            <div class="form-group">
+              <label class="form-label">流量倍率（1.0–20.0）</label>
+              <input v-model.number="draft.traffic_rate" type="number" min="1" max="20" step="0.1" required class="input mono" />
             </div>
             <div class="form-group">
               <label class="form-label">有效天数（0 表示长期）</label>
@@ -117,6 +127,9 @@
               <label class="form-label">最大设备数 limitIp（0 不限）</label>
               <input v-model.number="draft.device_limit" type="number" min="0" class="input" />
             </div>
+          </div>
+          <div class="form-hint" style="margin: -6px 0 12px;">
+            流量倍率支持 1.0–20.0，最多 1 位小数，增量生效且对成员/客户端无感知。
           </div>
 
           <div class="form-group">
@@ -239,6 +252,7 @@ const draft = reactive<{
   name: string
   description: string
   traffic_limit_gb: number
+  traffic_rate: number
   valid_days: number
   device_limit: number
   reset_cycle: 'monthly' | 'every_30d' | 'none'
@@ -247,11 +261,17 @@ const draft = reactive<{
   name: '',
   description: '',
   traffic_limit_gb: 100,
+  traffic_rate: 1,
   valid_days: 0,
   device_limit: 3,
   reset_cycle: 'monthly',
   inbound_bindings: [],
 })
+
+function formatRate(rate?: number): string {
+  const val = typeof rate === 'number' && Number.isFinite(rate) && rate >= 1 ? rate : 1
+  return `${Number(val.toFixed(1))}x`
+}
 
 async function load() {
   try {
@@ -277,6 +297,7 @@ function openCreate() {
   draft.name = ''
   draft.description = ''
   draft.traffic_limit_gb = 100
+  draft.traffic_rate = 1
   draft.valid_days = 0
   draft.device_limit = 3
   draft.reset_cycle = 'monthly'
@@ -289,6 +310,7 @@ function openEdit(p: Plan) {
   draft.name = p.name
   draft.description = p.description
   draft.traffic_limit_gb = p.traffic_limit_gb
+  draft.traffic_rate = p.traffic_rate ?? 1
   draft.valid_days = p.valid_days
   draft.device_limit = p.device_limit
   draft.reset_cycle = p.reset_cycle
@@ -329,6 +351,12 @@ function addBindingFromInbound(inb: XUIInboundSummary) {
 }
 
 async function onSave() {
+  const rate = Number(draft.traffic_rate)
+  const scaled = rate * 10
+  if (!Number.isFinite(rate) || Math.abs(scaled - Math.round(scaled)) > 1e-6 || rate < 1 || rate > 20) {
+    showToast('流量倍率必须在 1.0 至 20.0 之间，且最多保留 1 位小数', 'error')
+    return
+  }
   saving.value = true
   try {
     if (editingId.value) {

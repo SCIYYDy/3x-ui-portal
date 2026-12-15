@@ -386,7 +386,7 @@ systemctl status 3x-ui-portal --no-pager
 
 ---
 
-## Complete Environment Variables Reference (All 19 Variables)
+## Complete Environment Variables Reference (All 20 Variables)
 
 Exact match with [`internal/config/config.go`](../internal/config/config.go):
 
@@ -398,6 +398,7 @@ Exact match with [`internal/config/config.go`](../internal/config/config.go):
 | `PORTAL_DOWNLOADS_DIR` | `<PORTAL_DATA_DIR>/downloads` | Optional custom installer storage directory |
 | `PORTAL_PUBLIC_BASE_URL` | `https://<PORTAL_DOMAIN>` | Public URL for `/sub/:token` & invite links |
 | `PORTAL_JWT_SECRET` | `$(openssl rand -hex 32)` | Strong 64-char hex signing secret (auto-generated if empty) |
+| `PORTAL_SESSION_TTL_HOURS` | `6` | Login session TTL in hours (range `1`–`720`, default `6`) |
 | `PORTAL_COOKIE_SECURE` | `true` *(behind HTTPS)* | Default `false`; set `true` over HTTPS |
 | `PORTAL_TRUST_PROXY` | `true` | Trusts `CF-Connecting-IP` / `X-Forwarded-For` / `X-Real-IP` |
 | `PORTAL_SYNC_INTERVAL` | `60` | Multi-inbound traffic sync interval in seconds (min `5`) |

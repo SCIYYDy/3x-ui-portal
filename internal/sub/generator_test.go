@@ -216,11 +216,16 @@ func TestDetectFormatAndSubscriptionHeaders(t *testing.T) {
 	}
 
 	exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	resetAt := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	u := model.User{
-		TrafficUpBytes:    100,
-		TrafficDownBytes:  200,
-		TrafficLimitBytes: 1000,
-		ExpiresAt:         &exp,
+		TrafficUpBytes:      100,
+		TrafficDownBytes:    200,
+		TrafficUsedBytes:    300,
+		RawTrafficUpBytes:   50,
+		RawTrafficDownBytes: 100,
+		TrafficLimitBytes:   1000,
+		ExpiresAt:           &exp,
+		NextResetAt:         &resetAt,
 	}
 	rec := httptest.NewRecorder()
 	sub.WriteSubscriptionHeaders(rec, u, model.SiteSettings{
@@ -230,13 +235,52 @@ func TestDetectFormatAndSubscriptionHeaders(t *testing.T) {
 	}, sub.FormatClash)
 
 	ui := rec.Header().Get("Subscription-Userinfo")
-	if !strings.Contains(ui, "upload=100; download=200; total=1000;") || !strings.Contains(ui, "expire=") {
-		t.Fatalf("unexpected Subscription-Userinfo: %q", ui)
+	wantUI := "upload=100; download=200; total=1000; expire=" + "1798761600"
+	if ui != wantUI {
+		t.Fatalf("unexpected Subscription-Userinfo: got %q, want %q", ui, wantUI)
+	}
+	if rec.Header().Get("X-Traffic-Used") != "300" {
+		t.Fatalf("expected X-Traffic-Used=300, got %q", rec.Header().Get("X-Traffic-Used"))
+	}
+	if rec.Header().Get("X-Traffic-Total") != "1000" {
+		t.Fatalf("expected X-Traffic-Total=1000, got %q", rec.Header().Get("X-Traffic-Total"))
+	}
+	if rec.Header().Get("X-Traffic-Reset-Date") != "2026-07-01" {
+		t.Fatalf("expected X-Traffic-Reset-Date=2026-07-01, got %q", rec.Header().Get("X-Traffic-Reset-Date"))
+	}
+	if rec.Header().Get("X-Expire-Date") != "2027-01-01" {
+		t.Fatalf("expected X-Expire-Date=2027-01-01, got %q", rec.Header().Get("X-Expire-Date"))
 	}
 	if !strings.HasPrefix(rec.Header().Get("Profile-Title"), "base64:") {
 		t.Fatalf("expected base64 Profile-Title, got %q", rec.Header().Get("Profile-Title"))
 	}
 	if rec.Header().Get("Profile-Update-Interval") != "12" {
 		t.Fatalf("expected Profile-Update-Interval=12, got %q", rec.Header().Get("Profile-Update-Interval"))
+	}
+	// Ensure no header leaks rate or raw traffic
+	for k, vals := range rec.Header() {
+		lk := strings.ToLower(k)
+		lv := strings.ToLower(strings.Join(vals, ","))
+		if strings.Contains(lk, "rate") || strings.Contains(lk, "raw") || strings.Contains(lv, "rate") || strings.Contains(lv, "raw") {
+			t.Fatalf("subscription header leaked rate/raw info: %s: %v", k, vals)
+		}
+	}
+
+	// Unlimited / no-reset / never-expire fallback headers
+	recNever := httptest.NewRecorder()
+	sub.WriteSubscriptionHeaders(recNever, model.User{
+		TrafficUpBytes:    0,
+		TrafficDownBytes:  0,
+		TrafficUsedBytes:  0,
+		TrafficLimitBytes: 0,
+	}, model.SiteSettings{}, sub.FormatV2Ray)
+	if recNever.Header().Get("X-Traffic-Total") != "0" {
+		t.Fatalf("expected X-Traffic-Total=0, got %q", recNever.Header().Get("X-Traffic-Total"))
+	}
+	if recNever.Header().Get("X-Traffic-Reset-Date") != "none" {
+		t.Fatalf("expected X-Traffic-Reset-Date=none, got %q", recNever.Header().Get("X-Traffic-Reset-Date"))
+	}
+	if recNever.Header().Get("X-Expire-Date") != "never" {
+		t.Fatalf("expected X-Expire-Date=never, got %q", recNever.Header().Get("X-Expire-Date"))
 	}
 }

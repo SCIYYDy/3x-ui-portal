@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
@@ -216,5 +219,129 @@ func TestDefaultTutorialsSeededOnce(t *testing.T) {
 	}
 	if len(list2) != len(list1) {
 		t.Fatalf("expected tutorial count unchanged (%d), got %d", len(list1), len(list2))
+	}
+}
+
+func TestLegacySchemaLosslessUpgradeBackfillsRawTrafficOnce(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy_stage_a.db")
+
+	// 1. Construct a legacy SQLite DB without plans.traffic_rate_x10 and users.raw_traffic_* columns.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	legacySchema := `
+CREATE TABLE settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+CREATE TABLE plans (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	traffic_limit_gb REAL NOT NULL DEFAULT 0,
+	valid_days INTEGER NOT NULL DEFAULT 0,
+	device_limit INTEGER NOT NULL DEFAULT 0,
+	reset_cycle TEXT NOT NULL DEFAULT 'monthly',
+	inbound_bindings_json TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+CREATE TABLE users (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	username TEXT NOT NULL UNIQUE,
+	password_hash TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'member',
+	status TEXT NOT NULL DEFAULT 'active',
+	plan_id INTEGER REFERENCES plans(id) ON DELETE SET NULL,
+	sub_token TEXT NOT NULL UNIQUE,
+	client_uuid TEXT NOT NULL,
+	xui_email TEXT NOT NULL UNIQUE,
+	traffic_limit_bytes INTEGER NOT NULL DEFAULT 0,
+	traffic_used_bytes INTEGER NOT NULL DEFAULT 0,
+	traffic_up_bytes INTEGER NOT NULL DEFAULT 0,
+	traffic_down_bytes INTEGER NOT NULL DEFAULT 0,
+	device_limit INTEGER NOT NULL DEFAULT 0,
+	devices_json TEXT NOT NULL DEFAULT '[]',
+	expires_at DATETIME,
+	next_reset_at DATETIME,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		t.Fatalf("exec legacy schema: %v", err)
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := rawDB.Exec(`
+		INSERT INTO plans(name, traffic_limit_gb, valid_days, device_limit, reset_cycle, inbound_bindings_json, created_at, updated_at)
+		VALUES('存量旧套餐', 200, 30, 3, 'monthly', '[{"inbound_id":1,"remark":"Node1"}]', ?, ?)
+	`, nowStr, nowStr); err != nil {
+		t.Fatalf("insert legacy plan: %v", err)
+	}
+
+	const histUp int64 = 40 * 1024 * 1024
+	const histDown int64 = 60 * 1024 * 1024
+	if _, err := rawDB.Exec(`
+		INSERT INTO users(
+			username, password_hash, role, status, plan_id, sub_token, client_uuid, xui_email,
+			traffic_limit_bytes, traffic_used_bytes, traffic_up_bytes, traffic_down_bytes,
+			device_limit, created_at, updated_at
+		) VALUES('legacy_alice', 'h', 'member', 'active', 1, 'tok_legacy', 'uuid-legacy', 'legacy_alice', ?, ?, ?, ?, 3, ?, ?)
+	`, 200*1024*1024*1024, histUp+histDown, histUp, histDown, nowStr, nowStr); err != nil {
+		t.Fatalf("insert legacy user: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// 2. Open with new store.Open -> additive ALTER TABLE + one-time raw_traffic backfill.
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open on legacy db: %v", err)
+	}
+
+	p, err := st.GetPlan(ctx, 1)
+	if err != nil {
+		t.Fatalf("get migrated plan: %v", err)
+	}
+	if p.TrafficRate != 1.0 || p.TrafficRateX10() != 10 {
+		t.Fatalf("expected migrated plan rate=1.0 (10), got %v (%d)", p.TrafficRate, p.TrafficRateX10())
+	}
+
+	u, err := st.GetUserByUsername(ctx, "legacy_alice")
+	if err != nil {
+		t.Fatalf("get migrated user: %v", err)
+	}
+	if u.TrafficUpBytes != histUp || u.TrafficDownBytes != histDown || u.TrafficUsedBytes != histUp+histDown {
+		t.Fatalf("historical billed traffic mutated: %+v", u)
+	}
+	if u.RawTrafficUpBytes != histUp || u.RawTrafficDownBytes != histDown {
+		t.Fatalf("expected raw traffic backfilled to up=%d down=%d, got up=%d down=%d", histUp, histDown, u.RawTrafficUpBytes, u.RawTrafficDownBytes)
+	}
+
+	// 3. Simulate an upstream counter reset after upgrade (billed remains >0, raw becomes 0),
+	//    then reopen DB to ensure the one-time backfill does NOT overwrite legitimate raw=0.
+	if err := st.UpdateUserTrafficWithRaw(ctx, u.ID, histUp, histDown, 0, 0); err != nil {
+		t.Fatalf("update traffic with raw=0: %v", err)
+	}
+	_ = st.Close()
+
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen upgraded db: %v", err)
+	}
+	defer st2.Close()
+
+	u2, err := st2.GetUserByUsername(ctx, "legacy_alice")
+	if err != nil {
+		t.Fatalf("reload user: %v", err)
+	}
+	if u2.RawTrafficUpBytes != 0 || u2.RawTrafficDownBytes != 0 {
+		t.Fatalf("expected one-time backfill not to re-run, got raw up=%d down=%d", u2.RawTrafficUpBytes, u2.RawTrafficDownBytes)
+	}
+	if u2.TrafficUsedBytes != histUp+histDown {
+		t.Fatalf("expected billed traffic preserved at %d, got %d", histUp+histDown, u2.TrafficUsedBytes)
 	}
 }

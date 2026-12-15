@@ -41,6 +41,7 @@ export interface Plan {
   name: string
   description: string
   traffic_limit_gb: number
+  traffic_rate?: number
   valid_days: number
   device_limit: number
   reset_cycle: 'monthly' | 'every_30d' | 'none'
@@ -63,6 +64,8 @@ export interface User {
   traffic_used_bytes: number
   traffic_up_bytes: number
   traffic_down_bytes: number
+  raw_traffic_up_bytes?: number
+  raw_traffic_down_bytes?: number
   device_limit: number
   device_count: number
   expires_at: string | null

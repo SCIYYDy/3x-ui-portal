@@ -17,6 +17,84 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 )
 
+// memberUserDTO intentionally omits raw_traffic_* so members only see billed traffic.
+type memberUserDTO struct {
+	ID                int64                `json:"id"`
+	Username          string               `json:"username"`
+	Role              string               `json:"role"`
+	Status            string               `json:"status"`
+	PlanID            *int64               `json:"plan_id"`
+	PlanName          string               `json:"plan_name,omitempty"`
+	SubToken          string               `json:"sub_token"`
+	ClientUUID        string               `json:"client_uuid"`
+	XUIEmail          string               `json:"xui_email"`
+	TrafficLimitBytes int64                `json:"traffic_limit_bytes"`
+	TrafficUsedBytes  int64                `json:"traffic_used_bytes"`
+	TrafficUpBytes    int64                `json:"traffic_up_bytes"`
+	TrafficDownBytes  int64                `json:"traffic_down_bytes"`
+	DeviceLimit       int                  `json:"device_limit"`
+	DeviceCount       int                  `json:"device_count"`
+	Devices           []model.DeviceRecord `json:"devices,omitempty"`
+	ExpiresAt         *time.Time           `json:"expires_at"`
+	NextResetAt       *time.Time           `json:"next_reset_at"`
+	CreatedAt         time.Time            `json:"created_at"`
+	UpdatedAt         time.Time            `json:"updated_at"`
+}
+
+// memberPlanDTO intentionally omits traffic_rate so members cannot observe billing multipliers.
+type memberPlanDTO struct {
+	ID              int64                      `json:"id"`
+	Name            string                     `json:"name"`
+	Description     string                     `json:"description"`
+	TrafficLimitGB  float64                    `json:"traffic_limit_gb"`
+	ValidDays       int                        `json:"valid_days"`
+	DeviceLimit     int                        `json:"device_limit"`
+	ResetCycle      string                     `json:"reset_cycle"`
+	InboundBindings []model.PlanInboundBinding `json:"inbound_bindings"`
+	CreatedAt       time.Time                  `json:"created_at"`
+	UpdatedAt       time.Time                  `json:"updated_at"`
+}
+
+func toMemberUserDTO(u model.User) memberUserDTO {
+	return memberUserDTO{
+		ID:                u.ID,
+		Username:          u.Username,
+		Role:              u.Role,
+		Status:            u.Status,
+		PlanID:            u.PlanID,
+		PlanName:          u.PlanName,
+		SubToken:          u.SubToken,
+		ClientUUID:        u.ClientUUID,
+		XUIEmail:          u.XUIEmail,
+		TrafficLimitBytes: u.TrafficLimitBytes,
+		TrafficUsedBytes:  u.TrafficUsedBytes,
+		TrafficUpBytes:    u.TrafficUpBytes,
+		TrafficDownBytes:  u.TrafficDownBytes,
+		DeviceLimit:       u.DeviceLimit,
+		DeviceCount:       u.DeviceCount,
+		Devices:           u.Devices,
+		ExpiresAt:         u.ExpiresAt,
+		NextResetAt:       u.NextResetAt,
+		CreatedAt:         u.CreatedAt,
+		UpdatedAt:         u.UpdatedAt,
+	}
+}
+
+func toMemberPlanDTO(p model.Plan) memberPlanDTO {
+	return memberPlanDTO{
+		ID:              p.ID,
+		Name:            p.Name,
+		Description:     p.Description,
+		TrafficLimitGB:  p.TrafficLimitGB,
+		ValidDays:       p.ValidDays,
+		DeviceLimit:     p.DeviceLimit,
+		ResetCycle:      p.ResetCycle,
+		InboundBindings: p.InboundBindings,
+		CreatedAt:       p.CreatedAt,
+		UpdatedAt:       p.UpdatedAt,
+	}
+}
+
 func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	settings, err := s.store.GetSiteSettings(r.Context())
@@ -25,11 +103,12 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var plan *model.Plan
+	var plan *memberPlanDTO
 	nodeCount := 0
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
-			plan = &p
+			dto := toMemberPlanDTO(p)
+			plan = &dto
 			nodeCount = len(p.InboundBindings)
 		}
 	}
@@ -38,7 +117,7 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 	subURL := fmt.Sprintf("%s/sub/%s", baseURL, u.SubToken)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":          u,
+		"user":          toMemberUserDTO(u),
 		"plan":          plan,
 		"site_name":     settings.SiteName,
 		"announcement":  settings.Announcement,
@@ -222,7 +301,7 @@ func (s *Server) handleMemberDownloads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"downloads": out})
 }
 
-// handleDownloadFile serves locally hosted installers without requiring login so users on bare networks can fetch them directly.
+// handleDownloadFile serves locally hosted installers to authenticated users.
 func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	id, err := parseIDParam(r, "id")
 	if err != nil {

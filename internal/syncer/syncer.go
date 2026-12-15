@@ -2,8 +2,10 @@ package syncer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,6 +13,14 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
+
+// PlanChangeSyncResult captures the 3x-ui reconciliation outcome and the fresh raw traffic
+// baseline across the user's new plan inbounds.
+type PlanChangeSyncResult struct {
+	XUIConfigured  bool
+	RawTrafficUp   int64
+	RawTrafficDown int64
+}
 
 type SyncReport struct {
 	Skipped           bool      `json:"skipped"`
@@ -117,19 +127,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 		return report, err
 	}
 
-	inboundMap := make(map[int]xui.Inbound, len(inbounds))
-	// Map: inboundID -> email -> ClientTraffic, and global email -> ClientTraffic
-	statsByInboundEmail := make(map[int]map[string]xui.ClientTraffic, len(inbounds))
-	statsByEmail := make(map[string]xui.ClientTraffic)
-	for _, in := range inbounds {
-		inboundMap[in.ID] = in
-		em := make(map[string]xui.ClientTraffic, len(in.ClientStats))
-		for _, st := range in.ClientStats {
-			em[st.Email] = st
-			statsByEmail[st.Email] = st
-		}
-		statsByInboundEmail[in.ID] = em
-	}
+	inboundMap, statsByInboundEmail, statsByEmail := buildTrafficStatsMaps(inbounds)
 
 	plans, err := s.store.ListPlans(ctx)
 	if err != nil {
@@ -175,6 +173,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 					u.TrafficUpBytes = 0
 					u.TrafficDownBytes = 0
 					u.TrafficUsedBytes = 0
+					u.RawTrafficUpBytes = 0
+					u.RawTrafficDownBytes = 0
 					u.NextResetAt = nextReset
 					report.ResetUsers++
 					continue
@@ -182,37 +182,35 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 			}
 		}
 
-		// 2. Aggregate traffic across all bound inbounds
-		var totalUp, totalDown int64
-		seenEmails := make(map[string]bool)
-		for _, b := range plan.InboundBindings {
-			email := xui.ClientEmailForInbound(u.XUIEmail, b.InboundID)
-			if em, ok := statsByInboundEmail[b.InboundID]; ok {
-				if tr, found := em[email]; found {
-					totalUp += tr.Up
-					totalDown += tr.Down
-					seenEmails[email] = true
-					continue
-				}
-			}
-			if tr, found := statsByEmail[email]; found && !seenEmails[email] {
-				totalUp += tr.Up
-				totalDown += tr.Down
-				seenEmails[email] = true
-			}
+		// 2. Aggregate raw traffic across all bound inbounds and apply incremental plan rate billing.
+		curRawUp, curRawDown := aggregateUserPlanRawTraffic(u, &plan, statsByInboundEmail, statsByEmail)
+
+		deltaUp := curRawUp - u.RawTrafficUpBytes
+		if curRawUp < u.RawTrafficUpBytes {
+			// Upstream counter was reset or client recreated
+			deltaUp = curRawUp
 		}
-		// Fallback: also count plain u.XUIEmail if no per-inbound stats matched
-		if len(seenEmails) == 0 {
-			if tr, found := statsByEmail[u.XUIEmail]; found {
-				totalUp += tr.Up
-				totalDown += tr.Down
-			}
+		deltaDown := curRawDown - u.RawTrafficDownBytes
+		if curRawDown < u.RawTrafficDownBytes {
+			deltaDown = curRawDown
 		}
 
-		if err := s.store.UpdateUserTraffic(ctx, u.ID, totalUp, totalDown); err != nil {
+		rateX10 := int64(plan.TrafficRateX10())
+		var billedDeltaUp, billedDeltaDown int64
+		if deltaUp > 0 {
+			billedDeltaUp = (deltaUp*rateX10 + 5) / 10
+		}
+		if deltaDown > 0 {
+			billedDeltaDown = (deltaDown*rateX10 + 5) / 10
+		}
+
+		newUp := u.TrafficUpBytes + billedDeltaUp
+		newDown := u.TrafficDownBytes + billedDeltaDown
+		totalUsed := newUp + newDown
+
+		if err := s.store.UpdateUserTrafficWithRaw(ctx, u.ID, newUp, newDown, curRawUp, curRawDown); err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("update traffic %s: %v", u.Username, err))
 		}
-		totalUsed := totalUp + totalDown
 
 		// 3. Enforce expiry
 		if expired {
@@ -267,7 +265,9 @@ func buildClientSpec(u model.User, b model.PlanInboundBinding, in xui.Inbound, e
 		Email:      xui.ClientEmailForInbound(u.XUIEmail, b.InboundID),
 		Enable:     enable,
 		LimitIP:    u.DeviceLimit,
-		TotalGB:    u.TrafficLimitBytes,
+		// Keep 3x-ui per-inbound totalGB unlimited (0) so portal syncer centrally enforces
+		// multi-inbound aggregated and rate-multiplied quota (traffic_used_bytes >= traffic_limit_bytes).
+		TotalGB:    0,
 		ExpiryTime: expMs,
 		Flow:       b.Flow,
 		SubID:      fmt.Sprintf("%s-in%d", u.SubToken, b.InboundID),
@@ -349,18 +349,107 @@ func (s *Syncer) RotateUserUUID(ctx context.Context, u model.User, oldUUID strin
 	return nil
 }
 
+func buildTrafficStatsMaps(inbounds []xui.Inbound) (map[int]xui.Inbound, map[int]map[string]xui.ClientTraffic, map[string]xui.ClientTraffic) {
+	inboundMap := make(map[int]xui.Inbound, len(inbounds))
+	statsByInboundEmail := make(map[int]map[string]xui.ClientTraffic, len(inbounds))
+	statsByEmail := make(map[string]xui.ClientTraffic)
+	for _, in := range inbounds {
+		inboundMap[in.ID] = in
+		em := make(map[string]xui.ClientTraffic, len(in.ClientStats))
+		for _, st := range in.ClientStats {
+			em[st.Email] = st
+			statsByEmail[st.Email] = st
+		}
+		statsByInboundEmail[in.ID] = em
+	}
+	return inboundMap, statsByInboundEmail, statsByEmail
+}
+
+func aggregateUserPlanRawTraffic(u model.User, plan *model.Plan, statsByInboundEmail map[int]map[string]xui.ClientTraffic, statsByEmail map[string]xui.ClientTraffic) (int64, int64) {
+	if plan == nil || len(plan.InboundBindings) == 0 {
+		return 0, 0
+	}
+	var curRawUp, curRawDown int64
+	seenEmails := make(map[string]bool)
+	for _, b := range plan.InboundBindings {
+		email := xui.ClientEmailForInbound(u.XUIEmail, b.InboundID)
+		if em, ok := statsByInboundEmail[b.InboundID]; ok {
+			if tr, found := em[email]; found {
+				curRawUp += tr.Up
+				curRawDown += tr.Down
+				seenEmails[email] = true
+				continue
+			}
+		}
+		if tr, found := statsByEmail[email]; found && !seenEmails[email] {
+			curRawUp += tr.Up
+			curRawDown += tr.Down
+			seenEmails[email] = true
+		}
+	}
+	// Fallback: also count plain u.XUIEmail if no per-inbound stats matched
+	if len(seenEmails) == 0 {
+		if tr, found := statsByEmail[u.XUIEmail]; found {
+			curRawUp += tr.Up
+			curRawDown += tr.Down
+		}
+	}
+	if curRawUp < 0 {
+		curRawUp = 0
+	}
+	if curRawDown < 0 {
+		curRawDown = 0
+	}
+	return curRawUp, curRawDown
+}
+
+func inboundHasClient(in xui.Inbound, email, clientKey string) bool {
+	for _, st := range in.ClientStats {
+		if st.Email == email {
+			return true
+		}
+	}
+	if strings.TrimSpace(in.Settings) == "" {
+		return false
+	}
+	var settings struct {
+		Clients []struct {
+			ID       string `json:"id"`
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal([]byte(in.Settings), &settings); err != nil {
+		return false
+	}
+	for _, c := range settings.Clients {
+		if (email != "" && c.Email == email) || (clientKey != "" && (c.ID == clientKey || c.Password == clientKey)) {
+			return true
+		}
+	}
+	return false
+}
+
 // SyncUserPlanChange reconciles a user's 3x-ui clients when their plan/status/quota changes.
 func (s *Syncer) SyncUserPlanChange(ctx context.Context, u model.User, oldPlan, newPlan *model.Plan) error {
+	_, err := s.SyncUserPlanChangeWithBaseline(ctx, u, oldPlan, newPlan)
+	return err
+}
+
+// SyncUserPlanChangeWithBaseline reconciles a user's 3x-ui clients when their plan/status/quota
+// changes (deleting removed inbounds, updating retained inbounds, and adding newly bound inbounds),
+// then reads the current cumulative raw traffic across newPlan's bound inbounds as the new baseline.
+func (s *Syncer) SyncUserPlanChangeWithBaseline(ctx context.Context, u model.User, oldPlan, newPlan *model.Plan) (PlanChangeSyncResult, error) {
 	cli, _, err := s.newXUIClient(ctx)
 	if err != nil {
 		if err == xui.ErrNotConfigured {
-			return nil
+			return PlanChangeSyncResult{XUIConfigured: false}, nil
 		}
-		return err
+		return PlanChangeSyncResult{}, err
 	}
 	inMap, err := s.fetchInboundMap(ctx, cli)
 	if err != nil {
-		return err
+		return PlanChangeSyncResult{}, err
 	}
 
 	oldBindings := make(map[int]model.PlanInboundBinding)
@@ -379,9 +468,17 @@ func (s *Syncer) SyncUserPlanChange(ctx context.Context, u model.User, oldPlan, 
 	// Remove inbounds that are no longer in newPlan
 	for id, b := range oldBindings {
 		if _, keep := newBindings[id]; !keep {
-			in := inMap[id]
+			in, exists := inMap[id]
+			if !exists {
+				continue
+			}
 			spec := buildClientSpec(u, b, in, false)
-			_ = cli.DeleteClient(ctx, id, spec.Email, spec.ClientKey())
+			if delErr := cli.DeleteClient(ctx, id, spec.Email, spec.ClientKey()); delErr != nil {
+				if inboundHasClient(in, spec.Email, spec.ClientKey()) {
+					return PlanChangeSyncResult{}, fmt.Errorf("delete inbound %d client: %w", id, delErr)
+				}
+				s.logger.Warn("delete old inbound client ignored (client absent)", "user", u.Username, "inbound_id", id, "error", delErr)
+			}
 		}
 	}
 
@@ -390,21 +487,38 @@ func (s *Syncer) SyncUserPlanChange(ctx context.Context, u model.User, oldPlan, 
 		for _, b := range newPlan.InboundBindings {
 			in := inMap[b.InboundID]
 			spec := buildClientSpec(u, b, in, enabled)
-			if _, existed := oldBindings[b.InboundID]; existed {
+			_, existedInOldPlan := oldBindings[b.InboundID]
+			clientPresent := inboundHasClient(in, spec.Email, spec.ClientKey())
+			if existedInOldPlan || clientPresent {
 				if err := cli.UpdateClient(ctx, spec.ClientKey(), spec); err != nil {
 					// Fallback: if client did not exist yet, try add
 					if addErr := cli.AddClient(ctx, spec); addErr != nil {
-						return fmt.Errorf("sync inbound %d: %w", b.InboundID, err)
+						return PlanChangeSyncResult{}, fmt.Errorf("sync inbound %d: %w", b.InboundID, err)
 					}
 				}
 			} else {
 				if err := cli.AddClient(ctx, spec); err != nil {
-					return fmt.Errorf("add inbound %d: %w", b.InboundID, err)
+					// Fallback: if client already existed in 3x-ui, try update
+					if updErr := cli.UpdateClient(ctx, spec.ClientKey(), spec); updErr != nil {
+						return PlanChangeSyncResult{}, fmt.Errorf("add inbound %d: %w", b.InboundID, err)
+					}
 				}
 			}
 		}
 	}
-	return nil
+
+	freshInbounds, err := cli.ListInbounds(ctx)
+	if err != nil {
+		return PlanChangeSyncResult{}, fmt.Errorf("refresh inbounds after plan change: %w", err)
+	}
+	_, statsByInboundEmail, statsByEmail := buildTrafficStatsMaps(freshInbounds)
+	rawUp, rawDown := aggregateUserPlanRawTraffic(u, newPlan, statsByInboundEmail, statsByEmail)
+
+	return PlanChangeSyncResult{
+		XUIConfigured:  true,
+		RawTrafficUp:   rawUp,
+		RawTrafficDown: rawDown,
+	}, nil
 }
 
 // ResetUserTrafficNow resets the user's traffic in 3x-ui across all bound inbounds.

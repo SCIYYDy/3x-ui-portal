@@ -10,19 +10,20 @@ import (
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
-	ListenAddr    string
-	DataDir       string
-	DBPath        string
-	DownloadsDir  string
-	JWTSecret     string
-	AdminUser     string
-	AdminPass     string
-	SyncInterval       time.Duration
-	ProbeInterval      time.Duration
-	ProbeIntervalSet   bool
-	PublicBaseURL      string
-	CookieSecure  bool
-	TrustProxy    bool
+	ListenAddr       string
+	DataDir          string
+	DBPath           string
+	DownloadsDir     string
+	JWTSecret        string
+	SessionTTL       time.Duration
+	AdminUser        string
+	AdminPass        string
+	SyncInterval     time.Duration
+	ProbeInterval    time.Duration
+	ProbeIntervalSet bool
+	PublicBaseURL    string
+	CookieSecure     bool
+	TrustProxy       bool
 
 	// Optional initial 3x-ui bootstrap configuration from env.
 	XUIBaseURL            string
@@ -50,12 +51,21 @@ func Load() Config {
 		probeSec = 10
 	}
 
+	sessionTTLHours := getEnvInt("PORTAL_SESSION_TTL_HOURS", 6)
+	if sessionTTLHours < 1 {
+		sessionTTLHours = 1
+	}
+	if sessionTTLHours > 720 {
+		sessionTTLHours = 720
+	}
+
 	return Config{
 		ListenAddr:            getEnv("PORTAL_LISTEN", ":8080"),
 		DataDir:               dataDir,
 		DBPath:                dbPath,
 		DownloadsDir:          downloadsDir,
 		JWTSecret:             os.Getenv("PORTAL_JWT_SECRET"),
+		SessionTTL:            time.Duration(sessionTTLHours) * time.Hour,
 		AdminUser:             strings.TrimSpace(os.Getenv("PORTAL_ADMIN_USER")),
 		AdminPass:             os.Getenv("PORTAL_ADMIN_PASS"),
 		SyncInterval:          time.Duration(syncSec) * time.Second,
