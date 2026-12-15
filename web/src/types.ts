@@ -388,3 +388,58 @@ export interface TrafficManualSampleResponse {
   message?: string
   collector: TrafficCollectorStatus
 }
+
+export type HoneypotState = 'not_configured' | 'active' | 'stale' | 'invalid'
+
+export interface HoneypotBaitPortStat {
+  port: number
+  proto: string
+  service: string
+  hits: number
+  bytes: number
+}
+
+export interface HoneypotBannedIP {
+  ip: string
+  family: 'ipv4' | 'ipv6' | string
+  timeout_seconds: number
+  expires_in_seconds: number
+  hits: number
+  bytes: number
+}
+
+export interface HoneypotSetupGuide {
+  script_repo_path: string
+  script_url: string
+  script_raw_url: string
+  expected_status_path: string
+  quick_start_command: string
+  local_run_command: string
+  unban_command_prefix: string
+  docker_mount_hint: string
+  safety_note: string
+}
+
+export interface HoneypotStatusResponse {
+  state: HoneypotState
+  message?: string
+  warning?: string
+  status_path: string
+  generated_at?: string
+  age_seconds?: number
+  stale_after_seconds?: number
+  host_hostname?: string
+  nft_table?: string
+  ban_timeout_seconds?: number
+  max_entries?: number
+  export_interval_seconds?: number
+  bait_ports: HoneypotBaitPortStat[]
+  whitelist_count: number
+  cf_whitelist_enabled: boolean
+  active_ban_count: number
+  dropped_packets_total: number
+  dropped_bytes_total: number
+  total_matched_ips: number
+  banned_ips: HoneypotBannedIP[]
+  setup_guide: HoneypotSetupGuide
+}

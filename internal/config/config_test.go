@@ -92,3 +92,25 @@ func TestTrafficMonitorConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestHoneypotStatusPathConfig(t *testing.T) {
+	t.Run("default under data dir", func(t *testing.T) {
+		t.Setenv("PORTAL_DATA_DIR", "/var/lib/3x-ui-portal")
+		t.Setenv("PORTAL_HONEYPOT_STATUS_PATH", "")
+		cfg := config.Load()
+		want := "/var/lib/3x-ui-portal/honeypot-status.json"
+		if cfg.HoneypotStatusPath != want {
+			t.Fatalf("expected default HoneypotStatusPath=%q, got %q", want, cfg.HoneypotStatusPath)
+		}
+	})
+
+	t.Run("custom override", func(t *testing.T) {
+		t.Setenv("PORTAL_DATA_DIR", "/data")
+		t.Setenv("PORTAL_HONEYPOT_STATUS_PATH", " /var/lib/3x-ui-portal-honeypot/honeypot-status.json ")
+		cfg := config.Load()
+		want := "/var/lib/3x-ui-portal-honeypot/honeypot-status.json"
+		if cfg.HoneypotStatusPath != want {
+			t.Fatalf("expected custom HoneypotStatusPath=%q, got %q", want, cfg.HoneypotStatusPath)
+		}
+	})
+}

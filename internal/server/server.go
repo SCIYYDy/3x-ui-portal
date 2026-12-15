@@ -166,6 +166,7 @@ func (s *Server) setupRoutes() {
 			adm.Get("/traffic/summary", s.handleAdminTrafficSummary)
 			adm.Get("/traffic/non-node/top", s.handleAdminTrafficNonNodeTop)
 			adm.Post("/traffic/sample", s.handleAdminTrafficSample)
+			adm.Get("/honeypot/status", s.handleAdminHoneypotStatus)
 
 			adm.Get("/plans", s.handleAdminListPlans)
 			adm.Post("/plans", s.handleAdminCreatePlan)

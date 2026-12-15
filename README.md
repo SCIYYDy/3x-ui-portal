@@ -149,6 +149,7 @@ PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 | **成员设备数量硬件限制（HWID）** | 在 `/sub/:token` 自动解析 `X-HWID`、`X-Device-Model`、`X-Device-OS`、`X-Ver-OS`、`X-App-Version` 与真实 IP（兼容 `CF-Connecting-IP` / `X-Forwarded-For`），彻底解决套 CDN 或办公室同出口 Wi-Fi 导致的设备误判；支持 `off` / `track` / `strict` 三种模式、成员滚动 7 天限频自助解绑（默认 2 次）、管理员强制踢出与审计日志，重置订阅时自动清空旧设备。 |
 | **单机节点实时在线探活状态灯** | 后台按 `host:port` 去重定时执行 TCP 或 TCP+TLS（带 SNI、兼容自签证书）探活，实时分级为 `online`（`<1500ms`）/ `degraded`（`>=1500ms`）/ `offline` / `unknown` 并记录近 10 次可用率；成员端仅见脱敏状态灯与延迟，管理端可查详细目标/报错并一键「立即探活」。 |
 | **软件上传托管与教程文档中心** | 支持在后台直接上传客户端安装包（防目录穿越、单文件最高 512 MB、自动计算 SHA256），提供登录后本地直连 `/api/downloads/:id/file` 接口及外部下载源；内置覆盖 `v2rayN`、`Clash Verge Rev`、`Shadowrocket`、`v2rayNG` / `Hiddify` 的中文 Markdown 教程文档（支持在线编辑与 XSS 安全实时预览）。 |
+| **宿主机 `nftables` 端口扫描蜜罐（只读可视化）** | 配套独立宿主机交互脚本 [`scripts/honeypot-nft.sh`](./scripts/honeypot-nft.sh)（前置防自锁 SSH / 3x-ui / 监听端口安全检测、隔离表 `inet xui_honeypot`、双栈 IPv4/IPv6 动态封禁、Cloudflare 回源白名单、systemd/cron 定时导出与一键 `uninstall` 完整回滚）；门户全程保持非 root（UID `10001`）零防火墙写权限，仅读取只读 JSON 快照自动展示诱饵命中分布与 Top 扫描源 IP（未启用时清晰引导宿主机脚本执行方式）。 |
 
 ---
 
@@ -216,6 +217,7 @@ flowchart LR
 | `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | 网卡流量监控采样周期（秒，默认 `300`，最低 `30`，亦可在管理后台动态调整） |
 | `PORTAL_ACCESS_LOG_PATH` | *（空）* | 可选：Nginx / Caddy 访问日志只读路径（留空关闭，用于反代层来源 IP 溯源） |
 | `PORTAL_CONNTRACK_MODE` | `auto` | Linux 内核 `nf_conntrack` 连接销毁记账模式：`auto`（自动检测权限与内核开关并优雅降级）\| `off` |
+| `PORTAL_HONEYPOT_STATUS_PATH` | `<PORTAL_DATA_DIR>/honeypot-status.json` | 宿主机 `scripts/honeypot-nft.sh` 导出的蜜罐只读状态快照 JSON 路径（门户零防火墙权限，仅只读展示） |
 | `PORTAL_ADMIN_USER` | *（空）* | 可选：首次启动自动初始化管理员用户名；留空则通过 `/setup` 网页向导创建 |
 | `PORTAL_ADMIN_PASS` | *（空）* | 可选：首次启动自动初始化管理员密码；留空则通过 `/setup` 网页向导创建 |
 | `PORTAL_XUI_BASE_URL` | *（空）* | 可选：首次启动预填 `3x-ui` 地址（支持子路径如 `/panel-path`） |
