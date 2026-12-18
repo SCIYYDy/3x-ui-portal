@@ -11,6 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
@@ -192,38 +193,166 @@ func GenerateV2RayBase64(nodes []xui.ParsedNode) (string, error) {
 	return base64.StdEncoding.EncodeToString([]byte(raw)), nil
 }
 
-type clashConfig struct {
-	MixedPort          int              `yaml:"mixed-port"`
-	AllowLan           bool             `yaml:"allow-lan"`
-	Mode               string           `yaml:"mode"`
-	LogLevel           string           `yaml:"log-level"`
-	UnifiedDelay       bool             `yaml:"unified-delay"`
-	TCPConcurrent      bool             `yaml:"tcp-concurrent"`
-	DNS                map[string]any   `yaml:"dns"`
-	Proxies            []map[string]any `yaml:"proxies"`
-	ProxyGroups        []map[string]any `yaml:"proxy-groups"`
-	Rules              []string         `yaml:"rules"`
+const (
+	ClashSelectGroupName   = "🚀 节点选择"
+	ClashFallbackGroupName = "🐟 漏网之鱼"
+)
+
+// RuleProviderSpec describes one ready self-hosted Clash rule-provider to render in YAML.
+type RuleProviderSpec struct {
+	Name     string // "private" | "direct" | "proxy" | "cncidr" | "lancidr"
+	Behavior string // "domain" | "ipcidr"
+	URL      string
+	Interval int // seconds, default 86400
 }
 
-// GenerateClashYAML builds a valid Clash / Mihomo YAML configuration.
+// ClashOptions controls Clash / Mihomo YAML generation.
+type ClashOptions struct {
+	CustomRulesTemplate string
+	AutoGroupName       string
+	AutoURL             string
+	AutoInterval        int
+	AutoTolerance       int
+	AutoTimeout         int
+	AutoLazy            bool
+	WSEarlyData         bool
+	GRPCUserAgent       string
+	RulesetMode         string // "managed" | "manual"
+	RuleProviders       []RuleProviderSpec
+}
+
+// DefaultClashOptions returns sensible defaults compatible with Mihomo / Clash Verge.
+func DefaultClashOptions(customRulesTemplate string) ClashOptions {
+	return ClashOptions{
+		CustomRulesTemplate: customRulesTemplate,
+		AutoGroupName:       model.DefaultClashAutoGroupName,
+		AutoURL:             model.DefaultClashAutoURL,
+		AutoInterval:        model.DefaultClashAutoInterval,
+		AutoTolerance:       model.DefaultClashAutoTolerance,
+		AutoTimeout:         model.DefaultClashAutoTimeout,
+		AutoLazy:            true,
+		WSEarlyData:         true,
+		GRPCUserAgent:       model.DefaultClashGRPCUserAgent,
+		RulesetMode:         model.ClashRulesetModeManual,
+	}
+}
+
+// ClashOptionsFromSettings constructs ClashOptions from persisted SiteSettings and ready providers.
+func ClashOptionsFromSettings(settings model.SiteSettings, readyProviders []RuleProviderSpec) ClashOptions {
+	return ClashOptions{
+		CustomRulesTemplate: settings.ClashRulesTemplate,
+		AutoGroupName:       settings.ClashAutoGroupName,
+		AutoURL:             settings.ClashAutoURL,
+		AutoInterval:        settings.ClashAutoInterval,
+		AutoTolerance:       settings.ClashAutoTolerance,
+		AutoTimeout:         settings.ClashAutoTimeout,
+		AutoLazy:            settings.ClashAutoLazy,
+		WSEarlyData:         settings.ClashWSEarlyData,
+		GRPCUserAgent:       settings.ClashGRPCUserAgent,
+		RulesetMode:         settings.ClashRulesetMode,
+		RuleProviders:       readyProviders,
+	}
+}
+
+type clashConfig struct {
+	MixedPort     int                       `yaml:"mixed-port"`
+	AllowLan      bool                      `yaml:"allow-lan"`
+	Mode          string                    `yaml:"mode"`
+	LogLevel      string                    `yaml:"log-level"`
+	UnifiedDelay  bool                      `yaml:"unified-delay"`
+	TCPConcurrent bool                      `yaml:"tcp-concurrent"`
+	DNS           map[string]any            `yaml:"dns"`
+	Proxies       []map[string]any          `yaml:"proxies"`
+	ProxyGroups   []map[string]any          `yaml:"proxy-groups"`
+	RuleProviders map[string]map[string]any `yaml:"rule-providers,omitempty"`
+	Rules         []string                  `yaml:"rules"`
+}
+
+func normalizeClashOptions(opts ClashOptions) ClashOptions {
+	opts.AutoGroupName = strings.TrimSpace(opts.AutoGroupName)
+	if opts.AutoGroupName == "" ||
+		opts.AutoGroupName == ClashSelectGroupName ||
+		opts.AutoGroupName == ClashFallbackGroupName ||
+		strings.EqualFold(opts.AutoGroupName, "DIRECT") ||
+		strings.EqualFold(opts.AutoGroupName, "REJECT") {
+		opts.AutoGroupName = model.DefaultClashAutoGroupName
+	}
+	opts.AutoURL = strings.TrimSpace(opts.AutoURL)
+	if opts.AutoURL == "" {
+		opts.AutoURL = model.DefaultClashAutoURL
+	}
+	if opts.AutoInterval <= 0 {
+		opts.AutoInterval = model.DefaultClashAutoInterval
+	} else if opts.AutoInterval < 60 {
+		opts.AutoInterval = 60
+	} else if opts.AutoInterval > 3600 {
+		opts.AutoInterval = 3600
+	}
+	if opts.AutoTolerance < 0 {
+		opts.AutoTolerance = 0
+	} else if opts.AutoTolerance > 500 {
+		opts.AutoTolerance = 500
+	}
+	if opts.AutoTimeout <= 0 {
+		opts.AutoTimeout = model.DefaultClashAutoTimeout
+	} else if opts.AutoTimeout < 500 {
+		opts.AutoTimeout = 500
+	} else if opts.AutoTimeout > 10000 {
+		opts.AutoTimeout = 10000
+	}
+	opts.GRPCUserAgent = strings.TrimSpace(opts.GRPCUserAgent)
+	if opts.GRPCUserAgent == "" {
+		opts.GRPCUserAgent = model.DefaultClashGRPCUserAgent
+	}
+	switch strings.ToLower(strings.TrimSpace(opts.RulesetMode)) {
+	case model.ClashRulesetModeManaged:
+		opts.RulesetMode = model.ClashRulesetModeManaged
+	default:
+		opts.RulesetMode = model.ClashRulesetModeManual
+	}
+	return opts
+}
+
+// GenerateClashYAML builds a valid Clash / Mihomo YAML configuration using default options.
 func GenerateClashYAML(nodes []xui.ParsedNode, customRulesTemplate string) (string, error) {
+	return GenerateClashYAMLWithOptions(nodes, DefaultClashOptions(customRulesTemplate))
+}
+
+// GenerateClashYAMLWithOptions builds a valid Clash / Mihomo YAML configuration with full options.
+func GenerateClashYAMLWithOptions(nodes []xui.ParsedNode, opts ClashOptions) (string, error) {
+	opts = normalizeClashOptions(opts)
+
 	proxies := make([]map[string]any, 0, len(nodes))
 	proxyNames := make([]string, 0, len(nodes))
-	usedNames := make(map[string]int)
+	usedNames := map[string]int{
+		ClashSelectGroupName:   1,
+		ClashFallbackGroupName: 1,
+		opts.AutoGroupName:     1,
+		"DIRECT":               1,
+		"REJECT":               1,
+	}
 
 	for _, n := range nodes {
-		name := n.Name
+		name := strings.TrimSpace(n.Name)
 		if name == "" {
 			name = fmt.Sprintf("Node-%d", n.InboundID)
 		}
 		if cnt := usedNames[name]; cnt > 0 {
-			usedNames[name] = cnt + 1
-			name = fmt.Sprintf("%s #%d", name, cnt+1)
+			for {
+				cnt++
+				candidate := fmt.Sprintf("%s #%d", name, cnt)
+				if usedNames[candidate] == 0 {
+					usedNames[name] = cnt
+					usedNames[candidate] = 1
+					name = candidate
+					break
+				}
+			}
 		} else {
 			usedNames[name] = 1
 		}
 
-		p := buildClashProxy(name, n)
+		p := buildClashProxy(name, n, opts)
 		if p == nil {
 			continue
 		}
@@ -231,7 +360,7 @@ func GenerateClashYAML(nodes []xui.ParsedNode, customRulesTemplate string) (stri
 		proxyNames = append(proxyNames, name)
 	}
 
-	selectList := []string{"♻️ 自动测速"}
+	selectList := []string{opts.AutoGroupName}
 	selectList = append(selectList, proxyNames...)
 	selectList = append(selectList, "DIRECT")
 
@@ -242,26 +371,28 @@ func GenerateClashYAML(nodes []xui.ParsedNode, customRulesTemplate string) (stri
 
 	groups := []map[string]any{
 		{
-			"name":    "🚀 节点选择",
+			"name":    ClashSelectGroupName,
 			"type":    "select",
 			"proxies": selectList,
 		},
 		{
-			"name":      "♻️ 自动测速",
+			"name":      opts.AutoGroupName,
 			"type":      "url-test",
-			"url":       "https://www.gstatic.com/generate_204",
-			"interval":  300,
-			"tolerance": 50,
+			"url":       opts.AutoURL,
+			"interval":  opts.AutoInterval,
+			"tolerance": opts.AutoTolerance,
+			"timeout":   opts.AutoTimeout,
+			"lazy":      opts.AutoLazy,
 			"proxies":   autoList,
 		},
 		{
-			"name":    "🐟 漏网之鱼",
+			"name":    ClashFallbackGroupName,
 			"type":    "select",
-			"proxies": []string{"🚀 节点选择", "DIRECT"},
+			"proxies": []string{ClashSelectGroupName, "DIRECT"},
 		},
 	}
 
-	rules := buildClashRules(customRulesTemplate)
+	ruleProviders, rules := buildClashRuleProvidersAndRules(opts)
 
 	cfg := clashConfig{
 		MixedPort:     7890,
@@ -271,15 +402,17 @@ func GenerateClashYAML(nodes []xui.ParsedNode, customRulesTemplate string) (stri
 		UnifiedDelay:  true,
 		TCPConcurrent: true,
 		DNS: map[string]any{
-			"enable":        true,
-			"ipv6":          false,
-			"enhanced-mode": "fake-ip",
-			"nameserver":    []string{"223.5.5.5", "119.29.29.29"},
-			"fallback":      []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+			"enable":             true,
+			"ipv6":               false,
+			"enhanced-mode":      "fake-ip",
+			"fake-ip-range":      "198.18.0.1/16",
+			"default-nameserver": []string{"223.5.5.5", "119.29.29.29"},
+			"nameserver":         []string{"https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"},
 		},
-		Proxies:     proxies,
-		ProxyGroups: groups,
-		Rules:       rules,
+		Proxies:       proxies,
+		ProxyGroups:   groups,
+		RuleProviders: ruleProviders,
+		Rules:         rules,
 	}
 
 	out, err := yaml.Marshal(&cfg)
@@ -289,7 +422,7 @@ func GenerateClashYAML(nodes []xui.ParsedNode, customRulesTemplate string) (stri
 	return string(out), nil
 }
 
-func buildClashProxy(name string, n xui.ParsedNode) map[string]any {
+func buildClashProxy(name string, n xui.ParsedNode, opts ClashOptions) map[string]any {
 	switch strings.ToLower(n.Protocol) {
 	case "vless":
 		p := map[string]any{
@@ -305,7 +438,7 @@ func buildClashProxy(name string, n xui.ParsedNode) map[string]any {
 			p["flow"] = n.Flow
 		}
 		applyClashSecurity(p, n)
-		applyClashTransport(p, n)
+		applyClashTransport(p, n, opts)
 		return p
 
 	case "vmess":
@@ -321,7 +454,7 @@ func buildClashProxy(name string, n xui.ParsedNode) map[string]any {
 			"network": n.Network,
 		}
 		applyClashSecurity(p, n)
-		applyClashTransport(p, n)
+		applyClashTransport(p, n, opts)
 		return p
 
 	case "trojan":
@@ -346,10 +479,17 @@ func buildClashProxy(name string, n xui.ParsedNode) map[string]any {
 		if n.Fingerprint != "" {
 			p["client-fingerprint"] = n.Fingerprint
 		}
+		alpn := n.ALPN
+		if len(alpn) == 0 && n.Network == "grpc" {
+			alpn = []string{"h2"}
+		}
+		if len(alpn) > 0 {
+			p["alpn"] = alpn
+		}
 		if n.AllowInsecure {
 			p["skip-cert-verify"] = true
 		}
-		applyClashTransport(p, n)
+		applyClashTransport(p, n, opts)
 		return p
 
 	case "shadowsocks", "ss":
@@ -389,8 +529,12 @@ func applyClashSecurity(p map[string]any, n xui.ParsedNode) {
 		if n.Fingerprint != "" {
 			p["client-fingerprint"] = n.Fingerprint
 		}
-		if len(n.ALPN) > 0 {
-			p["alpn"] = n.ALPN
+		alpn := n.ALPN
+		if len(alpn) == 0 && n.Network == "grpc" {
+			alpn = []string{"h2"}
+		}
+		if len(alpn) > 0 {
+			p["alpn"] = alpn
 		}
 		if n.AllowInsecure {
 			p["skip-cert-verify"] = true
@@ -418,7 +562,7 @@ func applyClashSecurity(p map[string]any, n xui.ParsedNode) {
 	}
 }
 
-func applyClashTransport(p map[string]any, n xui.ParsedNode) {
+func applyClashTransport(p map[string]any, n xui.ParsedNode, opts ClashOptions) {
 	switch n.Network {
 	case "ws":
 		wsOpts := map[string]any{
@@ -427,13 +571,25 @@ func applyClashTransport(p map[string]any, n xui.ParsedNode) {
 		if n.WSHost != "" {
 			wsOpts["headers"] = map[string]string{"Host": n.WSHost}
 		}
+		if opts.WSEarlyData {
+			wsOpts["max-early-data"] = 2048
+			wsOpts["early-data-header-name"] = "Sec-WebSocket-Protocol"
+		}
 		p["ws-opts"] = wsOpts
 	case "grpc":
+		grpcOpts := map[string]any{}
 		if n.GRPCServiceName != "" {
-			p["grpc-opts"] = map[string]any{
-				"grpc-service-name": n.GRPCServiceName,
-			}
+			grpcOpts["grpc-service-name"] = n.GRPCServiceName
 		}
+		ua := strings.TrimSpace(n.GRPCUserAgent)
+		if ua == "" {
+			ua = strings.TrimSpace(opts.GRPCUserAgent)
+		}
+		if ua == "" {
+			ua = model.DefaultClashGRPCUserAgent
+		}
+		grpcOpts["grpc-user-agent"] = ua
+		p["grpc-opts"] = grpcOpts
 	case "xhttp":
 		xo := map[string]any{
 			"path": n.XHTTPPath,
@@ -448,7 +604,7 @@ func applyClashTransport(p map[string]any, n xui.ParsedNode) {
 	}
 }
 
-func buildClashRules(customTemplate string) []string {
+func parseCustomRules(customTemplate string) []string {
 	var custom []string
 	if strings.TrimSpace(customTemplate) != "" {
 		for _, line := range strings.Split(customTemplate, "\n") {
@@ -463,9 +619,10 @@ func buildClashRules(customTemplate string) []string {
 			}
 		}
 	}
-	if len(custom) > 0 {
-		return custom
-	}
+	return custom
+}
+
+func defaultBuiltinClashRules() []string {
 	return []string{
 		"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
 		"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
@@ -481,17 +638,110 @@ func buildClashRules(customTemplate string) []string {
 		"DOMAIN-SUFFIX,bilibili.com,DIRECT",
 		"DOMAIN-SUFFIX,zhihu.com,DIRECT",
 		"DOMAIN-SUFFIX,feishu.cn,DIRECT",
-		"DOMAIN-SUFFIX,google.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,googleapis.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,github.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,githubusercontent.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,openai.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,anthropic.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,youtube.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,x.com,🚀 节点选择",
-		"DOMAIN-SUFFIX,telegram.org,🚀 节点选择",
+		"DOMAIN-SUFFIX,google.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,googleapis.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,github.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,githubusercontent.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,openai.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,anthropic.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,youtube.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,x.com," + ClashSelectGroupName,
+		"DOMAIN-SUFFIX,telegram.org," + ClashSelectGroupName,
 		"GEOIP,LAN,DIRECT,no-resolve",
 		"GEOIP,CN,DIRECT",
-		"MATCH,🐟 漏网之鱼",
+		"MATCH," + ClashFallbackGroupName,
 	}
+}
+
+func buildClashRuleProvidersAndRules(opts ClashOptions) (map[string]map[string]any, []string) {
+	custom := parseCustomRules(opts.CustomRulesTemplate)
+
+	if opts.RulesetMode == model.ClashRulesetModeManaged && len(opts.RuleProviders) > 0 {
+		byName := make(map[string]RuleProviderSpec, len(opts.RuleProviders))
+		for _, rp := range opts.RuleProviders {
+			name := strings.ToLower(strings.TrimSpace(rp.Name))
+			if name == "" || strings.TrimSpace(rp.URL) == "" {
+				continue
+			}
+			rp.Name = name
+			byName[name] = rp
+		}
+		if len(byName) > 0 {
+			canonicalOrder := []struct {
+				name     string
+				behavior string
+				target   string
+			}{
+				{name: "private", behavior: "domain", target: "DIRECT"},
+				{name: "direct", behavior: "domain", target: "DIRECT"},
+				{name: "proxy", behavior: "domain", target: ClashSelectGroupName},
+				{name: "cncidr", behavior: "ipcidr", target: "DIRECT"},
+				{name: "lancidr", behavior: "ipcidr", target: "DIRECT"},
+			}
+
+			providers := make(map[string]map[string]any, len(byName))
+			rules := make([]string, 0, len(custom)+len(canonicalOrder)+3)
+			rules = append(rules, custom...)
+
+			for _, item := range canonicalOrder {
+				rp, ok := byName[item.name]
+				if !ok {
+					continue
+				}
+				behavior := rp.Behavior
+				if behavior == "" {
+					behavior = item.behavior
+				}
+				interval := rp.Interval
+				if interval <= 0 {
+					interval = 86400
+				}
+				providers[item.name] = map[string]any{
+					"type":     "http",
+					"behavior": behavior,
+					"format":   "yaml",
+					"url":      rp.URL,
+					"path":     fmt.Sprintf("./ruleset/%s.yaml", item.name),
+					"interval": interval,
+				}
+				rules = append(rules, fmt.Sprintf("RULE-SET,%s,%s", item.name, item.target))
+			}
+
+			if len(providers) > 0 {
+				rules = append(rules,
+					"GEOIP,LAN,DIRECT",
+					"GEOIP,CN,DIRECT",
+					"MATCH,"+ClashFallbackGroupName,
+				)
+				return providers, rules
+			}
+		}
+	}
+
+	// Managed mode with no cached rulesets yet: prepend custom rules before lightweight built-in fallback.
+	if opts.RulesetMode == model.ClashRulesetModeManaged {
+		if len(custom) == 0 {
+			return nil, defaultBuiltinClashRules()
+		}
+		hasMatch := false
+		for _, rule := range custom {
+			if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(rule)), "MATCH,") {
+				hasMatch = true
+				break
+			}
+		}
+		if hasMatch {
+			return nil, custom
+		}
+		out := make([]string, 0, len(custom)+len(defaultBuiltinClashRules()))
+		out = append(out, custom...)
+		out = append(out, defaultBuiltinClashRules()...)
+		return nil, out
+	}
+
+	// Manual mode: custom rules replace built-in rules when provided.
+	if len(custom) > 0 {
+		return nil, custom
+	}
+	return nil, defaultBuiltinClashRules()
 }

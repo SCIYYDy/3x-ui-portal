@@ -470,3 +470,87 @@ func TestChaosProbeInvalidHostPortEmptyInboundsAndConcurrencyRace(t *testing.T) 
 		t.Fatalf("unexpected final admin status after race storm: %+v", finalAdmin)
 	}
 }
+
+func TestProbeSingleInboundMultipleCFEndpointsNoConflict(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "probe_multicf.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Start two live local TCP listeners on distinct ports to represent 2 distinct CF endpoints for the same inbound_id=1.
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen 1: %v", err)
+	}
+	defer ln1.Close()
+	go func() {
+		for {
+			c, err := ln1.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen 2: %v", err)
+	}
+	defer ln2.Close()
+	go func() {
+		for {
+			c, err := ln2.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	port1 := ln1.Addr().(*net.TCPAddr).Port
+	port2 := ln2.Addr().(*net.TCPAddr).Port
+
+	xuiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"obj": []xui.Inbound{
+				{ID: 1, Remark: "US-gRPC", Listen: "127.0.0.1", Port: 20443, Protocol: "vless", Enable: true, StreamSettings: `{"network":"grpc","security":"none"}`},
+			},
+		})
+	}))
+	defer xuiSrv.Close()
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{BaseURL: xuiSrv.URL, AuthMode: model.XUIAuthBearer, APIToken: "tok", APIVersion: model.XUIAPIVersionV3}
+	_ = st.SaveSiteSettings(ctx, settings)
+
+	plan, err := st.CreatePlan(ctx, model.Plan{
+		Name: "MultiCF",
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "US-gRPC-01", PublicHost: "127.0.0.1", PublicPort: port1},
+			{InboundID: 1, Remark: "US-gRPC-02", PublicHost: "127.0.0.1", PublicPort: port2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+
+	pr := probe.New(st, time.Minute, nil)
+	adminNodes, err := pr.ProbeOnce(ctx)
+	if err != nil {
+		t.Fatalf("ProbeOnce: %v", err)
+	}
+	if len(adminNodes) != 2 {
+		t.Fatalf("expected 2 distinct admin probe entries for same inbound_id with different targets, got %d: %+v", len(adminNodes), adminNodes)
+	}
+	if adminNodes[0].Target == adminNodes[1].Target || adminNodes[0].Status != probe.StatusOnline || adminNodes[1].Status != probe.StatusOnline {
+		t.Fatalf("unexpected multi-CF admin probe status: %+v", adminNodes)
+	}
+	memberNodes := pr.MemberStatus(ctx, &plan.ID)
+	if len(memberNodes) != 2 || memberNodes[0].Name != "US-gRPC-01" || memberNodes[1].Name != "US-gRPC-02" {
+		t.Fatalf("unexpected multi-CF member probe status: %+v", memberNodes)
+	}
+}

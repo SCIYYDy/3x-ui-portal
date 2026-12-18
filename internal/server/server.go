@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
+	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
@@ -32,18 +34,32 @@ type ctxKey string
 const ctxKeyUser ctxKey = "auth_user"
 
 type Server struct {
-	cfg          config.Config
-	store        *store.Store
-	auth         *auth.Manager
-	syncer       *syncer.Syncer
-	prober       *probe.Prober
-	traffic      *traffic.Collector
-	logger       *slog.Logger
-	loginLimiter *auth.RateLimiter
-	regLimiter   *auth.RateLimiter
+	cfg            config.Config
+	store          *store.Store
+	auth           *auth.Manager
+	syncer         *syncer.Syncer
+	prober         *probe.Prober
+	traffic        *traffic.Collector
+	rulesets       *rulesets.Manager
+	logger         *slog.Logger
+	loginLimiter   *auth.RateLimiter
+	regLimiter     *auth.RateLimiter
 	router         chi.Router
 	nowFunc        func() time.Time
 	maxUploadBytes int64
+}
+
+func resolveRulesetsDir(cfg config.Config) string {
+	if strings.TrimSpace(cfg.RulesetsDir) != "" {
+		return cfg.RulesetsDir
+	}
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		return filepath.Join(cfg.DataDir, "rulesets")
+	}
+	if strings.TrimSpace(cfg.DBPath) != "" && cfg.DBPath != ":memory:" {
+		return filepath.Join(filepath.Dir(cfg.DBPath), "rulesets")
+	}
+	return ""
 }
 
 func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.Syncer, pr *probe.Prober, logger *slog.Logger) *Server {
@@ -54,14 +70,16 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 		pr = probe.New(st, cfg.ProbeInterval, logger)
 	}
 	tc := traffic.New(st, cfg, logger)
+	rs := rulesets.New(st, resolveRulesetsDir(cfg), logger)
 	s := &Server{
-		cfg:          cfg,
-		store:        st,
-		auth:         authMgr,
-		syncer:       sy,
-		prober:       pr,
-		traffic:      tc,
-		logger:       logger,
+		cfg:            cfg,
+		store:          st,
+		auth:           authMgr,
+		syncer:         sy,
+		prober:         pr,
+		traffic:        tc,
+		rulesets:       rs,
+		logger:         logger,
 		loginLimiter:   auth.NewRateLimiter(20, time.Minute),
 		regLimiter:     auth.NewRateLimiter(15, time.Minute),
 		nowFunc:        func() time.Time { return time.Now().UTC() },
@@ -78,6 +96,9 @@ func (s *Server) SetNowFunc(fn func() time.Time) {
 		if s.traffic != nil {
 			s.traffic.SetNowFunc(fn)
 		}
+		if s.rulesets != nil {
+			s.rulesets.SetNowFunc(fn)
+		}
 	}
 }
 
@@ -91,6 +112,18 @@ func (s *Server) SetTrafficCollector(tc *traffic.Collector) {
 // TrafficCollector returns the active traffic collector attached to this server.
 func (s *Server) TrafficCollector() *traffic.Collector {
 	return s.traffic
+}
+
+// SetRulesetsManager replaces the server's ruleset manager (e.g. shared with background Run loop).
+func (s *Server) SetRulesetsManager(rm *rulesets.Manager) {
+	if rm != nil {
+		s.rulesets = rm
+	}
+}
+
+// Rulesets returns the active self-hosted ruleset manager attached to this server.
+func (s *Server) Rulesets() *rulesets.Manager {
+	return s.rulesets
 }
 
 // SetRateLimits allows tests to customize rate limit thresholds.
@@ -122,6 +155,7 @@ func (s *Server) setupRoutes() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	r.Get("/sub/{token}", s.handleSubscription)
+	r.Get("/clash-rules/{file}", s.handlePublicClashRuleset)
 	r.Get("/api/public/site", s.handlePublicSite)
 
 	// Setup & Auth
@@ -153,6 +187,10 @@ func (s *Server) setupRoutes() {
 			adm.Get("/overview", s.handleAdminOverview)
 			adm.Get("/settings", s.handleAdminGetSettings)
 			adm.Put("/settings", s.handleAdminUpdateSettings)
+			adm.Get("/rulesets", s.handleAdminListRulesets)
+			adm.Post("/rulesets/sync", s.handleAdminSyncRulesets)
+			adm.Post("/rulesets/{name}/upload", s.handleAdminUploadRuleset)
+			adm.Post("/rulesets/{name}/restore", s.handleAdminRestoreRuleset)
 			adm.Post("/xui/test", s.handleAdminTestXUI)
 			adm.Get("/xui/inbounds", s.handleAdminListXUIInbounds)
 			adm.Post("/xui/inbounds", s.handleAdminCreateXUIInbound)
@@ -215,7 +253,7 @@ func (s *Server) handleSPA() http.HandlerFunc {
 	fileServer := http.FileServer(http.FS(distFS))
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sub/") {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sub/") || strings.HasPrefix(r.URL.Path, "/clash-rules/") {
 			writeError(w, http.StatusNotFound, "接口不存在")
 			return
 		}

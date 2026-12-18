@@ -4,6 +4,9 @@ import (
 	"encoding/base64"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -282,5 +285,359 @@ func TestDetectFormatAndSubscriptionHeaders(t *testing.T) {
 	}
 	if recNever.Header().Get("X-Expire-Date") != "never" {
 		t.Fatalf("expected X-Expire-Date=never, got %q", recNever.Header().Get("X-Expire-Date"))
+	}
+}
+
+func TestClashCoreFixesAutoGroupAndManagedRulesets(t *testing.T) {
+	inGRPC := xui.Inbound{
+		ID:             1,
+		Remark:         "US-gRPC",
+		Enable:         true,
+		Listen:         "127.0.0.1",
+		Port:           20443,
+		Protocol:       "vless",
+		StreamSettings: `{"network":"grpc","security":"none","grpcSettings":{"serviceName":"origin-svc"}}`,
+	}
+	inWS := xui.Inbound{
+		ID:             2,
+		Remark:         "HK-WS",
+		Enable:         true,
+		Listen:         "127.0.0.1",
+		Port:           20444,
+		Protocol:       "vless",
+		StreamSettings: `{"network":"ws","security":"none","wsSettings":{"path":"/ws-path","host":"ws.example.com"}}`,
+	}
+
+	userUUID := "11111111-2222-3333-4444-555555555555"
+	// Same inbound_id=1 bound to 3 different CF endpoints (RFC 5737 TEST-NET-2)
+	b1 := &model.PlanInboundBinding{
+		InboundID:   1,
+		Remark:      "US-gRPC-01",
+		PublicHost:  "198.51.100.1",
+		PublicPort:  443,
+		SNI:         "edge.example.com",
+		TLSOverride: "tls",
+	}
+	b2 := &model.PlanInboundBinding{
+		InboundID:       1,
+		Remark:          "US-gRPC-02",
+		PublicHost:      "198.51.100.2",
+		PublicPort:      443,
+		SNI:             "edge.example.com",
+		TLSOverride:     "tls",
+		GRPCUserAgent:   "CustomBrowserUA/2.0",
+		GRPCServiceName: "override-svc",
+	}
+	b3 := &model.PlanInboundBinding{
+		InboundID:   1,
+		Remark:      "auto", // intentionally collides with auto group name to verify rename protection
+		PublicHost:  "198.51.100.3",
+		PublicPort:  443,
+		SNI:         "edge.example.com",
+		TLSOverride: "tls",
+	}
+	bWS := &model.PlanInboundBinding{
+		InboundID:   2,
+		Remark:      "HK-WS-CF",
+		PublicHost:  "203.0.113.10",
+		PublicPort:  443,
+		SNI:         "ws.example.com",
+		WSHost:      "ws.example.com",
+		TLSOverride: "tls",
+	}
+
+	nodes := []xui.ParsedNode{
+		xui.ParseInboundNode(inGRPC, b1, "", "", userUUID, "alice"),
+		xui.ParseInboundNode(inGRPC, b2, "", "", userUUID, "alice"),
+		xui.ParseInboundNode(inGRPC, b3, "", "", userUUID, "alice"),
+		xui.ParseInboundNode(inWS, bWS, "", "", userUUID, "alice"),
+	}
+
+	opts := sub.ClashOptions{
+		CustomRulesTemplate: "DOMAIN-SUFFIX,corp.example.com,DIRECT\n# comment\n- DOMAIN-SUFFIX,ai.example.org," + sub.ClashSelectGroupName,
+		AutoGroupName:       "auto",
+		AutoURL:             "https://www.gstatic.com/generate_204",
+		AutoInterval:        180,
+		AutoTolerance:       80,
+		AutoTimeout:         2500,
+		AutoLazy:            true,
+		WSEarlyData:         true,
+		GRPCUserAgent:       "GlobalChromeUA/134.0",
+		RulesetMode:         model.ClashRulesetModeManaged,
+		RuleProviders: []sub.RuleProviderSpec{
+			{Name: "private", Behavior: "domain", URL: "https://portal.example.com/clash-rules/private.txt", Interval: 86400},
+			{Name: "direct", Behavior: "domain", URL: "https://portal.example.com/clash-rules/direct.txt", Interval: 86400},
+			{Name: "proxy", Behavior: "domain", URL: "https://portal.example.com/clash-rules/proxy.txt", Interval: 86400},
+			{Name: "cncidr", Behavior: "ipcidr", URL: "https://portal.example.com/clash-rules/cncidr.txt", Interval: 86400},
+			{Name: "lancidr", Behavior: "ipcidr", URL: "https://portal.example.com/clash-rules/lancidr.txt", Interval: 86400},
+		},
+	}
+
+	ymlStr, err := sub.GenerateClashYAMLWithOptions(nodes, opts)
+	if err != nil {
+		t.Fatalf("GenerateClashYAMLWithOptions: %v", err)
+	}
+
+	var parsed struct {
+		DNS           map[string]any            `yaml:"dns"`
+		Proxies       []map[string]any          `yaml:"proxies"`
+		ProxyGroups   []map[string]any          `yaml:"proxy-groups"`
+		RuleProviders map[string]map[string]any `yaml:"rule-providers"`
+		Rules         []string                  `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal([]byte(ymlStr), &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v\n%s", err, ymlStr)
+	}
+
+	// 1. DNS fix: no fallback, domestic DoH + bootstrap UDP
+	if _, hasFallback := parsed.DNS["fallback"]; hasFallback {
+		t.Fatalf("expected no dns.fallback in Clash YAML, got: %+v", parsed.DNS)
+	}
+	if parsed.DNS["enable"] != true || parsed.DNS["ipv6"] != false || parsed.DNS["enhanced-mode"] != "fake-ip" {
+		t.Fatalf("unexpected dns base flags: %+v", parsed.DNS)
+	}
+	if len(toStrSlice(parsed.DNS["default-nameserver"])) != 2 {
+		t.Fatalf("expected 2 default-nameserver entries, got: %+v", parsed.DNS["default-nameserver"])
+	}
+	ns := toStrSlice(parsed.DNS["nameserver"])
+	if len(ns) != 2 || !strings.HasPrefix(ns[0], "https://") || !strings.HasPrefix(ns[1], "https://") {
+		t.Fatalf("expected 2 domestic DoH nameservers, got: %+v", ns)
+	}
+
+	// 2. gRPC over CF: default global UA + alpn:[h2], per-binding UA & serviceName override
+	if len(parsed.Proxies) != 4 {
+		t.Fatalf("expected 4 proxies, got %d", len(parsed.Proxies))
+	}
+	p0 := parsed.Proxies[0]
+	grpc0, _ := p0["grpc-opts"].(map[string]any)
+	if grpc0["grpc-service-name"] != "origin-svc" || grpc0["grpc-user-agent"] != "GlobalChromeUA/134.0" {
+		t.Fatalf("unexpected proxy[0] grpc-opts: %+v", grpc0)
+	}
+	alpn0 := toStrSlice(p0["alpn"])
+	if len(alpn0) != 1 || alpn0[0] != "h2" {
+		t.Fatalf("expected proxy[0] alpn=[h2], got %+v", alpn0)
+	}
+
+	p1 := parsed.Proxies[1]
+	grpc1, _ := p1["grpc-opts"].(map[string]any)
+	if grpc1["grpc-service-name"] != "override-svc" || grpc1["grpc-user-agent"] != "CustomBrowserUA/2.0" {
+		t.Fatalf("unexpected proxy[1] overridden grpc-opts: %+v", grpc1)
+	}
+
+	// Proxy named "auto" must have been renamed so it does not collide with proxy-group "auto".
+	if parsed.Proxies[2]["name"] == "auto" {
+		t.Fatalf("expected proxy colliding with auto group name to be renamed")
+	}
+
+	// 3. WS 0-RTT Early Data
+	p3 := parsed.Proxies[3]
+	ws3, _ := p3["ws-opts"].(map[string]any)
+	if ws3["max-early-data"] != 2048 || ws3["early-data-header-name"] != "Sec-WebSocket-Protocol" {
+		t.Fatalf("expected WS 0-RTT early data opts, got: %+v", ws3)
+	}
+
+	// Verify WS 0-RTT switch off omits early data keys
+	optsNoED := opts
+	optsNoED.WSEarlyData = false
+	ymlNoED, err := sub.GenerateClashYAMLWithOptions(nodes, optsNoED)
+	if err != nil {
+		t.Fatalf("GenerateClashYAMLWithOptions(WSEarlyData=false): %v", err)
+	}
+	if strings.Contains(ymlNoED, "max-early-data") || strings.Contains(ymlNoED, "early-data-header-name") {
+		t.Fatalf("expected no early-data keys when WSEarlyData=false")
+	}
+
+	// 4. Proxy groups consistency & configurable auto parameters
+	if len(parsed.ProxyGroups) != 3 {
+		t.Fatalf("expected 3 proxy-groups, got %d", len(parsed.ProxyGroups))
+	}
+	selGroup := parsed.ProxyGroups[0]
+	autoGroup := parsed.ProxyGroups[1]
+	fallbackGroup := parsed.ProxyGroups[2]
+
+	selProxies := toStrSlice(selGroup["proxies"])
+	if selGroup["name"] != sub.ClashSelectGroupName || len(selProxies) != 6 || selProxies[0] != "auto" || selProxies[len(selProxies)-1] != "DIRECT" {
+		t.Fatalf("unexpected select group: %+v", selGroup)
+	}
+	if autoGroup["name"] != "auto" || autoGroup["type"] != "url-test" ||
+		autoGroup["interval"] != 180 || autoGroup["tolerance"] != 80 ||
+		autoGroup["timeout"] != 2500 || autoGroup["lazy"] != true {
+		t.Fatalf("unexpected auto group: %+v", autoGroup)
+	}
+	if len(toStrSlice(autoGroup["proxies"])) != 4 {
+		t.Fatalf("expected all 4 proxies in auto group, got: %+v", autoGroup["proxies"])
+	}
+	if fallbackGroup["name"] != sub.ClashFallbackGroupName {
+		t.Fatalf("unexpected fallback group: %+v", fallbackGroup)
+	}
+
+	// 5. Rule providers & exact rule ordering
+	if len(parsed.RuleProviders) != 5 {
+		t.Fatalf("expected 5 rule-providers, got %d", len(parsed.RuleProviders))
+	}
+	wantRules := []string{
+		"DOMAIN-SUFFIX,corp.example.com,DIRECT",
+		"DOMAIN-SUFFIX,ai.example.org," + sub.ClashSelectGroupName,
+		"RULE-SET,private,DIRECT",
+		"RULE-SET,direct,DIRECT",
+		"RULE-SET,proxy," + sub.ClashSelectGroupName,
+		"RULE-SET,cncidr,DIRECT",
+		"RULE-SET,lancidr,DIRECT",
+		"GEOIP,LAN,DIRECT",
+		"GEOIP,CN,DIRECT",
+		"MATCH," + sub.ClashFallbackGroupName,
+	}
+	if len(parsed.Rules) != len(wantRules) {
+		t.Fatalf("expected %d rules, got %d: %v", len(wantRules), len(parsed.Rules), parsed.Rules)
+	}
+	for i, want := range wantRules {
+		if parsed.Rules[i] != want {
+			t.Fatalf("rule[%d] = %q, want %q", i, parsed.Rules[i], want)
+		}
+	}
+
+	// 6. Managed mode fallback when no providers are cached yet
+	optsEmpty := opts
+	optsEmpty.RuleProviders = nil
+	ymlFallback, err := sub.GenerateClashYAMLWithOptions(nodes, optsEmpty)
+	if err != nil {
+		t.Fatalf("GenerateClashYAMLWithOptions(fallback): %v", err)
+	}
+	if strings.Contains(ymlFallback, "rule-providers:") {
+		t.Fatalf("expected no rule-providers in fallback mode")
+	}
+	if !strings.Contains(ymlFallback, "DOMAIN-SUFFIX,corp.example.com,DIRECT") || !strings.Contains(ymlFallback, "GEOIP,CN,DIRECT") {
+		t.Fatalf("expected custom prefix + builtin fallback rules")
+	}
+}
+
+func TestSubscriptionFilenameSanitizationAndHeaders(t *testing.T) {
+	cases := []struct {
+		profileName string
+		siteName    string
+		wantCD      string
+	}{
+		{"my-team_sub.yaml", "Site", "attachment; filename=my-team_sub.yaml"},
+		{"", "3x-ui 团队门户", "attachment; filename=3x-ui.yaml"},
+		{"", "纯中文站点", "attachment; filename=portal-clash.yaml"},
+		{"\"evil\"; filename=bad\r\nX-Inject: 1", "Site", "attachment; filename=evil-filenamebad.yaml"},
+		{"../../etc/passwd", "Site", "attachment; filename=etcpasswd.yaml"},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		sub.WriteSubscriptionHeaders(rec, model.User{}, model.SiteSettings{
+			SiteName:         tc.siteName,
+			ClashProfileName: tc.profileName,
+		}, sub.FormatClash)
+		got := rec.Header().Get("Content-Disposition")
+		if got != tc.wantCD {
+			t.Errorf("Content-Disposition(%q, %q) = %q, want %q", tc.profileName, tc.siteName, got, tc.wantCD)
+		}
+		if strings.ContainsAny(got, "\"\r\n\\") {
+			t.Errorf("Content-Disposition contains forbidden chars: %q", got)
+		}
+	}
+}
+
+func toStrSlice(v any) []string {
+	raw, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestGenerateClashYAMLMihomoBinaryCheck(t *testing.T) {
+	if os.Getenv("MIHOMO_VALIDATE") != "1" {
+		t.Skip("set MIHOMO_VALIDATE=1 to run external verge-mihomo kernel validation")
+	}
+	mihomoBin := "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"
+	if _, err := os.Stat(mihomoBin); err != nil {
+		t.Skipf("verge-mihomo binary not found at %s", mihomoBin)
+	}
+
+	inGRPC := xui.Inbound{
+		ID: 1, Remark: "US-gRPC", Enable: true, Listen: "127.0.0.1", Port: 20443, Protocol: "vless",
+		StreamSettings: `{"network":"grpc","security":"none","grpcSettings":{"serviceName":"grpc-main"}}`,
+	}
+	inWS := xui.Inbound{
+		ID: 2, Remark: "HK-WS", Enable: true, Listen: "127.0.0.1", Port: 20444, Protocol: "vless",
+		StreamSettings: `{"network":"ws","security":"none","wsSettings":{"path":"/ws-path","host":"ws.example.com"}}`,
+	}
+	inReality := xui.Inbound{
+		ID: 3, Remark: "US-REALITY", Enable: true, Listen: "0.0.0.0", Port: 443, Protocol: "vless",
+		StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.example.com"],"shortIds":["1a2b"],"settings":{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","fingerprint":"chrome","spiderX":"/"}}}`,
+	}
+	inTrojan := xui.Inbound{
+		ID: 4, Remark: "JP-Trojan-gRPC", Enable: true, Listen: "0.0.0.0", Port: 443, Protocol: "trojan",
+		StreamSettings: `{"network":"grpc","security":"tls","tlsSettings":{"serverName":"tj.example.com"},"grpcSettings":{"serviceName":"tj-grpc"}}`,
+	}
+	uid := "11111111-2222-3333-4444-555555555555"
+	nodes := []xui.ParsedNode{
+		xui.ParseInboundNode(inGRPC, &model.PlanInboundBinding{InboundID: 1, Remark: "US-gRPC-01", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "edge.example.com", TLSOverride: "tls"}, "", "", uid, "alice"),
+		xui.ParseInboundNode(inGRPC, &model.PlanInboundBinding{InboundID: 1, Remark: "US-gRPC-02", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "edge.example.com", TLSOverride: "tls"}, "", "", uid, "alice"),
+		xui.ParseInboundNode(inWS, &model.PlanInboundBinding{InboundID: 2, Remark: "HK-WS-01", PublicHost: "203.0.113.10", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", TLSOverride: "tls"}, "", "", uid, "alice"),
+		xui.ParseInboundNode(inReality, &model.PlanInboundBinding{InboundID: 3, Remark: "US-REALITY-01", PublicHost: "198.51.100.20", PublicPort: 443, Flow: "xtls-rprx-vision"}, "", "", uid, "alice"),
+		xui.ParseInboundNode(inTrojan, nil, "jp.example.com", "", uid, "alice"),
+	}
+
+	opts := sub.ClashOptionsFromSettings(model.SiteSettings{
+		ClashRulesTemplate:    "DOMAIN-SUFFIX,corp.example.com,DIRECT",
+		ClashAutoGroupName:    "auto",
+		ClashAutoURL:          model.DefaultClashAutoURL,
+		ClashAutoInterval:     300,
+		ClashAutoTolerance:    80,
+		ClashAutoTimeout:      2000,
+		ClashAutoLazy:         true,
+		ClashWSEarlyData:      true,
+		ClashGRPCUserAgent:    model.DefaultClashGRPCUserAgent,
+		ClashRulesetMode:      model.ClashRulesetModeManaged,
+		ClashRulesetSyncHours: 24,
+	}, []sub.RuleProviderSpec{
+		{Name: "private", Behavior: "domain", URL: "https://portal.example.com/clash-rules/private.txt", Interval: 86400},
+		{Name: "direct", Behavior: "domain", URL: "https://portal.example.com/clash-rules/direct.txt", Interval: 86400},
+		{Name: "proxy", Behavior: "domain", URL: "https://portal.example.com/clash-rules/proxy.txt", Interval: 86400},
+		{Name: "cncidr", Behavior: "ipcidr", URL: "https://portal.example.com/clash-rules/cncidr.txt", Interval: 86400},
+		{Name: "lancidr", Behavior: "ipcidr", URL: "https://portal.example.com/clash-rules/lancidr.txt", Interval: 86400},
+	})
+
+	yml, err := sub.GenerateClashYAMLWithOptions(nodes, opts)
+	if err != nil {
+		t.Fatalf("GenerateClashYAMLWithOptions: %v", err)
+	}
+
+	homeDir := t.TempDir()
+	rulesetDir := filepath.Join(homeDir, "ruleset")
+	if err := os.MkdirAll(rulesetDir, 0o755); err != nil {
+		t.Fatalf("mkdir ruleset: %v", err)
+	}
+	seedFiles := map[string]string{
+		"private.yaml": "payload:\n  - '+.lan'\n  - '+.local'\n",
+		"direct.yaml":  "payload:\n  - '+.cn'\n  - '+.baidu.com'\n",
+		"proxy.yaml":   "payload:\n  - '+.example.org'\n",
+		"cncidr.yaml":  "payload:\n  - '198.51.100.0/24'\n",
+		"lancidr.yaml": "payload:\n  - '192.168.0.0/16'\n",
+	}
+	for fn, body := range seedFiles {
+		if err := os.WriteFile(filepath.Join(rulesetDir, fn), []byte(body), 0o644); err != nil {
+			t.Fatalf("seed %s: %v", fn, err)
+		}
+	}
+	cfgPath := filepath.Join(homeDir, "generated-clash.yaml")
+	if err := os.WriteFile(cfgPath, []byte(yml), 0o644); err != nil {
+		t.Fatalf("write generated yaml: %v", err)
+	}
+
+	cmd := exec.Command(mihomoBin, "-d", homeDir, "-t", "-f", cfgPath)
+	out, err := cmd.CombinedOutput()
+	t.Logf("verge-mihomo output:\n%s", string(out))
+	if err != nil {
+		t.Fatalf("verge-mihomo validation failed: %v\nYAML:\n%s", err, yml)
 	}
 }

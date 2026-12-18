@@ -7,7 +7,7 @@
         <div class="summary-value">{{ plans.length }}</div>
       </div>
       <div class="summary-item">
-        <div class="summary-label">累计绑定入站</div>
+        <div class="summary-label">累计绑定入口</div>
         <div class="summary-value">{{ planStats.totalBindings }}</div>
       </div>
       <div class="summary-item">
@@ -43,7 +43,7 @@
               <th>有效天数</th>
               <th>设备数</th>
               <th>重置周期</th>
-              <th>绑定入站数</th>
+              <th>绑定入口数</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -147,10 +147,16 @@
 
           <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px; margin-top: 10px;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 8px; flex-wrap: wrap;">
-              <strong>绑定 3x-ui 入站与对外入口覆盖</strong>
+              <div>
+                <strong>绑定 3x-ui 入站与对外入口覆盖</strong>
+                <div class="form-hint" style="margin: 2px 0 0;">
+                  支持同一入站绑定多个 CF 优选入口；3x-ui 客户端同步与流量统计自动按入站 ID 去重。
+                </div>
+              </div>
               <div class="btn-group">
                 <button type="button" class="btn btn-sm" @click="fetchInbounds">拉取 3x-ui 入站</button>
-                <button type="button" class="btn btn-sm" @click="addBinding()">+ 手动添加入站行</button>
+                <button type="button" class="btn btn-sm" @click="openBatchPanel()">批量添加 CF 入口</button>
+                <button type="button" class="btn btn-sm" @click="addBinding()">+ 手动添加入口行</button>
               </div>
             </div>
 
@@ -166,14 +172,106 @@
               </button>
             </div>
 
+            <!-- 批量添加 CF 入口面板 -->
+            <div
+              v-if="showBatchPanel"
+              style="border: 1px solid var(--accent); border-radius: 8px; padding: 12px; margin-bottom: 12px; background: var(--surface-subtle);"
+            >
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+                <strong style="font-size: 13px;">批量添加 CF 入口（同一入站多优选主机）</strong>
+                <button type="button" class="btn btn-sm" @click="showBatchPanel = false">收起</button>
+              </div>
+              <div class="grid-3" style="gap: 10px;">
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">目标 3x-ui 入站 ID</label>
+                  <div style="display: flex; gap: 6px;">
+                    <select
+                      v-if="xuiInbounds.length > 0"
+                      class="select"
+                      :value="batch.inbound_id"
+                      @change="onBatchSelectInbound(($event.target as HTMLSelectElement).value)"
+                    >
+                      <option v-for="inb in xuiInbounds" :key="inb.id" :value="inb.id">
+                        #{{ inb.id }} {{ inb.remark }}
+                      </option>
+                    </select>
+                    <input v-model.number="batch.inbound_id" type="number" min="1" class="input mono" style="width: 90px;" />
+                  </div>
+                </div>
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">节点名前缀（自动编号 -01, -02…）</label>
+                  <input v-model="batch.remark_prefix" class="input" placeholder="例如：US-gRPC" />
+                </div>
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">对外端口 / TLS 覆盖</label>
+                  <div style="display: flex; gap: 6px;">
+                    <input v-model.number="batch.public_port" type="number" min="0" class="input mono" placeholder="443" style="width: 90px;" />
+                    <select v-model="batch.tls_override" class="select">
+                      <option value="">跟随入站</option>
+                      <option value="tls">强制开启 TLS</option>
+                      <option value="none">关闭 TLS</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div class="grid-4" style="gap: 10px;">
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">SNI 覆盖</label>
+                  <input v-model="batch.sni" class="input mono" placeholder="可选" />
+                </div>
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">WS/XHTTP Host</label>
+                  <input v-model="batch.ws_host" class="input mono" placeholder="可选" />
+                </div>
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">WS/XHTTP Path</label>
+                  <input v-model="batch.ws_path" class="input mono" placeholder="可选" />
+                </div>
+                <div class="form-group" style="margin-bottom: 8px;">
+                  <label class="form-label">gRPC ServiceName</label>
+                  <input v-model="batch.grpc_service_name" class="input mono" placeholder="留空跟随入站" />
+                </div>
+              </div>
+              <div class="form-group" style="margin-bottom: 8px;">
+                <label class="form-label">gRPC User-Agent 覆盖</label>
+                <input v-model="batch.grpc_user_agent" class="input mono" placeholder="留空默认浏览器 UA" />
+              </div>
+              <div class="form-group" style="margin-bottom: 10px;">
+                <label class="form-label">CF 入口 IP / 域名列表（每行一个，空行与 # 注释自动忽略）</label>
+                <textarea
+                  v-model="batch.hosts_text"
+                  class="textarea mono"
+                  style="min-height: 92px;"
+                  placeholder="198.51.100.1&#10;198.51.100.2&#10;cf-edge.example.com"
+                />
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                <span class="form-hint" style="margin: 0;">
+                  已解析 {{ parsedBatchHosts.length }} 个入口主机
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="parsedBatchHosts.length === 0"
+                  @click="applyBatchAdd"
+                >
+                  确认追加 {{ parsedBatchHosts.length }} 条入口
+                </button>
+              </div>
+            </div>
+
             <div
               v-for="(b, idx) in draft.inbound_bindings"
               :key="idx"
               style="border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: var(--surface-subtle);"
             >
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                <strong style="font-size: 13px;">入站绑定 #{{ idx + 1 }}</strong>
-                <button type="button" class="btn btn-soft-danger btn-sm" @click="draft.inbound_bindings.splice(idx, 1)">移除</button>
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap;">
+                <strong style="font-size: 13px;">入口绑定 #{{ idx + 1 }}（入站 #{{ b.inbound_id }}）</strong>
+                <div class="btn-group">
+                  <button type="button" class="btn btn-sm" @click="duplicateBinding(idx)">复制</button>
+                  <button type="button" class="btn btn-sm" @click="openBatchPanel(b)">批量扩展</button>
+                  <button type="button" class="btn btn-soft-danger btn-sm" @click="draft.inbound_bindings.splice(idx, 1)">移除</button>
+                </div>
               </div>
               <div class="grid-3">
                 <div class="form-group" style="margin-bottom: 8px;">
@@ -182,33 +280,51 @@
                 </div>
                 <div class="form-group" style="margin-bottom: 8px;">
                   <label class="form-label">对外显示别名</label>
-                  <input v-model="b.remark" class="input" placeholder="例如：香港 CF 优选" />
+                  <input v-model="b.remark" class="input" placeholder="例如：US-gRPC-01" />
                 </div>
                 <div class="form-group" style="margin-bottom: 8px;">
                   <label class="form-label">对外主机 Override</label>
-                  <input v-model="b.public_host" class="input mono" placeholder="cf.example.com" />
+                  <input v-model="b.public_host" class="input mono" placeholder="198.51.100.1 或 cf.example.com" />
                 </div>
               </div>
               <div class="grid-4">
-                <div class="form-group" style="margin-bottom: 0;">
+                <div class="form-group" style="margin-bottom: 8px;">
                   <label class="form-label">对外端口 Override</label>
                   <input v-model.number="b.public_port" type="number" min="0" class="input mono" placeholder="443" />
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
+                <div class="form-group" style="margin-bottom: 8px;">
                   <label class="form-label">SNI 覆盖</label>
                   <input v-model="b.sni" class="input mono" placeholder="可选" />
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
+                <div class="form-group" style="margin-bottom: 8px;">
                   <label class="form-label">WS/XHTTP Host</label>
                   <input v-model="b.ws_host" class="input mono" placeholder="可选" />
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
+                <div class="form-group" style="margin-bottom: 8px;">
                   <label class="form-label">TLS 覆盖</label>
                   <select v-model="b.tls_override" class="select">
                     <option value="">跟随入站</option>
                     <option value="tls">强制开启 TLS（反代443）</option>
                     <option value="none">关闭 TLS</option>
                   </select>
+                </div>
+              </div>
+              <div class="grid-4">
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">WS/XHTTP Path</label>
+                  <input v-model="b.ws_path" class="input mono" placeholder="留空跟随入站" />
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">gRPC ServiceName</label>
+                  <input v-model="b.grpc_service_name" class="input mono" placeholder="留空跟随入站" />
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">gRPC User-Agent</label>
+                  <input v-model="b.grpc_user_agent" class="input mono" placeholder="留空默认浏览器 UA" />
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label class="form-label">Flow（可选）</label>
+                  <input v-model="b.flow" class="input mono" placeholder="xtls-rprx-vision" />
                 </div>
               </div>
             </div>
@@ -235,8 +351,30 @@ const plans = ref<Plan[]>([])
 const xuiInbounds = ref<XUIInboundSummary[]>([])
 const keyword = ref('')
 const showModal = ref(false)
+const showBatchPanel = ref(false)
 const editingId = ref<number | null>(null)
 const saving = ref(false)
+
+const batch = reactive({
+  inbound_id: 1,
+  remark_prefix: 'CF-Node',
+  public_port: 443,
+  sni: '',
+  ws_host: '',
+  ws_path: '',
+  flow: '',
+  tls_override: 'tls' as '' | 'tls' | 'none',
+  grpc_user_agent: '',
+  grpc_service_name: '',
+  hosts_text: '',
+})
+
+const parsedBatchHosts = computed(() => {
+  return batch.hosts_text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+})
 
 const planStats = computed(() => {
   let totalBindings = 0
@@ -305,6 +443,22 @@ function formatRate(rate?: number): string {
   return `${Number(val.toFixed(1))}x`
 }
 
+function normalizeBinding(b: Partial<PlanInboundBinding>): PlanInboundBinding {
+  return {
+    inbound_id: b.inbound_id ?? 1,
+    remark: b.remark ?? '',
+    public_host: b.public_host ?? '',
+    public_port: b.public_port ?? 0,
+    sni: b.sni ?? '',
+    ws_host: b.ws_host ?? '',
+    ws_path: b.ws_path ?? '',
+    flow: b.flow ?? '',
+    tls_override: b.tls_override ?? '',
+    grpc_user_agent: b.grpc_user_agent ?? '',
+    grpc_service_name: b.grpc_service_name ?? '',
+  }
+}
+
 async function load() {
   try {
     const res = await apiGet<{ plans: Plan[] }>('/api/admin/plans')
@@ -326,6 +480,7 @@ async function fetchInbounds() {
 
 function openCreate() {
   editingId.value = null
+  showBatchPanel.value = false
   draft.name = ''
   draft.description = ''
   draft.traffic_limit_gb = 100
@@ -340,6 +495,7 @@ function openCreate() {
 
 function openEdit(p: Plan) {
   editingId.value = p.id
+  showBatchPanel.value = false
   draft.name = p.name
   draft.description = p.description
   draft.traffic_limit_gb = p.traffic_limit_gb
@@ -349,40 +505,121 @@ function openEdit(p: Plan) {
   draft.valid_days = p.valid_days
   draft.device_limit = p.device_limit
   draft.reset_cycle = p.reset_cycle
-  draft.inbound_bindings = JSON.parse(JSON.stringify(p.inbound_bindings || []))
+  draft.inbound_bindings = (p.inbound_bindings || []).map((item) => normalizeBinding(item))
   showModal.value = true
 }
 
 function addBinding() {
-  draft.inbound_bindings.push({
-    inbound_id: 1,
-    remark: '',
-    public_host: '',
-    public_port: 0,
-    sni: '',
-    ws_host: '',
-    ws_path: '',
-    flow: '',
-    tls_override: '',
-  })
+  draft.inbound_bindings.push(normalizeBinding({ inbound_id: 1 }))
 }
 
 function addBindingFromInbound(inb: XUIInboundSummary) {
-  if (draft.inbound_bindings.some((b) => b.inbound_id === inb.id)) {
-    showToast(`入站 #${inb.id} 已在列表中`, 'info')
+  const existingCount = draft.inbound_bindings.filter((b) => b.inbound_id === inb.id).length
+  const baseRemark = (inb.remark || `Inbound-${inb.id}`).trim()
+  const remark = existingCount > 0 ? `${baseRemark}-${String(existingCount + 1).padStart(2, '0')}` : baseRemark
+  draft.inbound_bindings.push(
+    normalizeBinding({
+      inbound_id: inb.id,
+      remark,
+      public_host: '',
+      public_port: 0,
+      sni: inb.sni || '',
+      ws_host: inb.ws_host || '',
+      ws_path: inb.ws_path || '',
+      grpc_service_name: inb.grpc_service_name || '',
+    }),
+  )
+}
+
+function duplicateBinding(idx: number) {
+  const src = draft.inbound_bindings[idx]
+  if (!src) return
+  const sameInboundCount = draft.inbound_bindings.filter((b) => b.inbound_id === src.inbound_id).length
+  const baseRemark = (src.remark || `Node-${src.inbound_id}`).replace(/-\d+$/, '')
+  const copy = normalizeBinding({
+    ...src,
+    remark: `${baseRemark}-${String(sameInboundCount + 1).padStart(2, '0')}`,
+  })
+  draft.inbound_bindings.splice(idx + 1, 0, copy)
+}
+
+function openBatchPanel(template?: PlanInboundBinding) {
+  if (template) {
+    batch.inbound_id = template.inbound_id || 1
+    batch.remark_prefix = (template.remark || `Node-${template.inbound_id}`).replace(/-\d+$/, '')
+    batch.public_port = template.public_port || 443
+    batch.sni = template.sni || ''
+    batch.ws_host = template.ws_host || ''
+    batch.ws_path = template.ws_path || ''
+    batch.flow = template.flow || ''
+    batch.tls_override = template.tls_override || 'tls'
+    batch.grpc_user_agent = template.grpc_user_agent || ''
+    batch.grpc_service_name = template.grpc_service_name || ''
+  } else if (xuiInbounds.value.length > 0) {
+    const first = xuiInbounds.value[0]
+    batch.inbound_id = first.id
+    batch.remark_prefix = first.remark || `Node-${first.id}`
+    batch.public_port = 443
+    batch.sni = first.sni || ''
+    batch.ws_host = first.ws_host || ''
+    batch.ws_path = first.ws_path || ''
+    batch.tls_override = 'tls'
+    batch.grpc_service_name = first.grpc_service_name || ''
+  }
+  batch.hosts_text = ''
+  showBatchPanel.value = true
+}
+
+function onBatchSelectInbound(rawId: string) {
+  const id = Number(rawId)
+  if (!Number.isFinite(id) || id < 1) return
+  batch.inbound_id = id
+  const inb = xuiInbounds.value.find((item) => item.id === id)
+  if (inb) {
+    batch.remark_prefix = inb.remark || `Node-${inb.id}`
+    if (!batch.sni && inb.sni) batch.sni = inb.sni
+    if (!batch.ws_host && inb.ws_host) batch.ws_host = inb.ws_host
+    if (!batch.ws_path && inb.ws_path) batch.ws_path = inb.ws_path
+    if (!batch.grpc_service_name && inb.grpc_service_name) batch.grpc_service_name = inb.grpc_service_name
+  }
+}
+
+function applyBatchAdd() {
+  const hosts = parsedBatchHosts.value
+  if (hosts.length === 0) {
+    showToast('请至少输入一个 CF 入口主机或 IP', 'error')
     return
   }
-  draft.inbound_bindings.push({
-    inbound_id: inb.id,
-    remark: inb.remark,
-    public_host: '',
-    public_port: 0,
-    sni: inb.sni || '',
-    ws_host: inb.ws_host || '',
-    ws_path: inb.ws_path || '',
-    flow: '',
-    tls_override: '',
+  if (!Number.isFinite(Number(batch.inbound_id)) || Number(batch.inbound_id) < 1) {
+    showToast('目标 3x-ui 入站 ID 必须为正整数', 'error')
+    return
+  }
+  const rawPrefix = batch.remark_prefix.trim() || `CF-${batch.inbound_id}`
+  const cleanPrefix = rawPrefix.replace(/-+$/, '')
+  const existingSame = draft.inbound_bindings.filter((b) => b.inbound_id === batch.inbound_id).length
+
+  hosts.forEach((host, i) => {
+    const seq = String(existingSame + i + 1).padStart(2, '0')
+    draft.inbound_bindings.push(
+      normalizeBinding({
+        inbound_id: Number(batch.inbound_id),
+        remark: `${cleanPrefix}-${seq}`,
+        public_host: host,
+        public_port: Number(batch.public_port) || 0,
+        sni: batch.sni.trim(),
+        ws_host: batch.ws_host.trim(),
+        ws_path: batch.ws_path.trim(),
+        flow: batch.flow.trim(),
+        tls_override: batch.tls_override,
+        grpc_user_agent: batch.grpc_user_agent.trim(),
+        grpc_service_name: batch.grpc_service_name.trim(),
+      }),
+    )
   })
+
+  showToast(`已批量追加 ${hosts.length} 条入口绑定`)
+  batch.hosts_text = ''
+  showBatchPanel.value = false
 }
 
 async function onSave() {

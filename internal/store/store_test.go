@@ -676,3 +676,52 @@ func TestChaosRolling7DayUnbindExactBoundaryAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 2 unbinds ok, 8 limited, 0 other; got ok=%d limited=%d other=%d", unbindOK, unbindLimited, unbindOther)
 	}
 }
+
+func TestLegacySiteSettingsMigrationAndClashDefaults(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Simulate an older DB row without any of the new Clash auto / rulesets JSON keys.
+	legacyJSON := `{"site_name":"旧门户","sub_title":"旧订阅","sub_update_interval":12,"clash_rules_template":"DOMAIN-SUFFIX,example.com,DIRECT"}`
+	if err := st.SetRawSetting(ctx, "site_settings", legacyJSON); err != nil {
+		t.Fatalf("SetRawSetting legacy: %v", err)
+	}
+
+	cfg, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSiteSettings: %v", err)
+	}
+	if cfg.SiteName != "旧门户" || cfg.ClashRulesTemplate != "DOMAIN-SUFFIX,example.com,DIRECT" {
+		t.Fatalf("legacy fields lost: %+v", cfg)
+	}
+	if cfg.ClashAutoGroupName != "auto" || cfg.ClashAutoInterval != 300 || cfg.ClashAutoTolerance != 80 || cfg.ClashAutoTimeout != 2000 {
+		t.Fatalf("unexpected default Clash auto params: %+v", cfg)
+	}
+	if !cfg.ClashAutoLazy || !cfg.ClashWSEarlyData {
+		t.Fatalf("expected ClashAutoLazy=true and ClashWSEarlyData=true by default on legacy migration")
+	}
+	if cfg.ClashGRPCUserAgent == "" || cfg.ClashRulesetMode != model.ClashRulesetModeManaged || cfg.ClashRulesetSyncHours != 24 {
+		t.Fatalf("unexpected default ruleset settings: %+v", cfg)
+	}
+	if len(cfg.ClashRulesets) != 5 {
+		t.Fatalf("expected 5 default rulesets, got %d", len(cfg.ClashRulesets))
+	}
+
+	// Explicit false / 0 values must persist cleanly without snapping back to defaults.
+	cfg.ClashAutoLazy = false
+	cfg.ClashWSEarlyData = false
+	cfg.ClashAutoTolerance = 0
+	cfg.ClashRulesetSyncHours = 0
+	cfg.ClashRulesetMode = model.ClashRulesetModeManual
+	cfg.ClashProfileName = "custom-clash"
+	if err := st.SaveSiteSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSiteSettings: %v", err)
+	}
+	reloaded, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatalf("reload settings: %v", err)
+	}
+	if reloaded.ClashAutoLazy || reloaded.ClashWSEarlyData || reloaded.ClashAutoTolerance != 0 || reloaded.ClashRulesetSyncHours != 0 || reloaded.ClashRulesetMode != model.ClashRulesetModeManual || reloaded.ClashProfileName != "custom-clash" {
+		t.Fatalf("explicit false/0 settings did not persist: %+v", reloaded)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
@@ -40,10 +41,22 @@ func (s *Store) SetRawSetting(ctx context.Context, key, val string) error {
 
 func DefaultSiteSettings() model.SiteSettings {
 	return model.SiteSettings{
-		SiteName:              "3x-ui 团队门户",
-		Announcement:          "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
-		SubTitle:              "团队节点订阅",
-		SubUpdateInterval:     24,
+		SiteName:                     "3x-ui 团队门户",
+		Announcement:                 "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
+		SubTitle:                     "团队节点订阅",
+		SubUpdateInterval:            24,
+		ClashProfileName:             "",
+		ClashAutoGroupName:           model.DefaultClashAutoGroupName,
+		ClashAutoURL:                 model.DefaultClashAutoURL,
+		ClashAutoInterval:            model.DefaultClashAutoInterval,
+		ClashAutoTolerance:           model.DefaultClashAutoTolerance,
+		ClashAutoTimeout:             model.DefaultClashAutoTimeout,
+		ClashAutoLazy:                true,
+		ClashWSEarlyData:             true,
+		ClashGRPCUserAgent:           model.DefaultClashGRPCUserAgent,
+		ClashRulesetMode:             model.ClashRulesetModeManaged,
+		ClashRulesetSyncHours:        model.DefaultClashRulesetSyncHrs,
+		ClashRulesets:                model.DefaultClashRulesets(),
 		HWIDEnforceMode:              model.HWIDModeTrack,
 		SelfUnbindWeeklyLimit:        2,
 		ProbeIntervalSeconds:         120,
@@ -58,6 +71,35 @@ func DefaultSiteSettings() model.SiteSettings {
 	}
 }
 
+func normalizeClashRulesets(input []model.ClashRulesetConfig) []model.ClashRulesetConfig {
+	defaults := model.DefaultClashRulesets()
+	byName := make(map[string]model.ClashRulesetConfig, len(input))
+	for _, item := range input {
+		name := strings.ToLower(strings.TrimSpace(item.Name))
+		if name == "" {
+			continue
+		}
+		byName[name] = item
+	}
+	out := make([]model.ClashRulesetConfig, 0, len(defaults))
+	for _, def := range defaults {
+		merged := def
+		if cur, ok := byName[def.Name]; ok {
+			if u := strings.TrimSpace(cur.UpstreamURL); u != "" {
+				merged.UpstreamURL = u
+			}
+			switch strings.ToLower(strings.TrimSpace(cur.Source)) {
+			case model.ClashRulesetSourceUploaded:
+				merged.Source = model.ClashRulesetSourceUploaded
+			default:
+				merged.Source = model.ClashRulesetSourceURL
+			}
+		}
+		out = append(out, merged)
+	}
+	return out
+}
+
 func normalizeSiteSettings(cfg *model.SiteSettings) {
 	def := DefaultSiteSettings()
 	if cfg.SiteName == "" {
@@ -69,6 +111,50 @@ func normalizeSiteSettings(cfg *model.SiteSettings) {
 	if cfg.SubUpdateInterval <= 0 {
 		cfg.SubUpdateInterval = 24
 	}
+	cfg.ClashProfileName = strings.TrimSpace(cfg.ClashProfileName)
+	cfg.ClashAutoGroupName = strings.TrimSpace(cfg.ClashAutoGroupName)
+	if cfg.ClashAutoGroupName == "" {
+		cfg.ClashAutoGroupName = model.DefaultClashAutoGroupName
+	}
+	cfg.ClashAutoURL = strings.TrimSpace(cfg.ClashAutoURL)
+	if cfg.ClashAutoURL == "" {
+		cfg.ClashAutoURL = model.DefaultClashAutoURL
+	}
+	if cfg.ClashAutoInterval <= 0 {
+		cfg.ClashAutoInterval = model.DefaultClashAutoInterval
+	} else if cfg.ClashAutoInterval < 60 {
+		cfg.ClashAutoInterval = 60
+	} else if cfg.ClashAutoInterval > 3600 {
+		cfg.ClashAutoInterval = 3600
+	}
+	if cfg.ClashAutoTolerance < 0 {
+		cfg.ClashAutoTolerance = 0
+	} else if cfg.ClashAutoTolerance > 500 {
+		cfg.ClashAutoTolerance = 500
+	}
+	if cfg.ClashAutoTimeout <= 0 {
+		cfg.ClashAutoTimeout = model.DefaultClashAutoTimeout
+	} else if cfg.ClashAutoTimeout < 500 {
+		cfg.ClashAutoTimeout = 500
+	} else if cfg.ClashAutoTimeout > 10000 {
+		cfg.ClashAutoTimeout = 10000
+	}
+	cfg.ClashGRPCUserAgent = strings.TrimSpace(cfg.ClashGRPCUserAgent)
+	if cfg.ClashGRPCUserAgent == "" {
+		cfg.ClashGRPCUserAgent = model.DefaultClashGRPCUserAgent
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.ClashRulesetMode)) {
+	case model.ClashRulesetModeManual:
+		cfg.ClashRulesetMode = model.ClashRulesetModeManual
+	default:
+		cfg.ClashRulesetMode = model.ClashRulesetModeManaged
+	}
+	if cfg.ClashRulesetSyncHours < 0 {
+		cfg.ClashRulesetSyncHours = 0
+	} else if cfg.ClashRulesetSyncHours > 720 {
+		cfg.ClashRulesetSyncHours = 720
+	}
+	cfg.ClashRulesets = normalizeClashRulesets(cfg.ClashRulesets)
 	switch cfg.HWIDEnforceMode {
 	case model.HWIDModeOff, model.HWIDModeTrack, model.HWIDModeStrict:
 	default:

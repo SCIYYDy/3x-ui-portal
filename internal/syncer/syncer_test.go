@@ -36,6 +36,7 @@ type fakeXUIBackend struct {
 	addCalls    []string
 	updateCalls []string
 	deleteCalls []string
+	resetCalls  []string
 }
 
 func newFakeXUIBackend() *fakeXUIBackend {
@@ -142,6 +143,7 @@ func (f *fakeXUIBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			c.Up = 0
 			c.Down = 0
 		}
+		f.resetCalls = append(f.resetCalls, email)
 		f.mu.Unlock()
 		_, _ = w.Write([]byte(`{"success":true}`))
 
@@ -719,5 +721,185 @@ func TestChaosSyncerHugeDeltaOverflowAndDisabledUserPreservation(t *testing.T) {
 	bannedAfter, _ := st.GetUserByID(ctx, uDisabled.ID)
 	if bannedAfter.Status != model.UserStatusDisabled {
 		t.Fatalf("manually disabled user must remain disabled after expiry sync, got %s", bannedAfter.Status)
+	}
+}
+
+func TestSyncerMultiCFEndpointsSameInboundDeduplication(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "syncer_multicf.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	backend := newFakeXUIBackend()
+	ts := httptest.NewServer(backend)
+	defer ts.Close()
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{
+		BaseURL:    ts.URL,
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   "test-token",
+		APIVersion: model.XUIAPIVersionV3,
+	}
+	if err := st.SaveSiteSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	// Plan binds inbound 1 THREE times with 3 distinct CF IPs (RFC 5737) + inbound 2 once.
+	planMultiCF, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "MultiCF-Plan",
+		TrafficLimitGB: 10,
+		TrafficRate:    1.5,
+		ValidDays:      30,
+		DeviceLimit:    3,
+		ResetCycle:     model.ResetCycleMonthly,
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "US-gRPC-01", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "edge.example.com", TLSOverride: "tls"},
+			{InboundID: 1, Remark: "US-gRPC-02", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "edge.example.com", TLSOverride: "tls"},
+			{InboundID: 1, Remark: "US-gRPC-03", PublicHost: "198.51.100.3", PublicPort: 443, SNI: "edge.example.com", TLSOverride: "tls"},
+			{InboundID: 2, Remark: "HK-WS-01", PublicHost: "203.0.113.10", PublicPort: 443, SNI: "ws.example.com", TLSOverride: "tls"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create planMultiCF: %v", err)
+	}
+
+	planSingle, err := st.CreatePlan(ctx, model.Plan{
+		Name:           "Single-Plan",
+		TrafficLimitGB: 20,
+		TrafficRate:    1.0,
+		ValidDays:      30,
+		DeviceLimit:    5,
+		ResetCycle:     model.ResetCycleMonthly,
+		InboundBindings: []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "US-gRPC-01", PublicHost: "198.51.100.1", PublicPort: 443},
+			{InboundID: 1, Remark: "US-gRPC-02", PublicHost: "198.51.100.2", PublicPort: 443},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create planSingle: %v", err)
+	}
+
+	u, err := st.CreateUser(ctx, model.User{
+		Username:          "cfuser",
+		PasswordHash:      "hash",
+		Role:              model.RoleMember,
+		Status:            model.UserStatusActive,
+		PlanID:            &planMultiCF.ID,
+		SubToken:          "tok-cfuser",
+		ClientUUID:        "uuid-cfuser-1",
+		XUIEmail:          "cfuser",
+		TrafficLimitBytes: planMultiCF.TrafficLimitBytes(),
+		DeviceLimit:       3,
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	sy := syncer.New(st, time.Minute, nil)
+
+	// 1. ProvisionUser must call AddClient ONCE per unique inbound_id (2 total, NOT 4).
+	if err := sy.ProvisionUser(ctx, u, planMultiCF); err != nil {
+		t.Fatalf("ProvisionUser: %v", err)
+	}
+	backend.mu.Lock()
+	addCount := len(backend.addCalls)
+	backend.mu.Unlock()
+	if addCount != 2 {
+		t.Fatalf("expected 2 AddClient calls (deduped by inbound_id), got %d: %v", addCount, backend.addCalls)
+	}
+
+	// 2. Traffic aggregation must NOT triple-count inbound 1!
+	const MB = int64(1024 * 1024)
+	backend.mu.Lock()
+	backend.clients["cfuser-in1"].Up = 100 * MB
+	backend.clients["cfuser-in1"].Down = 200 * MB
+	backend.clients["cfuser-in2"].Up = 20 * MB
+	backend.clients["cfuser-in2"].Down = 40 * MB
+	backend.mu.Unlock()
+
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := sy.SyncOnce(ctx, t0); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	uAfter, _ := st.GetUserByID(ctx, u.ID)
+	// Raw = (100+20)MB up, (200+40)MB down -> at 1.5x = 180MB up, 360MB down, 540MB total
+	if uAfter.RawTrafficUpBytes != 120*MB || uAfter.RawTrafficDownBytes != 240*MB {
+		t.Fatalf("traffic was over-counted! got raw up=%d down=%d, want up=%d down=%d",
+			uAfter.RawTrafficUpBytes, uAfter.RawTrafficDownBytes, 120*MB, 240*MB)
+	}
+	if uAfter.TrafficUpBytes != 180*MB || uAfter.TrafficDownBytes != 360*MB || uAfter.TrafficUsedBytes != 540*MB {
+		t.Fatalf("billed traffic mismatch: got up=%d down=%d used=%d, want 180/360/540 MB",
+			uAfter.TrafficUpBytes, uAfter.TrafficDownBytes, uAfter.TrafficUsedBytes)
+	}
+
+	// 3. RotateUserUUID must call UpdateClient ONCE per unique inbound_id (2 total, NOT 4).
+	backend.mu.Lock()
+	backend.updateCalls = nil
+	backend.mu.Unlock()
+	uRot := uAfter
+	uRot.ClientUUID = "uuid-cfuser-2"
+	if err := sy.RotateUserUUID(ctx, uRot, "uuid-cfuser-1", planMultiCF); err != nil {
+		t.Fatalf("RotateUserUUID: %v", err)
+	}
+	backend.mu.Lock()
+	rotUpdates := len(backend.updateCalls)
+	backend.mu.Unlock()
+	if rotUpdates != 2 {
+		t.Fatalf("expected 2 UpdateClient calls on RotateUserUUID, got %d: %v", rotUpdates, backend.updateCalls)
+	}
+
+	// 4. SyncUserPlanChangeWithBaseline (limitIp update + plan migration from MultiCF -> Single):
+	// Should update inbound 1 ONCE, delete inbound 2 ONCE, and return deduplicated baseline for inbound 1.
+	backend.mu.Lock()
+	backend.updateCalls = nil
+	backend.deleteCalls = nil
+	backend.mu.Unlock()
+	uMigrated := uRot
+	uMigrated.DeviceLimit = 5
+	res, err := sy.SyncUserPlanChangeWithBaseline(ctx, uMigrated, &planMultiCF, &planSingle)
+	if err != nil {
+		t.Fatalf("SyncUserPlanChangeWithBaseline: %v", err)
+	}
+	backend.mu.Lock()
+	updCnt := len(backend.updateCalls)
+	delCnt := len(backend.deleteCalls)
+	limitIn1 := backend.clients["cfuser-in1"].LimitIP
+	backend.mu.Unlock()
+	if updCnt != 1 || delCnt != 1 || limitIn1 != 5 {
+		t.Fatalf("expected 1 update + 1 delete + limitIp=5, got upd=%d del=%d limitIp=%d", updCnt, delCnt, limitIn1)
+	}
+	if res.RawTrafficUp != 100*MB || res.RawTrafficDown != 200*MB {
+		t.Fatalf("expected deduped baseline 100/200 MB, got up=%d down=%d", res.RawTrafficUp, res.RawTrafficDown)
+	}
+
+	// 5. ResetUserTrafficNow must call ResetClientTraffic ONCE for inbound 1 (even though planSingle binds inbound 1 twice).
+	backend.mu.Lock()
+	backend.resetCalls = nil
+	backend.mu.Unlock()
+	if err := sy.ResetUserTrafficNow(ctx, uMigrated, planSingle); err != nil {
+		t.Fatalf("ResetUserTrafficNow: %v", err)
+	}
+	backend.mu.Lock()
+	resetCnt := len(backend.resetCalls)
+	backend.mu.Unlock()
+	if resetCnt != 1 {
+		t.Fatalf("expected 1 ResetClientTraffic call, got %d: %v", resetCnt, backend.resetCalls)
+	}
+
+	// 6. DeleteUserClients must call DeleteClient ONCE for inbound 1.
+	backend.mu.Lock()
+	backend.deleteCalls = nil
+	backend.mu.Unlock()
+	if err := sy.DeleteUserClients(ctx, uMigrated, &planSingle); err != nil {
+		t.Fatalf("DeleteUserClients: %v", err)
+	}
+	backend.mu.Lock()
+	finalDelCnt := len(backend.deleteCalls)
+	backend.mu.Unlock()
+	if finalDelCnt != 1 {
+		t.Fatalf("expected 1 DeleteClient call, got %d: %v", finalDelCnt, backend.deleteCalls)
 	}
 }
