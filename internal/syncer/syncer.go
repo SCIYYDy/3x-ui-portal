@@ -300,10 +300,33 @@ func (s *Syncer) fetchInboundMap(ctx context.Context, cli *xui.Client) (map[int]
 	return m, nil
 }
 
-// ProvisionUser adds the user's client across all inbounds bound to the plan.
+// uniqueInboundBindings deduplicates plan inbound bindings by InboundID, preserving first-seen
+// order so a single 3x-ui inbound bound to multiple public/CF endpoints only triggers one
+// 3x-ui client mutation and is only counted once during traffic aggregation.
+func uniqueInboundBindings(bindings []model.PlanInboundBinding) []model.PlanInboundBinding {
+	if len(bindings) == 0 {
+		return nil
+	}
+	seen := make(map[int]int, len(bindings))
+	out := make([]model.PlanInboundBinding, 0, len(bindings))
+	for _, b := range bindings {
+		if idx, ok := seen[b.InboundID]; ok {
+			if strings.TrimSpace(out[idx].Flow) == "" && strings.TrimSpace(b.Flow) != "" {
+				out[idx].Flow = b.Flow
+			}
+			continue
+		}
+		seen[b.InboundID] = len(out)
+		out = append(out, b)
+	}
+	return out
+}
+
+// ProvisionUser adds the user's client across all unique inbounds bound to the plan.
 // If any inbound fails, previously added inbounds in this batch are rolled back.
 func (s *Syncer) ProvisionUser(ctx context.Context, u model.User, plan model.Plan) error {
-	if len(plan.InboundBindings) == 0 {
+	bindings := uniqueInboundBindings(plan.InboundBindings)
+	if len(bindings) == 0 {
 		return nil
 	}
 	cli, _, err := s.newXUIClient(ctx)
@@ -316,7 +339,7 @@ func (s *Syncer) ProvisionUser(ctx context.Context, u model.User, plan model.Pla
 	}
 
 	var created []xui.ClientSpec
-	for _, b := range plan.InboundBindings {
+	for _, b := range bindings {
 		in := inMap[b.InboundID]
 		spec := buildClientSpec(u, b, in, u.Status == model.UserStatusActive)
 		if err := cli.AddClient(ctx, spec); err != nil {
@@ -331,9 +354,10 @@ func (s *Syncer) ProvisionUser(ctx context.Context, u model.User, plan model.Pla
 	return nil
 }
 
-// RotateUserUUID updates all bound inbound clients with the user's new ClientUUID & SubToken.
+// RotateUserUUID updates all unique bound inbound clients with the user's new ClientUUID & SubToken.
 func (s *Syncer) RotateUserUUID(ctx context.Context, u model.User, oldUUID string, plan model.Plan) error {
-	if len(plan.InboundBindings) == 0 {
+	bindings := uniqueInboundBindings(plan.InboundBindings)
+	if len(bindings) == 0 {
 		return nil
 	}
 	cli, _, err := s.newXUIClient(ctx)
@@ -348,7 +372,7 @@ func (s *Syncer) RotateUserUUID(ctx context.Context, u model.User, oldUUID strin
 		return err
 	}
 	enabled := u.Status == model.UserStatusActive
-	for _, b := range plan.InboundBindings {
+	for _, b := range bindings {
 		in := inMap[b.InboundID]
 		spec := buildClientSpec(u, b, in, enabled)
 		oldKey := oldUUID
@@ -382,10 +406,14 @@ func aggregateUserPlanRawTraffic(u model.User, plan *model.Plan, statsByInboundE
 	if plan == nil || len(plan.InboundBindings) == 0 {
 		return 0, 0
 	}
+	bindings := uniqueInboundBindings(plan.InboundBindings)
 	var curRawUp, curRawDown int64
-	seenEmails := make(map[string]bool)
-	for _, b := range plan.InboundBindings {
+	seenEmails := make(map[string]bool, len(bindings))
+	for _, b := range bindings {
 		email := xui.ClientEmailForInbound(u.XUIEmail, b.InboundID)
+		if seenEmails[email] {
+			continue
+		}
 		if em, ok := statsByInboundEmail[b.InboundID]; ok {
 			if tr, found := em[email]; found {
 				curRawUp += tr.Up
@@ -394,7 +422,7 @@ func aggregateUserPlanRawTraffic(u model.User, plan *model.Plan, statsByInboundE
 				continue
 			}
 		}
-		if tr, found := statsByEmail[email]; found && !seenEmails[email] {
+		if tr, found := statsByEmail[email]; found {
 			curRawUp += tr.Up
 			curRawDown += tr.Down
 			seenEmails[email] = true
@@ -504,13 +532,15 @@ func (s *Syncer) SyncUserPlanChangeWithBaseline(ctx context.Context, u model.Use
 
 	oldBindings := make(map[int]model.PlanInboundBinding)
 	if oldPlan != nil {
-		for _, b := range oldPlan.InboundBindings {
+		for _, b := range uniqueInboundBindings(oldPlan.InboundBindings) {
 			oldBindings[b.InboundID] = b
 		}
 	}
 	newBindings := make(map[int]model.PlanInboundBinding)
+	var uniqueNewBindings []model.PlanInboundBinding
 	if newPlan != nil {
-		for _, b := range newPlan.InboundBindings {
+		uniqueNewBindings = uniqueInboundBindings(newPlan.InboundBindings)
+		for _, b := range uniqueNewBindings {
 			newBindings[b.InboundID] = b
 		}
 	}
@@ -533,8 +563,8 @@ func (s *Syncer) SyncUserPlanChangeWithBaseline(ctx context.Context, u model.Use
 	}
 
 	enabled := u.Status == model.UserStatusActive
-	if newPlan != nil {
-		for _, b := range newPlan.InboundBindings {
+	if len(uniqueNewBindings) > 0 {
+		for _, b := range uniqueNewBindings {
 			in := inMap[b.InboundID]
 			spec := buildClientSpec(u, b, in, enabled)
 			_, existedInOldPlan := oldBindings[b.InboundID]
@@ -590,9 +620,13 @@ func (s *Syncer) ResetUserTrafficNow(ctx context.Context, u model.User, plan mod
 	return s.resetUserInbounds(ctx, cli, u, plan, inMap)
 }
 
-// DeleteUserClients removes a user's clients from 3x-ui.
+// DeleteUserClients removes a user's clients from 3x-ui (deduplicated by inbound_id).
 func (s *Syncer) DeleteUserClients(ctx context.Context, u model.User, plan *model.Plan) error {
-	if plan == nil || len(plan.InboundBindings) == 0 {
+	if plan == nil {
+		return nil
+	}
+	bindings := uniqueInboundBindings(plan.InboundBindings)
+	if len(bindings) == 0 {
 		return nil
 	}
 	cli, _, err := s.newXUIClient(ctx)
@@ -606,7 +640,7 @@ func (s *Syncer) DeleteUserClients(ctx context.Context, u model.User, plan *mode
 	if err != nil {
 		return err
 	}
-	for _, b := range plan.InboundBindings {
+	for _, b := range bindings {
 		in := inMap[b.InboundID]
 		spec := buildClientSpec(u, b, in, false)
 		_ = cli.DeleteClient(ctx, b.InboundID, spec.Email, spec.ClientKey())
@@ -615,7 +649,7 @@ func (s *Syncer) DeleteUserClients(ctx context.Context, u model.User, plan *mode
 }
 
 func (s *Syncer) setUserEnabledInbounds(ctx context.Context, cli *xui.Client, u model.User, plan model.Plan, inMap map[int]xui.Inbound, enable bool) error {
-	for _, b := range plan.InboundBindings {
+	for _, b := range uniqueInboundBindings(plan.InboundBindings) {
 		in := inMap[b.InboundID]
 		spec := buildClientSpec(u, b, in, enable)
 		if err := cli.UpdateClient(ctx, spec.ClientKey(), spec); err != nil {
@@ -626,7 +660,7 @@ func (s *Syncer) setUserEnabledInbounds(ctx context.Context, cli *xui.Client, u 
 }
 
 func (s *Syncer) resetUserInbounds(ctx context.Context, cli *xui.Client, u model.User, plan model.Plan, inMap map[int]xui.Inbound) error {
-	for _, b := range plan.InboundBindings {
+	for _, b := range uniqueInboundBindings(plan.InboundBindings) {
 		email := xui.ClientEmailForInbound(u.XUIEmail, b.InboundID)
 		if err := cli.ResetClientTraffic(ctx, b.InboundID, email); err != nil {
 			return err

@@ -26,6 +26,7 @@ type ParsedNode struct {
 	WSHost          string
 	GRPCServiceName string
 	GRPCAuthority   string
+	GRPCUserAgent   string
 	XHTTPPath       string
 	XHTTPHost       string
 	XHTTPMode       string
@@ -265,6 +266,12 @@ func ParseInboundNode(
 		}
 		if strings.TrimSpace(binding.Flow) != "" {
 			node.Flow = strings.TrimSpace(binding.Flow)
+		}
+		if strings.TrimSpace(binding.GRPCServiceName) != "" {
+			node.GRPCServiceName = strings.TrimSpace(binding.GRPCServiceName)
+		}
+		if strings.TrimSpace(binding.GRPCUserAgent) != "" {
+			node.GRPCUserAgent = strings.TrimSpace(binding.GRPCUserAgent)
 		}
 		switch strings.ToLower(strings.TrimSpace(binding.TLSOverride)) {
 		case "tls":

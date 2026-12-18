@@ -21,6 +21,7 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
@@ -144,6 +145,21 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	}
 	req.PublicBaseURL = strings.TrimRight(strings.TrimSpace(req.PublicBaseURL), "/")
 	req.XUI.BaseURL = strings.TrimRight(strings.TrimSpace(req.XUI.BaseURL), "/")
+
+	if autoURL := strings.TrimSpace(req.ClashAutoURL); autoURL != "" {
+		if err := validateExternalDownloadURL(autoURL); err != nil {
+			writeError(w, http.StatusBadRequest, "auto 测速 URL 格式无效，仅支持 http 或 https 协议")
+			return
+		}
+	}
+	for _, rs := range req.ClashRulesets {
+		if u := strings.TrimSpace(rs.UpstreamURL); u != "" {
+			if err := rulesets.ValidateUpstreamURLSyntax(u); err != nil {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("规则集 %s 上游地址无效: %v", rs.Name, err))
+				return
+			}
+		}
+	}
 
 	if err := s.store.SaveSiteSettings(r.Context(), req); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存配置失败")

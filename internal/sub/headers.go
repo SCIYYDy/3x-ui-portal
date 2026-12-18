@@ -77,10 +77,73 @@ func WriteSubscriptionHeaders(w http.ResponseWriter, u model.User, settings mode
 	w.Header().Set("Cache-Control", "no-store")
 
 	if format == FormatClash {
+		baseName := SanitizeProfileFilename(settings.ClashProfileName, settings.SiteName, model.DefaultClashProfileName)
 		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="portal-clash.yaml"`)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.yaml", baseName))
 	} else {
+		baseName := SanitizeProfileFilename(settings.ClashProfileName, settings.SiteName, "portal-sub")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="portal-sub.txt"`)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%s.txt", baseName))
 	}
+}
+
+// SanitizeProfileFilename produces an unquoted-safe ASCII filename stem free of header injection
+// or path traversal characters. Falls back to siteName, then fallback (e.g. "portal-clash").
+func SanitizeProfileFilename(profileName, siteName, fallback string) string {
+	for _, candidate := range []string{profileName, siteName} {
+		if cleaned := cleanProfileStem(candidate); cleaned != "" {
+			return cleaned
+		}
+	}
+	if cleaned := cleanProfileStem(fallback); cleaned != "" {
+		return cleaned
+	}
+	return model.DefaultClashProfileName
+}
+
+func cleanProfileStem(raw string) string {
+	if idx := strings.IndexAny(raw, "\r\n"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip control characters and CR/LF completely to prevent header injection.
+	var sb strings.Builder
+	sb.Grow(len(s))
+	lastDash := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' {
+			sb.WriteRune(r)
+			lastDash = false
+		} else if r == '-' || r == ' ' {
+			if !lastDash && sb.Len() > 0 {
+				sb.WriteByte('-')
+				lastDash = true
+			}
+		}
+	}
+	out := sb.String()
+	// Prevent path traversal sequences like ".."
+	for strings.Contains(out, "..") {
+		out = strings.ReplaceAll(out, "..", ".")
+	}
+	out = strings.Trim(out, ".-_")
+	// Strip trailing .yaml / .yml / .txt extensions so callers do not double-append.
+	lower := strings.ToLower(out)
+	for _, ext := range []string{".yaml", ".yml", ".txt"} {
+		if strings.HasSuffix(lower, ext) {
+			out = out[:len(out)-len(ext)]
+			out = strings.Trim(out, ".-_")
+			break
+		}
+	}
+	if len(out) > 64 {
+		out = strings.Trim(out[:64], ".-_")
+	}
+	return out
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
+	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/server"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
@@ -52,14 +53,17 @@ func main() {
 	sy := syncer.New(st, cfg.SyncInterval, logger)
 	pr := probe.New(st, cfg.ProbeInterval, logger)
 	tc := traffic.New(st, cfg, logger)
+	rs := rulesets.New(st, cfg.RulesetsDir, logger)
 	srv := server.New(cfg, st, authMgr, sy, pr, logger)
 	srv.SetTrafficCollector(tc)
+	srv.SetRulesetsManager(rs)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go sy.Run(runCtx)
 	go pr.Run(runCtx)
 	go tc.Run(runCtx)
+	go rs.Run(runCtx)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

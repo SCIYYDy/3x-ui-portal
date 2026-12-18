@@ -10,6 +10,37 @@ export interface XUIConfig {
 
 export type HWIDEnforceMode = 'off' | 'track' | 'strict'
 
+export type ClashRulesetMode = 'managed' | 'manual'
+export type ClashRulesetSource = 'url' | 'uploaded'
+
+export interface ClashRulesetConfig {
+  name: string
+  behavior: 'domain' | 'ipcidr'
+  upstream_url: string
+  source: ClashRulesetSource
+}
+
+export interface ClashRulesetStatus {
+  name: string
+  behavior: 'domain' | 'ipcidr'
+  upstream_url: string
+  source: ClashRulesetSource
+  ready: boolean
+  last_sync_at: string | null
+  last_error: string
+  rule_count: number
+  size_bytes: number
+  etag: string
+  public_url?: string
+}
+
+export interface AdminRulesetsResponse {
+  mode: ClashRulesetMode
+  sync_hours: number
+  ready: boolean
+  rulesets: ClashRulesetStatus[]
+}
+
 export interface SiteSettings {
   site_name: string
   announcement: string
@@ -18,6 +49,18 @@ export interface SiteSettings {
   sub_update_interval: number
   default_public_host: string
   clash_rules_template: string
+  clash_profile_name: string
+  clash_auto_group_name: string
+  clash_auto_url: string
+  clash_auto_interval: number
+  clash_auto_tolerance: number
+  clash_auto_timeout: number
+  clash_auto_lazy: boolean
+  clash_ws_early_data: boolean
+  clash_grpc_user_agent: string
+  clash_ruleset_mode: ClashRulesetMode
+  clash_ruleset_sync_hours: number
+  clash_rulesets: ClashRulesetConfig[]
   hwid_enforce_mode: HWIDEnforceMode
   self_unbind_weekly_limit: number
   probe_interval_seconds: number
@@ -38,6 +81,8 @@ export interface PlanInboundBinding {
   ws_path: string
   flow: string
   tls_override: '' | 'tls' | 'none'
+  grpc_user_agent: string
+  grpc_service_name: string
 }
 
 export interface Plan {
