@@ -107,6 +107,8 @@ Please read and strictly follow https://raw.githubusercontent.com/SCIYYDy/3x-ui-
 
 ### 🚀 Manual Quick Deploy
 
+> 📘 **Production Deployment Guide**: [Step-by-Step Deployment Guide (Chinese, `docs/deployment-guide.md`)](./docs/deployment-guide.md) — covers both **Simple Mode** (bare IP direct subscription without a domain) and **Production Mode** (Cloudflare Free `Full (Strict)` + Nginx handshake rejection + UFW CF-only lockdown + self-hosted rulesets + direct/CF hybrid plans + HWID enforcement + lossless migration).
+
 #### Option 1: Docker Compose (Recommended)
 
 ```bash
