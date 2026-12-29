@@ -555,6 +555,7 @@ func applyClashSecurity(p map[string]any, n xui.ParsedNode) {
 			ro["short-id"] = n.RealityShort
 		}
 		if len(ro) > 0 {
+			ro["support-x25519mlkem768"] = true
 			p["reality-opts"] = ro
 		}
 	default:

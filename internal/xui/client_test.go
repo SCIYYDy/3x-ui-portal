@@ -26,13 +26,13 @@ type mockClient struct {
 }
 
 type mockXUIServer struct {
-	mu            sync.Mutex
-	mode          string // "v3" or "v2"
-	subPath       string
-	bearerToken   string
-	username      string
-	password      string
-	sessionCookie string
+	mu             sync.Mutex
+	mode           string // "v3" or "v2"
+	subPath        string
+	bearerToken    string
+	username       string
+	password       string
+	sessionCookie  string
 	expireOnce     bool
 	expiredDone    bool
 	loginCalls     int
@@ -841,5 +841,51 @@ func TestXUIClientInboundManagementV2Fallback(t *testing.T) {
 	}
 	if err := cli.DeleteInbound(ctx, added.ID); err != nil {
 		t.Fatalf("v2 DeleteInbound failed: %v", err)
+	}
+}
+
+func TestParseInboundNodeAndRealityMinClientVerMerge(t *testing.T) {
+	in := xui.Inbound{
+		ID:       10,
+		Remark:   "Reality-Test",
+		Enable:   true,
+		Listen:   "0.0.0.0",
+		Port:     443,
+		Protocol: "vless",
+		StreamSettings: `{
+			"network": "tcp",
+			"security": "reality",
+			"realitySettings": {
+				"dest": "www.example.com:443",
+				"serverNames": ["www.example.com"],
+				"privateKey": "PRIV_KEY_PLACEHOLDER",
+				"shortIds": ["1a2b"],
+				"minClientVer": "26.3.27"
+			}
+		}`,
+	}
+	parsed := xui.ParseInboundNode(in, nil, "edge.example.com", "", "11111111-2222-3333-4444-555555555555", "alice")
+	if parsed.RealityMinClientVer != "26.3.27" {
+		t.Fatalf("expected RealityMinClientVer=26.3.27, got %q", parsed.RealityMinClientVer)
+	}
+
+	// 1. Omitting minClientVer in newStreamJSON preserves existing non-empty minClientVer.
+	newWithoutMinVer := `{"network":"tcp","security":"reality","realitySettings":{"dest":"www.example.com:443","serverNames":["www.example.com"],"privateKey":"PRIV_KEY_PLACEHOLDER","shortIds":["1a2b"]}}`
+	merged := xui.MergeInboundStreamSettingsPreservingReality(in.StreamSettings, newWithoutMinVer)
+	if !strings.Contains(merged, `"minClientVer":"26.3.27"`) {
+		t.Fatalf("expected existing minClientVer to be preserved, got: %s", merged)
+	}
+
+	// 2. Explicitly providing minClientVer overrides existing value.
+	newWithExplicit := `{"network":"tcp","security":"reality","realitySettings":{"dest":"www.example.com:443","serverNames":["www.example.com"],"privateKey":"PRIV_KEY_PLACEHOLDER","shortIds":["1a2b"],"minClientVer":"0.0.0"}}`
+	mergedExplicit := xui.MergeInboundStreamSettingsPreservingReality(in.StreamSettings, newWithExplicit)
+	if !strings.Contains(mergedExplicit, `"minClientVer":"0.0.0"`) {
+		t.Fatalf("expected explicit minClientVer=0.0.0 to be kept, got: %s", mergedExplicit)
+	}
+
+	// 3. Non-reality security leaves newStreamJSON untouched.
+	nonReality := `{"network":"ws","security":"none"}`
+	if got := xui.MergeInboundStreamSettingsPreservingReality(in.StreamSettings, nonReality); got != nonReality {
+		t.Fatalf("expected non-reality stream to be untouched, got: %s", got)
 	}
 }
