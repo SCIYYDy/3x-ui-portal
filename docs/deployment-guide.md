@@ -663,8 +663,9 @@ sudo rm -f /etc/nginx/sites-enabled/default
        # 匹配门户本地安装包 512 MB 上传上限（通过 SSH 隧道直连或本地传输时有效）
        client_max_body_size 512m;
 
-       # 大文件下载与上传流式透传，关闭 Nginx 磁盘缓冲
-       location ^~ /api/downloads/ {
+       # 安装包大文件下载流式透传，关闭 Nginx 磁盘缓冲
+       # 注意：切勿写成 location ^~ /api/downloads/（末尾带斜杠），否则 Nginx 会对 GET /api/downloads 触发 301 重定向
+       location ~ ^/api/downloads/[0-9]+/file$ {
            proxy_pass http://127.0.0.1:8080;
            proxy_http_version 1.1;
            proxy_buffering off;
