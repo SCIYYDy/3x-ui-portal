@@ -107,6 +107,8 @@
 
 ### 🚀 手动极简部署
 
+> 📘 **完整生产部署指导手册**：[中文分步部署手册（`docs/deployment-guide.md`）](./docs/deployment-guide.md) — 涵盖**简单版本**（无域名裸调用直连）与**复杂版本**（Cloudflare Free `Full (Strict)` + Nginx 防扫 + UFW 锁回源 + 自托管规则集 + 直连/CF 混排 + HWID 设备限制专题 + 无损换机迁移）。
+
 #### 方式一：Docker Compose（推荐）
 
 ```bash
