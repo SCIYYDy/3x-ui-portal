@@ -514,6 +514,47 @@ func MergeInboundSettingsPreservingClients(existingSettingsJSON, newSettingsJSON
 	return string(b)
 }
 
+// MergeInboundStreamSettingsPreservingReality preserves an existing inbound's configured
+// realitySettings.minClientVer when updating streamSettings without specifying minClientVer.
+func MergeInboundStreamSettingsPreservingReality(existingStreamJSON, newStreamJSON string) string {
+	if strings.TrimSpace(newStreamJSON) == "" || strings.TrimSpace(existingStreamJSON) == "" {
+		return newStreamJSON
+	}
+	var existingMap map[string]any
+	if err := json.Unmarshal([]byte(existingStreamJSON), &existingMap); err != nil || existingMap == nil {
+		return newStreamJSON
+	}
+	var newMap map[string]any
+	if err := json.Unmarshal([]byte(newStreamJSON), &newMap); err != nil || newMap == nil {
+		return newStreamJSON
+	}
+	sec, _ := newMap["security"].(string)
+	if !strings.EqualFold(strings.TrimSpace(sec), "reality") {
+		return newStreamJSON
+	}
+	newReality, ok := newMap["realitySettings"].(map[string]any)
+	if !ok || newReality == nil {
+		return newStreamJSON
+	}
+	if _, hasKey := newReality["minClientVer"]; hasKey {
+		return newStreamJSON
+	}
+	existingReality, ok := existingMap["realitySettings"].(map[string]any)
+	if !ok || existingReality == nil {
+		return newStreamJSON
+	}
+	oldMinVer, _ := existingReality["minClientVer"].(string)
+	if strings.TrimSpace(oldMinVer) == "" {
+		return newStreamJSON
+	}
+	newReality["minClientVer"] = strings.TrimSpace(oldMinVer)
+	b, err := json.Marshal(newMap)
+	if err != nil {
+		return newStreamJSON
+	}
+	return string(b)
+}
+
 func (c *Client) AddInbound(ctx context.Context, mut InboundMutation) (*Inbound, error) {
 	if strings.TrimSpace(mut.Sniffing) == "" {
 		mut.Sniffing = defaultInboundSniffing
@@ -537,6 +578,8 @@ func (c *Client) UpdateInbound(ctx context.Context, id int, mut InboundMutation)
 	mut.Settings = MergeInboundSettingsPreservingClients(existing.Settings, mut.Settings)
 	if strings.TrimSpace(mut.StreamSettings) == "" {
 		mut.StreamSettings = existing.StreamSettings
+	} else {
+		mut.StreamSettings = MergeInboundStreamSettingsPreservingReality(existing.StreamSettings, mut.StreamSettings)
 	}
 	if strings.TrimSpace(mut.Sniffing) == "" {
 		if strings.TrimSpace(existing.Sniffing) != "" {

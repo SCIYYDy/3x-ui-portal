@@ -210,6 +210,7 @@ export interface XUIInboundSummary {
   reality_server_names?: string[]
   reality_private_key?: string
   reality_short_ids?: string[]
+  reality_min_client_ver?: string
   ss_method?: string
   ss_password?: string
   raw_settings?: string

@@ -419,6 +419,10 @@
                   <input v-model="draft.reality_short_ids_text" class="input mono" placeholder="例如：abcd1234" />
                 </div>
               </div>
+              <div class="form-group">
+                <label class="form-label">最小客户端版本（minClientVer，留空在 Xray 26.7+ 会拒绝 Mihomo）</label>
+                <input v-model="draft.reality_min_client_ver" class="input mono" placeholder="0.0.0" />
+              </div>
             </div>
           </div>
 
@@ -575,6 +579,7 @@ const draft = reactive({
   reality_server_names_text: 'www.cloudflare.com',
   reality_private_key: '',
   reality_short_ids_text: '',
+  reality_min_client_ver: '0.0.0',
   ss_method: 'aes-256-gcm',
   ss_password: '',
   raw_settings: '',
@@ -676,6 +681,7 @@ function openCreate() {
   draft.reality_server_names_text = 'www.cloudflare.com'
   draft.reality_private_key = ''
   draft.reality_short_ids_text = ''
+  draft.reality_min_client_ver = '0.0.0'
   draft.ss_method = 'aes-256-gcm'
   draft.ss_password = ''
   draft.raw_settings = ''
@@ -709,6 +715,7 @@ function openEdit(ib: XUIInboundSummary) {
   draft.reality_server_names_text = (ib.reality_server_names || []).join(', ')
   draft.reality_private_key = ib.reality_private_key || ''
   draft.reality_short_ids_text = (ib.reality_short_ids || []).join(', ')
+  draft.reality_min_client_ver = ib.reality_min_client_ver || ''
   draft.ss_method = ib.ss_method || 'aes-256-gcm'
   draft.ss_password = ib.ss_password || ''
   // Keep advanced override inputs blank by default so structured form edits take effect unless user explicitly overrides.
@@ -785,6 +792,7 @@ async function onSubmitForm() {
       reality_server_names: parseCSVList(draft.reality_server_names_text),
       reality_private_key: draft.reality_private_key.trim(),
       reality_short_ids: parseCSVList(draft.reality_short_ids_text),
+      reality_min_client_ver: draft.reality_min_client_ver.trim(),
       ss_method: draft.ss_method,
       ss_password: draft.ss_password.trim(),
       raw_settings: draft.raw_settings.trim(),

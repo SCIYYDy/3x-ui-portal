@@ -457,4 +457,112 @@ func TestAdminInboundManagementLifecycleAndPlanProtection(t *testing.T) {
 	if len(updatedPlan.InboundBindings) != 1 || updatedPlan.InboundBindings[0].InboundID != 1 {
 		t.Fatalf("expected stale inbound %d binding to be cleaned from plan, got %+v", createdID, updatedPlan.InboundBindings)
 	}
+
+	// 8. REALITY inbound minClientVer defaults to "0.0.0" on create, and preserves configured value on edit
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/xui/inbounds", map[string]any{
+		"remark":               "US-REALITY-DefaultMinVer",
+		"enable":               true,
+		"listen":               "0.0.0.0",
+		"port":                 29443,
+		"protocol":             "vless",
+		"network":              "tcp",
+		"security":             "reality",
+		"reality_dest":         "www.example.com:443",
+		"reality_server_names": []string{"www.example.com"},
+		"reality_private_key":  "PRIV_TEST_KEY",
+		"reality_short_ids":    []string{"abcd1234"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create reality inbound failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var realityCreateResp struct {
+		Inbound map[string]any `json:"inbound"`
+	}
+	_ = json.Unmarshal(raw, &realityCreateResp)
+	if realityCreateResp.Inbound["reality_min_client_ver"] != "0.0.0" {
+		t.Fatalf("expected default reality_min_client_ver=0.0.0, got: %+v", realityCreateResp.Inbound)
+	}
+	rawStream, _ := realityCreateResp.Inbound["raw_stream_settings"].(string)
+	if !strings.Contains(rawStream, `"minClientVer":"0.0.0"`) {
+		t.Fatalf("expected minClientVer=0.0.0 in created streamSettings, got: %s", rawStream)
+	}
+	realityID := int(realityCreateResp.Inbound["id"].(float64))
+
+	// Create REALITY inbound with explicit minClientVer="26.3.27"
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/xui/inbounds", map[string]any{
+		"remark":                 "US-REALITY-ExplicitMinVer",
+		"enable":                 true,
+		"listen":                 "0.0.0.0",
+		"port":                   29444,
+		"protocol":               "vless",
+		"network":                "tcp",
+		"security":               "reality",
+		"reality_dest":           "www.example.com:443",
+		"reality_server_names":   []string{"www.example.com"},
+		"reality_private_key":    "PRIV_TEST_KEY_2",
+		"reality_short_ids":      []string{"ef56"},
+		"reality_min_client_ver": "26.3.27",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create explicit reality inbound failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var explicitResp struct {
+		Inbound map[string]any `json:"inbound"`
+	}
+	_ = json.Unmarshal(raw, &explicitResp)
+	explicitID := int(explicitResp.Inbound["id"].(float64))
+	if explicitResp.Inbound["reality_min_client_ver"] != "26.3.27" {
+		t.Fatalf("expected explicit reality_min_client_ver=26.3.27, got: %+v", explicitResp.Inbound)
+	}
+
+	// Edit explicit inbound WITHOUT passing reality_min_client_ver -> must preserve "26.3.27"
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, portalTS.URL+"/api/admin/xui/inbounds/"+strconv.Itoa(explicitID), map[string]any{
+		"remark":               "US-REALITY-ExplicitMinVer-Edited",
+		"enable":               true,
+		"listen":               "0.0.0.0",
+		"port":                 29444,
+		"protocol":             "vless",
+		"network":              "tcp",
+		"security":             "reality",
+		"reality_dest":         "www.example.com:443",
+		"reality_server_names": []string{"www.example.com"},
+		"reality_private_key":  "PRIV_TEST_KEY_2",
+		"reality_short_ids":    []string{"ef56"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update reality inbound failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var editPreservedResp struct {
+		Inbound map[string]any `json:"inbound"`
+	}
+	_ = json.Unmarshal(raw, &editPreservedResp)
+	if editPreservedResp.Inbound["reality_min_client_ver"] != "26.3.27" {
+		t.Fatalf("expected update without reality_min_client_ver to preserve 26.3.27, got: %+v", editPreservedResp.Inbound)
+	}
+
+	// Edit first REALITY inbound WITH explicit reality_min_client_ver="26.1.0" -> updates to "26.1.0"
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, portalTS.URL+"/api/admin/xui/inbounds/"+strconv.Itoa(realityID), map[string]any{
+		"remark":                 "US-REALITY-DefaultMinVer-Updated",
+		"enable":                 true,
+		"listen":                 "0.0.0.0",
+		"port":                   29443,
+		"protocol":               "vless",
+		"network":                "tcp",
+		"security":               "reality",
+		"reality_dest":           "www.example.com:443",
+		"reality_server_names":   []string{"www.example.com"},
+		"reality_private_key":    "PRIV_TEST_KEY",
+		"reality_short_ids":      []string{"abcd1234"},
+		"reality_min_client_ver": "26.1.0",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update reality inbound with explicit minClientVer failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var editUpdatedResp struct {
+		Inbound map[string]any `json:"inbound"`
+	}
+	_ = json.Unmarshal(raw, &editUpdatedResp)
+	if editUpdatedResp.Inbound["reality_min_client_ver"] != "26.1.0" {
+		t.Fatalf("expected updated reality_min_client_ver=26.1.0, got: %+v", editUpdatedResp.Inbound)
+	}
 }
