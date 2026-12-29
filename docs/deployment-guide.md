@@ -281,7 +281,7 @@ cd /opt/3x-ui-portal
 docker compose -f docker-compose.simple.yml up -d 3x-ui
 sleep 4
 
-XUI_USER="xuiadmin"
+XUI_USER="paneladmin"
 XUI_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)"
 XUI_PATH="panel-$(openssl rand -hex 6)"
 
@@ -473,7 +473,8 @@ flowchart LR
        network_mode: host
        environment:
          XRAY_VMESS_AEAD_FORCED: "false"
-         XUI_ENABLE_FAIL2BAN: "true"
+         # 管理口已锁定 127.0.0.1:2053 且使用 host 网络，关闭容器内 fail2ban 避免修改宿主机防火墙规则与 UFW 冲突
+         XUI_ENABLE_FAIL2BAN: "false"
        volumes:
          - xui_db:/etc/x-ui
          - xui_cert:/root/cert
@@ -512,7 +513,7 @@ flowchart LR
    docker compose -f docker-compose.prod.yml up -d 3x-ui
    sleep 4
 
-   XUI_USER="xuiadmin"
+   XUI_USER="paneladmin"
    XUI_PASS="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)"
    XUI_PATH="panel-$(openssl rand -hex 6)"
 
@@ -710,6 +711,7 @@ sudo rm -f /etc/nginx/sites-enabled/default
            if ($content_type !~ "application/grpc") {
                return 404;
            }
+           client_max_body_size 0;
            grpc_pass grpc://127.0.0.1:10010;
            grpc_read_timeout 1h;
            grpc_send_timeout 1h;
@@ -735,6 +737,7 @@ sudo rm -f /etc/nginx/sites-enabled/default
 
        # 3. 可选：VLESS + XHTTP（若未创建可删除此 location）
        location ^~ /xhttp-e5f6g7h8 {
+           client_max_body_size 0;
            proxy_pass http://127.0.0.1:10012;
            proxy_http_version 1.1;
            proxy_buffering off;
@@ -876,7 +879,7 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
      ssh -N -p <SSH_PORT> -L 18080:127.0.0.1:8080 ops@<YOUR_VPS_IP>
      ```
 
-   - 然后在本地浏览器访问 **`http://127.0.0.1:18080/admin/downloads`** 登录后台，上传 100 MB–512 MB 的桌面客户端安装包（如 Windows/macOS 客户端）。上传完成后关闭隧道；成员后续从 `https://panel.example.com` 下载文件为服务端下行响应，不受 Cloudflare 100 MB 上传限制影响。
+   - 然后在本地使用 **Chrome / Edge / Firefox** 访问 **`http://127.0.0.1:18080/admin/downloads`** 登录后台（现代 Chromium/Firefox 将 `127.0.0.1` 视为安全上下文允许 `Secure` Cookie，部分 Safari 版本在非 HTTPS 下会拦截登录 Cookie），上传 100 MB–512 MB 的桌面客户端安装包（如 Windows/macOS 客户端）。上传完成后关闭隧道；成员后续从 `https://panel.example.com` 下载文件为服务端下行响应，不受 Cloudflare 100 MB 上传限制影响。
 
 ---
 
@@ -957,7 +960,7 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 
 | 现象 / 报错 | 根因定位 | 解决方式 |
 | --- | --- | --- |
-| `3x-ui` 连通测试报 `401 Unauthorized` | `3x-ui v3.x` 执行 `setting -getApiToken` 输出带 `apiToken: ` 前缀，整行写入了 `.env` | 使用 `sed -E 's/^.*apiToken:[[:space:]]*//'` 剥离前缀，只保留纯 Token 并重启门户容器 |
+| `3x-ui` 连通测试报 `401 Unauthorized` | `3x-ui v3.x` 执行 `setting -getApiToken` 输出带 `apiToken: ` 前缀，整行写入了 `.env` | 使用 `sed -E 's/^.*apiToken:[[:space:]]*//'` 剥离前缀并只保留纯 Token；若首次启动已将错误值持久化到 SQLite，修改 `.env` 不会覆盖已存配置，需在门户后台「系统设置」重新填写纯 Token 保存并点测试连接 |
 | `VLESS + REALITY` 客户端报错或 Mihomo 连不上 | 远端 `Xray 26.7.11+` 未设 `minClientVer` 或客户端未启用后量子密钥协商（`Xray 26.9.8+`） | 通过门户 `/admin/inbounds` 创建 REALITY 入站（默认自动填 `minClientVer: "0.0.0"`）；Clash 订阅自动带 `support-x25519mlkem768: true` |
 | `VLESS + gRPC` 过 Cloudflare 间歇性报 `403` | `grpc-go` 默认 `User-Agent` 易被 Cloudflare WAF/Bot 规则拦截 | 本门户已自动注入桌面浏览器 `grpc-user-agent`（也可在系统设置或套餐绑定中覆盖） |
 | 后台上传桌面端安装包报 `413` 或超时 | Cloudflare Free 限制单次 HTTP 请求体上限为 `100 MB` | 用 `ssh -N -p <SSH_PORT> -L 18080:127.0.0.1:8080 ops@<YOUR_VPS_IP>` 走本地隧道访问 `http://127.0.0.1:18080/admin/downloads` 上传（支持最高 512 MB） |
