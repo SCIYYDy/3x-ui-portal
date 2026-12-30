@@ -119,6 +119,7 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 	// Do not return raw secrets back to the browser
 	cfg.XUI.APIToken = ""
 	cfg.XUI.Password = ""
+	cfg.SiteLogoURL = s.currentSiteLogoURL(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":           cfg,
 		"api_token_set":      hasToken,
@@ -208,6 +209,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	hasPass := saved.XUI.Password != ""
 	saved.XUI.APIToken = ""
 	saved.XUI.Password = ""
+	saved.SiteLogoURL = s.currentSiteLogoURL(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":            saved,
 		"api_token_set":       hasToken,

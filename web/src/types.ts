@@ -68,6 +68,7 @@ export interface AdminSettingsResponse {
 
 export interface SiteSettings {
   site_name: string
+  site_logo_url?: string
   announcement: string
   public_base_url: string
   sub_title: string

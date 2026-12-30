@@ -14,6 +14,7 @@ import (
 
 const (
 	settingKeySiteSettings    = "site_settings"
+	settingKeySiteLogo        = "site_logo"
 	settingKeyJWTSecret       = "jwt_secret"
 	settingKeyTutorialsSeeded = "tutorials_seeded"
 )
@@ -245,11 +246,41 @@ func (s *Store) GetSiteSettings(ctx context.Context) (model.SiteSettings, error)
 
 func (s *Store) SaveSiteSettings(ctx context.Context, cfg model.SiteSettings) error {
 	normalizeSiteSettings(&cfg)
+	// site_logo_url is derived dynamically from the server-managed site_logo metadata + disk file.
+	cfg.SiteLogoURL = ""
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
 	return s.SetRawSetting(ctx, settingKeySiteSettings, string(b))
+}
+
+func (s *Store) GetSiteLogoMeta(ctx context.Context) (model.SiteLogoMeta, bool, error) {
+	raw, ok, err := s.GetRawSetting(ctx, settingKeySiteLogo)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return model.SiteLogoMeta{}, false, err
+	}
+	var meta model.SiteLogoMeta
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return model.SiteLogoMeta{}, false, err
+	}
+	if strings.TrimSpace(meta.FileName) == "" || strings.TrimSpace(meta.ContentType) == "" || strings.TrimSpace(meta.Version) == "" {
+		return model.SiteLogoMeta{}, false, nil
+	}
+	return meta, true, nil
+}
+
+func (s *Store) SetSiteLogoMeta(ctx context.Context, meta model.SiteLogoMeta) error {
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return s.SetRawSetting(ctx, settingKeySiteLogo, string(b))
+}
+
+func (s *Store) DeleteSiteLogoMeta(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, settingKeySiteLogo)
+	return err
 }
 
 func (s *Store) GetOrCreateJWTSecret(ctx context.Context, envSecret string, gen func() (string, error)) (string, error) {
