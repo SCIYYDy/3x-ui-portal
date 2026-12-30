@@ -93,7 +93,7 @@
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">软件名称</label>
-              <input v-model="form.name" class="input" required placeholder="例如：Clash Verge Rev" />
+              <input v-model="form.name" class="input" required placeholder="例如：Clash Mi" />
             </div>
             <div class="form-group">
               <label class="form-label">平台</label>

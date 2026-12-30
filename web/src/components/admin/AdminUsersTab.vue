@@ -256,8 +256,10 @@
 
         <div v-if="devicesModal.loading" style="color: var(--text-muted);">加载设备列表中...</div>
         <template v-else>
-          <div v-if="devicesModal.devices.length === 0" style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px;">
-            该成员当前暂无已绑定的 HWID 设备。
+          <div v-if="devicesModal.devices.length === 0" style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px; line-height: 1.6;">
+            该成员当前暂无已绑定的 HWID 设备（标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>，设备列表不会自动刷新；请使用支持 <code>X-HWID</code> 的客户端，推荐
+            <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>
+            并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅）。
           </div>
           <div v-else class="table-wrap" style="margin-bottom: 18px;">
             <table class="table">

@@ -190,7 +190,7 @@ func TestInviteConcurrentConsumptionAndBoundaries(t *testing.T) {
 	}
 }
 
-func TestDefaultTutorialsSeededOnce(t *testing.T) {
+func TestDefaultTutorialsNotPreSeededAndIdempotent(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "seed.db")
 
@@ -198,16 +198,27 @@ func TestDefaultTutorialsSeededOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open 1: %v", err)
 	}
-	list1, err := st1.ListTutorials(ctx, true)
+	list1, err := st1.ListTutorials(ctx, false)
 	if err != nil {
 		t.Fatalf("list1: %v", err)
 	}
-	if len(list1) < 4 {
-		t.Fatalf("expected at least 4 default tutorials, got %d", len(list1))
+	if len(list1) != 0 {
+		t.Fatalf("expected 0 pre-seeded tutorials on fresh db, got %d", len(list1))
+	}
+
+	created, err := st1.CreateTutorial(ctx, model.Tutorial{
+		Title:     "Clash Mi 上手指南",
+		Platform:  "windows",
+		Content:   "开启 X-HWID 开关后刷新一次订阅。",
+		SortOrder: 10,
+		Published: true,
+	})
+	if err != nil {
+		t.Fatalf("create tutorial: %v", err)
 	}
 	_ = st1.Close()
 
-	// Reopening must not duplicate tutorials
+	// Reopening must remain idempotent and keep admin-created tutorials without seeding defaults.
 	st2, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("open 2: %v", err)
@@ -217,8 +228,8 @@ func TestDefaultTutorialsSeededOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list2: %v", err)
 	}
-	if len(list2) != len(list1) {
-		t.Fatalf("expected tutorial count unchanged (%d), got %d", len(list1), len(list2))
+	if len(list2) != 1 || list2[0].ID != created.ID || list2[0].Title != created.Title {
+		t.Fatalf("expected only custom tutorial %q preserved across reopen, got %+v", created.Title, list2)
 	}
 }
 

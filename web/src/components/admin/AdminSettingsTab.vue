@@ -78,7 +78,10 @@
                 <option value="track">兼容记录（带 X-HWID 时按上限校验，老客户端放行）</option>
                 <option value="strict">严格强制（必须携带 X-HWID，未携带返回 403）</option>
               </select>
-              <div class="form-hint">解决套 Cloudflare 或同公司 Wi-Fi 出口 IP 相同导致的设备计数不准问题。</div>
+              <div class="form-hint" style="line-height: 1.6;">
+                解决套 Cloudflare 或同公司 Wi-Fi 出口 IP 相同导致的设备计数不准问题。注意：标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>，设备列表不会自动刷新（<code>track</code> 兼容放行，<code>strict</code> 将拦截）；请推荐成员使用支持 <code>X-HWID</code> 的客户端（推荐
+                <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>，并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅）。
+              </div>
             </div>
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group" style="margin-bottom: 0;">
