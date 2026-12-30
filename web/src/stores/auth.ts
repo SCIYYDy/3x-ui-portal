@@ -14,7 +14,7 @@ let toastSeq = 1
 export const authState = reactive({
   initialized: false,
   needsSetup: false,
-  siteName: '3x-ui 团队门户',
+  siteName: 'Portal',
   siteLogoUrl: '',
   announcement: '',
   publicBaseURL: '',
@@ -59,7 +59,7 @@ export async function loadInitialState() {
         needs_setup: boolean
         public_base_url: string
       }>('/api/public/site')
-      authState.siteName = pub.site_name || '3x-ui 团队门户'
+      authState.siteName = (pub.site_name || '').trim() || 'Portal'
       authState.siteLogoUrl = pub.site_logo_url || ''
       authState.announcement = pub.announcement || ''
       authState.needsSetup = pub.needs_setup

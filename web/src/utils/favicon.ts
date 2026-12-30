@@ -1,7 +1,6 @@
 export function applySiteFavicon(logoUrl: string): void {
   if (typeof document === 'undefined') return
   const cleanUrl = (logoUrl || '').trim()
-  const targetHref = cleanUrl || '/favicon.ico?v=default'
 
   let iconLink = document.getElementById('portal-favicon') as HTMLLinkElement | null
   if (!iconLink) {
@@ -13,8 +12,14 @@ export function applySiteFavicon(logoUrl: string): void {
     document.head.appendChild(iconLink)
   }
   iconLink.id = 'portal-favicon'
-  if (iconLink.getAttribute('href') !== targetHref) {
+
+  const currentHref = iconLink.getAttribute('href') || ''
+  const targetHref = cleanUrl || (currentHref === '/favicon.ico' ? '/favicon.ico' : '/favicon.ico?v=default')
+  if (currentHref !== targetHref) {
     iconLink.setAttribute('href', targetHref)
+  }
+  if (!cleanUrl && iconLink.hasAttribute('type')) {
+    iconLink.removeAttribute('type')
   }
 
   let appleLink = document.getElementById('portal-apple-touch-icon') as HTMLLinkElement | null
