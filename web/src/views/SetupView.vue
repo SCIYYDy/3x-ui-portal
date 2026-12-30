@@ -94,7 +94,9 @@ async function onSubmit() {
     const res = await apiPost<{ user: User }>('/api/setup', form)
     authState.needsSetup = false
     syncAuthSessionUser(res.user)
-    authState.siteName = form.site_name || authState.siteName
+    const nextSiteName = (form.site_name || '').trim() || authState.siteName || 'Portal'
+    authState.siteName = nextSiteName
+    document.title = nextSiteName
     showToast('管理员初始化成功')
     router.push('/admin/overview')
   } catch (err: any) {

@@ -85,20 +85,55 @@
           </div>
         </div>
 
-        <div class="sub-url-box">
+        <div v-if="!hasPlan" class="banner banner-warning sub-no-plan-banner" role="alert">
+          <span class="banner-icon banner-icon-warning" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+          </span>
+          <div class="sub-no-plan-body">
+            <div class="sub-no-plan-title">当前账号暂未分配套餐，暂无可用节点</div>
+            <div class="sub-no-plan-desc">
+              <template v-if="data.user.role === 'admin'">
+                直接导入客户端将拉取空节点列表。如需调试或使用节点，请前往
+                <router-link to="/admin/users" class="inline-link">成员管理</router-link>
+                为当前账号分配套餐，或使用已绑定套餐的成员账号订阅链接。
+              </template>
+              <template v-else>
+                直接导入客户端将拉取空节点列表，请联系管理员为您分配套餐后再复制订阅。
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-url-box" :class="{ 'is-disabled': !hasPlan }" :aria-disabled="!hasPlan ? 'true' : undefined">
           <span class="mono sub-url-text">{{ data.sub_url }}</span>
         </div>
 
         <div class="sub-actions-row">
           <div class="btn-group">
-            <button type="button" class="btn btn-primary" @click="copySub(data.sub_url, '订阅链接')">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : '复制通用订阅链接'"
+              @click="copySub(data.sub_url, '订阅链接')"
+            >
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
               </svg>
               复制订阅链接
             </button>
-            <button type="button" class="btn" @click="openQr('通用订阅二维码', data.sub_url)">
+            <button
+              type="button"
+              class="btn"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : '显示通用订阅二维码'"
+              @click="openQr('通用订阅二维码', data.sub_url)"
+            >
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="3" width="7" height="7" rx="1" />
                 <rect x="14" y="3" width="7" height="7" rx="1" />
@@ -117,14 +152,26 @@
           </button>
         </div>
 
-        <details class="sub-fallback-details">
+        <details class="sub-fallback-details" :class="{ 'is-disabled': !hasPlan }">
           <summary>客户端无法自动识别格式？展开手动复制</summary>
           <div class="sub-fallback-actions">
-            <button type="button" class="text-action-btn" @click="copySub(data.clash_sub_url, 'Clash 格式订阅链接')">
+            <button
+              type="button"
+              class="text-action-btn"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : undefined"
+              @click="copySub(data.clash_sub_url, 'Clash 格式订阅链接')"
+            >
               复制 Clash 格式
             </button>
             <span class="sub-fallback-sep">·</span>
-            <button type="button" class="text-action-btn" @click="copySub(data.v2ray_sub_url, 'V2Ray 格式订阅链接')">
+            <button
+              type="button"
+              class="text-action-btn"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : undefined"
+              @click="copySub(data.v2ray_sub_url, 'V2Ray 格式订阅链接')"
+            >
               复制 V2Ray 格式
             </button>
           </div>
@@ -343,7 +390,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import QrModal from '../components/QrModal.vue'
 import { apiDelete, apiGetCached, apiPost, peekApiCache } from '../api/client'
-import { showToast } from '../stores/auth'
+import { authState, showToast } from '../stores/auth'
 import type {
   DashboardData,
   MemberDevicesResponse,
@@ -393,6 +440,11 @@ const pwForm = reactive({
 })
 const pwLoading = ref(false)
 
+const hasPlan = computed(() => {
+  if (!data.value) return false
+  return data.value.user.plan_id != null && data.value.plan !== null
+})
+
 const trafficPercent = computed(() => {
   if (!data.value || data.value.user.traffic_limit_bytes <= 0) return 0
   return (data.value.user.traffic_used_bytes / data.value.user.traffic_limit_bytes) * 100
@@ -419,10 +471,16 @@ async function fetchDashboard(force = false) {
     const res = await apiGetCached<DashboardData>('/api/member/dashboard', {
       force,
       onRevalidate: (fresh) => {
-        if (!unmounted) data.value = fresh
+        if (!unmounted) {
+          data.value = fresh
+          authState.user = fresh.user
+        }
       },
     })
-    if (!unmounted) data.value = res
+    if (!unmounted) {
+      data.value = res
+      authState.user = res.user
+    }
   } catch (err: any) {
     showToast(err?.message || '加载失败', 'error')
   } finally {
@@ -473,6 +531,7 @@ async function fetchNodesStatus(force = false) {
 }
 
 async function copySub(url: string, label: string) {
+  if (!hasPlan.value) return
   if (await copyText(url)) {
     showToast(`已复制${label}`)
   } else {
@@ -481,6 +540,7 @@ async function copySub(url: string, label: string) {
 }
 
 function openQr(title: string, text: string) {
+  if (!hasPlan.value) return
   qrModal.title = title
   qrModal.text = text
   qrModal.visible = true

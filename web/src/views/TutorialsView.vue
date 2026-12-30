@@ -4,13 +4,21 @@
     <div v-if="subUrl" class="status-bar-card">
       <div class="status-bar-left">
         <span class="status-pill">
-          <span class="status-pill-dot is-online" />
-          <span>通用订阅已就绪</span>
+          <span class="status-pill-dot" :class="hasPlan ? 'is-online' : 'is-offline'" />
+          <span>{{ hasPlan ? '通用订阅已就绪' : '暂未分配套餐' }}</span>
         </span>
-        <span class="status-bar-meta">一条链接自动适配主流客户端，配置时直接复制即可</span>
+        <span class="status-bar-meta">
+          {{ hasPlan ? '一条链接自动适配主流客户端，配置时直接复制即可' : '当前账号暂未分配套餐，暂无可用节点，无法复制订阅链接' }}
+        </span>
       </div>
       <div class="status-bar-actions">
-        <button type="button" class="btn btn-primary btn-sm" @click="copySub">
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="!hasPlan"
+          :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : '复制通用订阅链接'"
+          @click="copySub"
+        >
           复制订阅链接
         </button>
       </div>
@@ -98,12 +106,13 @@ const activePlatform = ref('windows')
 const loading = ref(!cachedTutorials)
 const tutorials = ref<Tutorial[]>(cachedTutorials?.tutorials || [])
 const subUrl = ref(cachedDash?.sub_url || '')
+const hasPlan = ref(Boolean(cachedDash && cachedDash.user.plan_id != null && cachedDash.plan !== null))
 let unmounted = false
 
 const filtered = computed(() => tutorials.value.filter((t) => t.platform === activePlatform.value))
 
 async function copySub() {
-  if (!subUrl.value) return
+  if (!hasPlan.value || !subUrl.value) return
   if (await copyText(subUrl.value)) {
     showToast('已复制订阅链接')
   } else {
@@ -121,7 +130,10 @@ onMounted(async () => {
       }),
       apiGetCached<DashboardData>('/api/member/dashboard', {
         onRevalidate: (fresh) => {
-          if (!unmounted && fresh) subUrl.value = fresh.sub_url
+          if (!unmounted && fresh) {
+            subUrl.value = fresh.sub_url
+            hasPlan.value = fresh.user.plan_id != null && fresh.plan !== null
+          }
         },
       }).catch(() => null),
     ])
@@ -129,6 +141,7 @@ onMounted(async () => {
     tutorials.value = tutRes.tutorials || []
     if (dashRes) {
       subUrl.value = dashRes.sub_url
+      hasPlan.value = dashRes.user.plan_id != null && dashRes.plan !== null
     }
   } catch (err: any) {
     showToast(err?.message || '加载教程失败', 'error')

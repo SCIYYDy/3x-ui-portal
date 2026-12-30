@@ -42,7 +42,7 @@ func (s *Store) SetRawSetting(ctx context.Context, key, val string) error {
 
 func DefaultSiteSettings() model.SiteSettings {
 	return model.SiteSettings{
-		SiteName:                     "3x-ui 团队门户",
+		SiteName:                     "Portal",
 		Announcement:                 "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
 		SubTitle:                     "团队节点订阅",
 		SubUpdateInterval:            24,

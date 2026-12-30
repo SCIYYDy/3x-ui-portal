@@ -183,6 +183,7 @@ const MUTATION_INVALIDATION_RULES: Array<{ match: (path: string) => boolean; pre
       '/api/admin/overview',
       '/api/member/dashboard',
       '/api/member/devices',
+      '/api/member/nodes/status',
       '/api/dashboard',
       '/api/me/devices',
     ],

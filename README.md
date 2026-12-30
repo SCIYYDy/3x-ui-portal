@@ -151,7 +151,7 @@ PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 | **多入站流量汇总与周期重置** | 后台定时聚合每位成员在全部绑定入站的上传/下载总量；触发超流或到期后自动在 `3x-ui` 停用全部客户端；到达重置周期且未到期时自动重置流量并重新启用。 |
 | **成员设备数量硬件限制（HWID）** | 在 `/sub/:token` 自动解析 `X-HWID`、`X-Device-Model`、`X-Device-OS`、`X-Ver-OS`、`X-App-Version` 与真实 IP（兼容 `CF-Connecting-IP` / `X-Forwarded-For`），彻底解决套 CDN 或办公室同出口 Wi-Fi 导致的设备误判；支持 `off` / `track` / `strict` 三种模式、成员滚动 7 天限频自助解绑（默认 2 次）、管理员强制踢出与审计日志，重置订阅时自动清空旧设备。标准版 Clash Verge Rev 默认不上报 `X-HWID`（`track` 放行但不登记，`strict` 拦截），推荐使用 [Clash Mi](https://github.com/KaringX/clashmi) 并开启订阅 `X-HWID` 开关。 |
 | **单机节点实时在线探活状态灯** | 后台按 `host:port` 去重定时执行 TCP 或 TCP+TLS（带 SNI、兼容自签证书）探活，实时分级为 `online`（`<1500ms`）/ `degraded`（`>=1500ms`）/ `offline` / `unknown` 并记录近 10 次可用率；成员端仅见脱敏状态灯与延迟，管理端可查详细目标/报错并一键「立即探活」。 |
-| **门户外观与标签页图标定制** | 支持自定义站点名称、公告、对外域名与浏览器标签页图标（Tab Logo / Favicon，支持 PNG / ICO / WebP / JPEG 安全校验上传，持久保存在数据目录并支持一键恢复默认）。 |
+| **门户外观与标签页图标定制** | 支持自定义站点名称、公告、对外域名与浏览器标签页图标（Tab Logo / Favicon，支持 PNG / ICO / WebP / JPEG 安全校验上传，持久保存在数据目录并支持一键恢复默认）；服务端直出 `<title>` 与 `#portal-favicon` 并附带 `Cache-Control: no-store` 防刷新闪烁，未分配套餐账号在首页订阅区自动提示并置灰防误复制。 |
 | **软件上传托管与教程文档中心** | 支持在后台直接上传客户端安装包（防目录穿越、单文件最高 512 MB、自动计算 SHA256），提供登录后本地直连 `/api/downloads/:id/file` 接口及外部下载源；支持管理员在后台按平台按需编写、发布与维护 Markdown 教程文档（支持在线编辑与 XSS 安全实时预览，默认不预置硬编码旧客户端教程）。 |
 
 ---

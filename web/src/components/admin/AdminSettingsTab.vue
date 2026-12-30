@@ -179,7 +179,7 @@
           <div class="grid-2" style="gap: 10px;">
             <div class="form-group">
               <label class="form-label">站点名称</label>
-              <input v-model="form.site_name" class="input" placeholder="3X-UI Portal" />
+              <input v-model="form.site_name" class="input" placeholder="Portal" />
             </div>
             <div class="form-group">
               <label class="form-label">订阅 Profile 标题</label>
@@ -200,7 +200,7 @@
                 <div class="site-logo-tab-mock" title="浏览器标签页效果预览">
                   <img v-if="siteLogoUrl" :src="siteLogoUrl" alt="" class="site-logo-tab-icon" />
                   <span v-else class="site-logo-tab-dot" />
-                  <span class="site-logo-tab-title">{{ form.site_name || '3x-ui 团队门户' }}</span>
+                  <span class="site-logo-tab-title">{{ form.site_name || 'Portal' }}</span>
                 </div>
                 <span v-if="!siteLogoUrl" class="site-logo-status-text">使用默认图标</span>
               </div>
@@ -1371,8 +1371,9 @@ async function persistSettingsSilently(): Promise<AdminSettingsResponse | null> 
     const res = await apiPut<AdminSettingsResponse>('/api/admin/settings', form)
     applySettingsResponse(res)
     setApiCacheData('/api/admin/settings', res)
-    authState.siteName = form.site_name
-    document.title = form.site_name
+    const nextSiteName = (res.settings.site_name || '').trim() || 'Portal'
+    authState.siteName = nextSiteName
+    document.title = nextSiteName
     return res
   } catch (err: any) {
     if (Array.isArray(err?.data?.rule_errors)) {
