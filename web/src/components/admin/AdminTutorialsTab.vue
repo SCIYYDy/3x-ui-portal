@@ -34,8 +34,8 @@
             <option value="">全部平台</option>
             <option value="windows">Windows</option>
             <option value="macos">macOS</option>
-            <option value="ios">iOS</option>
             <option value="android">Android</option>
+            <option value="ios">iOS</option>
             <option value="general">通用说明</option>
           </select>
         </div>
@@ -113,8 +113,8 @@
               <select v-model="draft.platform" class="select">
                 <option value="windows">Windows</option>
                 <option value="macos">macOS</option>
-                <option value="ios">iOS</option>
                 <option value="android">Android</option>
+                <option value="ios">iOS</option>
                 <option value="general">通用说明</option>
               </select>
             </div>

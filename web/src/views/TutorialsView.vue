@@ -87,8 +87,8 @@ const isAdmin = computed(() => authState.user?.role === 'admin')
 const platforms = [
   { value: 'windows', label: 'Windows' },
   { value: 'macos', label: 'macOS' },
-  { value: 'ios', label: 'iOS' },
   { value: 'android', label: 'Android' },
+  { value: 'ios', label: 'iOS' },
   { value: 'general', label: '常见问题' },
 ]
 
