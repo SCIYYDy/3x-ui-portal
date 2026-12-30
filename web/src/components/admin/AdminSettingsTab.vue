@@ -186,6 +186,52 @@
               <input v-model="form.sub_title" class="input" placeholder="团队节点订阅" />
             </div>
           </div>
+          <div class="form-group">
+            <label class="form-label">浏览器标签页图标（Tab Logo）</label>
+            <div class="site-logo-panel">
+              <div class="site-logo-preview-group">
+                <div class="site-logo-thumb" :class="{ 'is-empty': !siteLogoUrl }">
+                  <img v-if="siteLogoUrl" :src="siteLogoUrl" alt="Tab Logo 预览" class="site-logo-thumb-img" />
+                  <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+                  </svg>
+                </div>
+                <div class="site-logo-tab-mock" title="浏览器标签页效果预览">
+                  <img v-if="siteLogoUrl" :src="siteLogoUrl" alt="" class="site-logo-tab-icon" />
+                  <span v-else class="site-logo-tab-dot" />
+                  <span class="site-logo-tab-title">{{ form.site_name || '3x-ui 团队门户' }}</span>
+                </div>
+                <span v-if="!siteLogoUrl" class="site-logo-status-text">使用默认图标</span>
+              </div>
+              <div class="site-logo-actions">
+                <input
+                  ref="siteLogoInputRef"
+                  type="file"
+                  accept=".png,.ico,.webp,.jpg,.jpeg,image/png,image/x-icon,image/vnd.microsoft.icon,image/webp,image/jpeg"
+                  style="display: none;"
+                  @change="onSiteLogoSelected"
+                />
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="siteLogoUploading || siteLogoDeleting"
+                  @click="triggerSiteLogoUpload"
+                >
+                  {{ siteLogoUploading ? '上传中...' : '上传图标' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!siteLogoUrl || siteLogoUploading || siteLogoDeleting"
+                  @click="onDeleteSiteLogo"
+                >
+                  {{ siteLogoDeleting ? '恢复中...' : '恢复默认' }}
+                </button>
+              </div>
+            </div>
+            <div class="form-hint">支持 PNG / ICO / WebP / JPG（最大 2 MB，推荐 64×64 或 128×128 正方形），上传后立即生效并持久保存在数据目录。</div>
+          </div>
           <div class="grid-2" style="gap: 10px;">
             <div class="form-group">
               <label class="form-label">Clash 订阅文件名（不含 .yaml）</label>
@@ -830,6 +876,7 @@ import {
   ruleValuePlaceholder,
 } from '../../utils/clashRules'
 import { formatBytes, formatTimeShort } from '../../utils/format'
+import { applySiteFavicon } from '../../utils/favicon'
 
 const DEFAULT_RULESET_PREFIX = 'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/'
 const DEFAULT_CANONICAL_NAMES = new Set(['private', 'direct', 'proxy', 'cncidr', 'lancidr'])
@@ -868,12 +915,17 @@ const deletingName = ref('')
 const pendingUploadTarget = ref('')
 const mirrorPrefix = ref('')
 const uploadInputRef = ref<HTMLInputElement | null>(null)
+const siteLogoUrl = ref(cachedSettings?.settings.site_logo_url || authState.siteLogoUrl || '')
+const siteLogoUploading = ref(false)
+const siteLogoDeleting = ref(false)
+const siteLogoInputRef = ref<HTMLInputElement | null>(null)
 
 let unmounted = false
 const cleanSnapshot = ref('')
 
 const form = reactive<SiteSettings>({
   site_name: '',
+  site_logo_url: '',
   announcement: '',
   public_base_url: '',
   sub_title: '',
@@ -911,8 +963,9 @@ const form = reactive<SiteSettings>({
 })
 
 function serializeForm(): string {
+  const { site_logo_url: _siteLogoURL, ...rest } = form
   return JSON.stringify({
-    ...form,
+    ...rest,
     xui: { ...form.xui },
     clash_rulesets: form.clash_rulesets.map((rs) => ({ ...rs })),
   })
@@ -1013,6 +1066,10 @@ function applySettingsResponse(res: AdminSettingsResponse) {
   }))
   apiTokenSet.value = res.api_token_set
   xuiPasswordSet.value = res.xui_password_set
+  const nextLogoUrl = res.settings.site_logo_url || ''
+  siteLogoUrl.value = nextLogoUrl
+  authState.siteLogoUrl = nextLogoUrl
+  applySiteFavicon(nextLogoUrl)
   serverRuleErrors.value = []
   cleanSnapshot.value = serializeForm()
 }
@@ -1069,6 +1126,11 @@ async function load() {
           // Dirty-state protection: never clobber unsaved local edits during background SWR refresh!
           if (!isDirty.value) {
             applySettingsResponse(fresh)
+          } else {
+            const nextLogoUrl = fresh.settings.site_logo_url || ''
+            siteLogoUrl.value = nextLogoUrl
+            authState.siteLogoUrl = nextLogoUrl
+            applySiteFavicon(nextLogoUrl)
           }
         },
       }),
@@ -1514,6 +1576,66 @@ async function onDeleteRuleset(rs: ClashRulesetConfig, idx: number) {
     showToast(err?.message || `删除规则集 ${rs.name} 失败`, 'error')
   } finally {
     deletingName.value = ''
+  }
+}
+
+function triggerSiteLogoUpload() {
+  if (siteLogoInputRef.value) {
+    siteLogoInputRef.value.value = ''
+    siteLogoInputRef.value.click()
+  }
+}
+
+async function onSiteLogoSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+
+  if (file.size === 0) {
+    showToast('上传的图标文件不能为空', 'error')
+    return
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    showToast('图标文件大小不能超过 2 MB', 'error')
+    return
+  }
+  if (file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg')) {
+    showToast('不支持 SVG 格式，请上传 PNG / ICO / WebP / JPG 图片', 'error')
+    return
+  }
+
+  siteLogoUploading.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await apiUpload<{ site_logo_url: string }>('/api/admin/site-logo', fd)
+    const nextLogoUrl = res.site_logo_url || ''
+    siteLogoUrl.value = nextLogoUrl
+    form.site_logo_url = nextLogoUrl
+    authState.siteLogoUrl = nextLogoUrl
+    applySiteFavicon(nextLogoUrl)
+    showToast('浏览器标签页图标已更新')
+  } catch (err: any) {
+    showToast(err?.message || '上传图标失败', 'error')
+  } finally {
+    siteLogoUploading.value = false
+  }
+}
+
+async function onDeleteSiteLogo() {
+  if (!siteLogoUrl.value) return
+  siteLogoDeleting.value = true
+  try {
+    await apiDelete<{ site_logo_url: string }>('/api/admin/site-logo')
+    siteLogoUrl.value = ''
+    form.site_logo_url = ''
+    authState.siteLogoUrl = ''
+    applySiteFavicon('')
+    showToast('已恢复默认标签页图标')
+  } catch (err: any) {
+    showToast(err?.message || '恢复默认图标失败', 'error')
+  } finally {
+    siteLogoDeleting.value = false
   }
 }
 

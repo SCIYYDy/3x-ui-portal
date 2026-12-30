@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import { apiGet, apiPost, clearAllApiCache, setApiCacheSession } from '../api/client'
 import type { User } from '../types'
+import { applySiteFavicon } from '../utils/favicon'
 
 interface ToastItem {
   id: number
@@ -14,6 +15,7 @@ export const authState = reactive({
   initialized: false,
   needsSetup: false,
   siteName: '3x-ui 团队门户',
+  siteLogoUrl: '',
   announcement: '',
   publicBaseURL: '',
   user: null as User | null,
@@ -53,14 +55,17 @@ export async function loadInitialState() {
       const pub = await apiGet<{
         site_name: string
         announcement: string
+        site_logo_url?: string
         needs_setup: boolean
         public_base_url: string
       }>('/api/public/site')
       authState.siteName = pub.site_name || '3x-ui 团队门户'
+      authState.siteLogoUrl = pub.site_logo_url || ''
       authState.announcement = pub.announcement || ''
       authState.needsSetup = pub.needs_setup
       authState.publicBaseURL = pub.public_base_url || window.location.origin
       document.title = authState.siteName
+      applySiteFavicon(authState.siteLogoUrl)
     } catch {
       // ignore
     }

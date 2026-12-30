@@ -281,8 +281,15 @@ func DefaultClashRulesets() []ClashRulesetConfig {
 	}
 }
 
+type SiteLogoMeta struct {
+	FileName    string `json:"file_name"`
+	ContentType string `json:"content_type"`
+	Version     string `json:"version"`
+}
+
 type SiteSettings struct {
 	SiteName                     string               `json:"site_name"`
+	SiteLogoURL                  string               `json:"site_logo_url"`
 	Announcement                 string               `json:"announcement"`
 	PublicBaseURL                string               `json:"public_base_url"`
 	SubTitle                     string               `json:"sub_title"`

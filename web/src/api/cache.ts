@@ -211,6 +211,10 @@ const MUTATION_INVALIDATION_RULES: Array<{ match: (path: string) => boolean; pre
     ],
   },
   {
+    match: (p) => matchesPrefix(p, '/api/admin/site-logo'),
+    prefixes: ['/api/admin/settings'],
+  },
+  {
     match: (p) => matchesPrefix(p, '/api/admin/sync'),
     prefixes: ['/api/admin/overview', '/api/admin/users', '/api/member/dashboard', '/api/dashboard'],
   },

@@ -164,6 +164,15 @@ test('Mutation invalidation clears dependent resources while preserving unrelate
   assert.equal(peekApiCache('/api/admin/rulesets'), undefined)
   assert.equal(peekApiCache('/api/member/dashboard'), undefined)
 
+  // Mutating site-logo invalidates /api/admin/settings while preserving unrelated caches
+  await seed('/api/admin/settings', 'settings-v2')
+  await seed('/api/admin/rulesets', 'rulesets-v2')
+  const logoInvalidated = invalidateForMutation('/api/admin/site-logo')
+  assert.deepEqual(logoInvalidated, ['/api/admin/settings'])
+  assert.equal(peekApiCache('/api/admin/settings'), undefined)
+  assert.equal(peekApiCache('/api/admin/rulesets'), 'rulesets-v2')
+  assert.equal(peekApiCache('/api/admin/tutorials'), 'tutorials-v1')
+
   // Mutating member devices invalidates member dashboard/devices & admin users
   await seed('/api/member/devices', 'dev-v1')
   await seed('/api/admin/users', 'users-v2')

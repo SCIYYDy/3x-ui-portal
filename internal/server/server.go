@@ -154,9 +154,11 @@ func (s *Server) setupRoutes() {
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	r.Get("/favicon.ico", s.handleFavicon)
 	r.Get("/sub/{token}", s.handleSubscription)
 	r.Get("/clash-rules/{file}", s.handlePublicClashRuleset)
 	r.Get("/api/public/site", s.handlePublicSite)
+	r.Get("/api/public/site-logo", s.handlePublicSiteLogo)
 
 	// Setup & Auth
 	r.Get("/api/setup/status", s.handleSetupStatus)
@@ -187,6 +189,8 @@ func (s *Server) setupRoutes() {
 			adm.Get("/overview", s.handleAdminOverview)
 			adm.Get("/settings", s.handleAdminGetSettings)
 			adm.Put("/settings", s.handleAdminUpdateSettings)
+			adm.Post("/site-logo", s.handleAdminUploadSiteLogo)
+			adm.Delete("/site-logo", s.handleAdminDeleteSiteLogo)
 			adm.Get("/rulesets", s.handleAdminListRulesets)
 			adm.Post("/rulesets/sync", s.handleAdminSyncRulesets)
 			adm.Post("/rulesets/{name}/upload", s.handleAdminUploadRuleset)
