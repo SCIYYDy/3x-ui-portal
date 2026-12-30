@@ -911,11 +911,12 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 
 ### 5.3 客户端兼容性与关键避坑
 
-- **原生发送 `X-HWID` 的客户端（完美适配 `track` 与 `strict`）**：
-  - **FlClash**、**Koala Clash**、**ClashMi**、**Karing**、**Happ**、**Hiddify** 等。
+- **推荐与支持 `X-HWID` 的客户端（完美适配 `track` 与 `strict`）**：
+  - 首选推荐 **[Clash Mi](https://github.com/KaringX/clashmi)**（请在 Clash Mi 的订阅配置中开启 **`X-HWID`** 开关后刷新一次订阅，即可自动登记设备并更新设备列表）。
+  - 亦支持 **FlClashX**（FlClash 社区衍生版）、**Koala Clash**、**Karing**、**Happ**、**Hiddify** 等支持硬件标识的客户端。
 - **关键避坑 — 标准版 Clash Verge Rev（v2.4–v2.6）默认不发送 `X-HWID`**：
   - 在 **`track`** 模式下：标准版 Clash Verge Rev 可以正常拉取订阅与使用节点，但门户「我的设备」列表不会出现该电脑记录（这是正常兼容放行行为，并非故障）。
-  - **如果团队成员正在使用标准版 Clash Verge Rev，切勿将系统切换为 `strict` 模式**；否则成员更新订阅时会直接被门户拦截并返回 `HTTP 403`（提示要求更换支持 HWID 的客户端）。
+  - **如果团队成员正在使用标准版 Clash Verge Rev，切勿将系统切换为 `strict` 模式**；否则成员更新订阅时会直接被门户拦截并返回 `HTTP 403`（提示要求更换支持 HWID 的客户端，如 [Clash Mi](https://github.com/KaringX/clashmi)）。
 
 ### 5.4 自助解绑、强制踢出、重置清空与现场验收命令
 
@@ -965,7 +966,7 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 | `VLESS + REALITY` 客户端报错或 Mihomo 连不上 | 远端 `Xray 26.7.11+` 未设 `minClientVer` 或客户端未启用后量子密钥协商（`Xray 26.9.8+`） | 通过门户 `/admin/inbounds` 创建 REALITY 入站（默认自动填 `minClientVer: "0.0.0"`）；Clash 订阅自动带 `support-x25519mlkem768: true` |
 | `VLESS + gRPC` 过 Cloudflare 间歇性报 `403` | `grpc-go` 默认 `User-Agent` 易被 Cloudflare WAF/Bot 规则拦截 | 本门户已自动注入桌面浏览器 `grpc-user-agent`（也可在系统设置或套餐绑定中覆盖） |
 | 后台上传桌面端安装包报 `413` 或超时 | Cloudflare Free 限制单次 HTTP 请求体上限为 `100 MB` | 用 `ssh -N -p <SSH_PORT> -L 18080:127.0.0.1:8080 ops@<YOUR_VPS_IP>` 走本地隧道访问 `http://127.0.0.1:18080/admin/downloads` 上传（支持最高 512 MB） |
-| 成员使用标准版 Clash Verge Rev 订阅报 `403` | 标准版 Clash Verge Rev（v2.4–v2.6）默认不发送 `X-HWID`，而后台开启了 `strict` 模式 | 将后台 HWID 模式改回 `track`（仅对支持 HWID 的客户端记账，老客户端兼容放行） |
+| 成员使用标准版 Clash Verge Rev 订阅报 `403` | 标准版 Clash Verge Rev（v2.4–v2.6）默认不发送 `X-HWID`，而后台开启了 `strict` 模式 | 将后台 HWID 模式改回 `track`（仅对支持 HWID 的客户端记账，老客户端兼容放行），或改用 [Clash Mi](https://github.com/KaringX/clashmi) 并在订阅配置中开启 `X-HWID` 开关 |
 | 新购 Ubuntu VPS 刚传几个包就磁盘满 | Ubuntu 安装器默认 LVM 只分了 50% 容量给根逻辑卷 | 执行 `sudo lvextend -l +100%FREE -r /dev/mapper/ubuntu--vg-ubuntu--lv` 在线无损扩容 |
 | 后台网卡流量监控提示「L3 Conntrack 已降级」 | 宿主机未启用 `nf_conntrack_acct=1` 或容器缺少 `NET_ADMIN` / `network_mode: host` | 检查 `sysctl net.netfilter.nf_conntrack_acct` 是否为 `1`，并确认 `docker-compose.prod.yml` 已加 `network_mode: host` 与 `cap_add: [NET_ADMIN]` |
 

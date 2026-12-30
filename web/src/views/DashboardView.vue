@@ -79,7 +79,8 @@
           <div>
             <h2 class="card-title">通用订阅地址</h2>
             <div class="form-hint">
-              一条链接自动适配 v2rayN、Clash Verge Rev、Shadowrocket、Hiddify、v2rayNG 等主流客户端，直接复制或扫码导入即可
+              一条链接自动适配
+              <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>、Clash Verge Rev、Mihomo、v2rayN、Shadowrocket、Hiddify 等主流客户端，直接复制或扫码导入即可
             </div>
           </div>
         </div>
@@ -190,10 +191,10 @@
                 {{ devicesData.devices.length }} / {{ devicesData.device_limit > 0 ? `${devicesData.device_limit} 台` : '不限' }}
               </span>
             </h3>
-            <div v-if="devicesData" class="form-hint">
+            <div v-if="devicesData" class="form-hint" style="line-height: 1.6;">
               当前策略：<strong>{{ hwidModeLabel(devicesData.hwid_enforce_mode) }}</strong>
               <template v-if="devicesData.hwid_enforce_mode === 'track'">（携带 X-HWID 的客户端自动计入设备上限，老客户端兼容放行）</template>
-              <template v-else-if="devicesData.hwid_enforce_mode === 'strict'">（仅允许支持 HWID 标识的推荐客户端拉取订阅）</template>
+              <template v-else-if="devicesData.hwid_enforce_mode === 'strict'">（仅允许携带 X-HWID 的客户端拉取订阅，推荐 Clash Mi 并开启 X-HWID 开关）</template>
               <template v-else>（当前未启用 HWID 拦截）</template>
               ·
               <template v-if="devicesData.self_unbind_weekly_limit > 0">
@@ -203,14 +204,19 @@
                 成员自助解绑已关闭（需联系管理员解绑）
               </template>
             </div>
+            <div class="form-hint" style="line-height: 1.6;">
+              说明：标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>，设备列表不会自动刷新；请使用支持 <code>X-HWID</code> 的客户端（推荐
+              <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>，并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅）。
+            </div>
           </div>
           <button class="btn btn-sm" :disabled="devicesLoading" @click="fetchDevices">
             {{ devicesLoading ? '刷新中...' : '刷新设备' }}
           </button>
         </div>
 
-        <div v-if="!devicesData || devicesData.devices.length === 0" style="color: var(--text-muted); font-size: 13px;">
-          暂无已记录的 HWID 设备。使用支持 HWID 的客户端（如 Hiddify、Clash Verge Rev、Happ 等）更新一次订阅后将自动登记。
+        <div v-if="!devicesData || devicesData.devices.length === 0" style="color: var(--text-muted); font-size: 13px; line-height: 1.6;">
+          暂无已记录的 HWID 设备。请使用支持 <code>X-HWID</code> 的客户端（推荐
+          <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>，并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅；也支持 Hiddify、Happ 等）完成登记。
         </div>
         <div v-else class="table-wrap">
           <table class="table">

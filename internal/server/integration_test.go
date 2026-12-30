@@ -577,14 +577,43 @@ func TestEndToEndPortalFlow(t *testing.T) {
 		t.Fatalf("authenticated admin download mismatch: status=%d len=%d", adminDlResp.StatusCode, len(adminDlBytes))
 	}
 
-	// 11. Member views default tutorials
+	// 11. Fresh instance starts with zero hardcoded tutorials; admin authors tutorials on demand
 	resp, raw = doJSONReq(t, memberCli, http.MethodGet, portalTS.URL+"/api/tutorials", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list tutorials failed (%d): %s", resp.StatusCode, string(raw))
 	}
-	for _, kw := range []string{"v2rayN", "Clash Verge Rev", "Shadowrocket", "v2rayNG"} {
-		if !strings.Contains(string(raw), kw) {
-			t.Fatalf("expected default tutorial keyword %q in response", kw)
-		}
+	var emptyTutResp struct {
+		Tutorials []model.Tutorial `json:"tutorials"`
+	}
+	if err := json.Unmarshal(raw, &emptyTutResp); err != nil {
+		t.Fatalf("decode empty tutorials: %v", err)
+	}
+	if len(emptyTutResp.Tutorials) != 0 {
+		t.Fatalf("expected 0 pre-seeded tutorials on fresh instance, got %d: %s", len(emptyTutResp.Tutorials), string(raw))
+	}
+
+	resp, raw = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/tutorials", map[string]any{
+		"title":      "Windows 快速上手：Clash Mi",
+		"platform":   "windows",
+		"content":    "推荐下载 Clash Mi，并在订阅配置中开启 X-HWID 开关后刷新一次订阅。",
+		"sort_order": 10,
+		"published":  true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("admin create tutorial failed (%d): %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doJSONReq(t, memberCli, http.MethodGet, portalTS.URL+"/api/tutorials", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("member list tutorials after create failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var memberTutResp struct {
+		Tutorials []model.Tutorial `json:"tutorials"`
+	}
+	if err := json.Unmarshal(raw, &memberTutResp); err != nil {
+		t.Fatalf("decode member tutorials: %v", err)
+	}
+	if len(memberTutResp.Tutorials) != 1 || !strings.Contains(memberTutResp.Tutorials[0].Content, "X-HWID") {
+		t.Fatalf("expected 1 admin-created Clash Mi tutorial, got %+v", memberTutResp.Tutorials)
 	}
 }

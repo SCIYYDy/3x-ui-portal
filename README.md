@@ -36,12 +36,12 @@
 
 ### 2. 开箱即用的核心特色功能
 
-- **一条链接兼容全端主流客户端** — 单个通用订阅端点（`/sub/:token`）自动识别客户端类型（Clash Verge Rev / Mihomo / v2rayN / Shadowrocket / v2rayNG / Hiddify 等），免手动格式转换。
+- **一条链接兼容全端主流客户端** — 单个通用订阅端点（`/sub/:token`）自动识别客户端类型（[Clash Mi](https://github.com/KaringX/clashmi) / Clash Verge Rev / Mihomo / v2rayN / Shadowrocket / v2rayNG / Hiddify 等），免手动格式转换。
 - **邀请码自助入组** — 带有效期与使用次数的邀请码机制，成员自助注册后自动在 `3x-ui` 开户，无需配置任何邮件服务。
 - **按成员灵活配置不同套餐** — 支持为不同成员分配不同流量配额、有效期、可用入站、设备上限与自动重置周期，并支持按入站覆盖对外域名/优选入口，纯内部协作无支付包袱。
 - **成员与多入站流量治理** — 自动聚合每位成员在全部绑定入站的总流量，超流或到期自动停用、到达周期自动重置并恢复可用。
-- **成员设备数量硬件限制** — 基于客户端硬件标识（HWID）精准限制成员可使用的设备数量，同时支持成员按规则自助解绑换机，避免账号共享超额及同 Wi-Fi / 套 CDN 误判。
-- **支持教程文档与客户端软件上传** — 管理员可在后台直接上传托管各平台客户端安装包（自动计算 SHA256，成员登录后本地直连下载），并在线编写、维护与发布图文 Markdown 使用教程，新人打开门户即可一站式下载并按步骤上手。
+- **成员设备数量硬件限制** — 基于客户端硬件标识（HWID）精准限制成员可使用的设备数量，同时支持成员按规则自助解绑换机，避免账号共享超额及同 Wi-Fi / 套 CDN 误判。标准版 Clash Verge Rev 默认不上报 `X-HWID`，如需设备登记与计数，推荐使用 [Clash Mi](https://github.com/KaringX/clashmi)（在订阅配置中开启 `X-HWID` 开关后刷新一次订阅）。
+- **支持教程文档与客户端软件上传** — 管理员可在后台直接上传托管各平台客户端安装包（自动计算 SHA256，成员登录后本地直连下载），并按需在线编写、维护与发布图文 Markdown 使用教程，新人打开门户即可一站式下载并按步骤上手。
 - **内置入站管理与实时探活状态灯** — 延续 `3X-UI` 熟悉的操作习惯（支持亮/暗双主题），可在门户后台直接管理入站（`/admin/inbounds`），成员端实时可见节点在线状态灯。
 
 ---
@@ -148,9 +148,9 @@ PORTAL_LISTEN=127.0.0.1:8080 PORTAL_DATA_DIR=./data ./bin/3x-ui-portal
 | **邀请码自助注册（无需邮箱/SMTP）** | 支持自定义或批量随机生成邀请码，可限定绑定套餐、过期时间、最大使用次数并留存审计日志；SQLite 事务原子扣减防并发超发，若 `3x-ui` 开户失败则自动回滚不留脏数据。 |
 | **自适应通用订阅端点（`/sub/:token`）** | 根据 `User-Agent` 自动输出 **Clash / Mihomo YAML**（`clash` / `mihomo` / `stash` / `flclash` / `verge`，含 `url-test`、国内直连分流规则与 REALITY `support-x25519mlkem768: true` 后量子密钥交换兼容）或标准 **V2Ray Base64**，支持 `?format=clash\|v2ray`；下发标准 `Subscription-Userinfo`、`X-Traffic-Used`、`X-Traffic-Total`、`X-Traffic-Reset-Date`、`X-Expire-Date`、`Profile-Title`、`Profile-Update-Interval` 响应头；浏览器本地生成二维码（不调第三方外链），支持一键重置订阅并轮换 UUID。 |
 | **多入站流量汇总与周期重置** | 后台定时聚合每位成员在全部绑定入站的上传/下载总量；触发超流或到期后自动在 `3x-ui` 停用全部客户端；到达重置周期且未到期时自动重置流量并重新启用。 |
-| **成员设备数量硬件限制（HWID）** | 在 `/sub/:token` 自动解析 `X-HWID`、`X-Device-Model`、`X-Device-OS`、`X-Ver-OS`、`X-App-Version` 与真实 IP（兼容 `CF-Connecting-IP` / `X-Forwarded-For`），彻底解决套 CDN 或办公室同出口 Wi-Fi 导致的设备误判；支持 `off` / `track` / `strict` 三种模式、成员滚动 7 天限频自助解绑（默认 2 次）、管理员强制踢出与审计日志，重置订阅时自动清空旧设备。 |
+| **成员设备数量硬件限制（HWID）** | 在 `/sub/:token` 自动解析 `X-HWID`、`X-Device-Model`、`X-Device-OS`、`X-Ver-OS`、`X-App-Version` 与真实 IP（兼容 `CF-Connecting-IP` / `X-Forwarded-For`），彻底解决套 CDN 或办公室同出口 Wi-Fi 导致的设备误判；支持 `off` / `track` / `strict` 三种模式、成员滚动 7 天限频自助解绑（默认 2 次）、管理员强制踢出与审计日志，重置订阅时自动清空旧设备。标准版 Clash Verge Rev 默认不上报 `X-HWID`（`track` 放行但不登记，`strict` 拦截），推荐使用 [Clash Mi](https://github.com/KaringX/clashmi) 并开启订阅 `X-HWID` 开关。 |
 | **单机节点实时在线探活状态灯** | 后台按 `host:port` 去重定时执行 TCP 或 TCP+TLS（带 SNI、兼容自签证书）探活，实时分级为 `online`（`<1500ms`）/ `degraded`（`>=1500ms`）/ `offline` / `unknown` 并记录近 10 次可用率；成员端仅见脱敏状态灯与延迟，管理端可查详细目标/报错并一键「立即探活」。 |
-| **软件上传托管与教程文档中心** | 支持在后台直接上传客户端安装包（防目录穿越、单文件最高 512 MB、自动计算 SHA256），提供登录后本地直连 `/api/downloads/:id/file` 接口及外部下载源；内置覆盖 `v2rayN`、`Clash Verge Rev`、`Shadowrocket`、`v2rayNG` / `Hiddify` 的中文 Markdown 教程文档（支持在线编辑与 XSS 安全实时预览）。 |
+| **软件上传托管与教程文档中心** | 支持在后台直接上传客户端安装包（防目录穿越、单文件最高 512 MB、自动计算 SHA256），提供登录后本地直连 `/api/downloads/:id/file` 接口及外部下载源；支持管理员在后台按平台按需编写、发布与维护 Markdown 教程文档（支持在线编辑与 XSS 安全实时预览，默认不预置硬编码旧客户端教程）。 |
 
 ---
 

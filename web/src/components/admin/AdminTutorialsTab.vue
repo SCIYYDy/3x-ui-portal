@@ -41,7 +41,24 @@
         </div>
       </div>
 
-      <div class="table-wrap">
+      <div v-if="tutorials.length === 0" class="empty-guide">
+        <div class="empty-guide-title">尚未创建使用教程</div>
+        <div>
+          门户初始化后默认不预置硬编码客户端教程，请点击上方 <strong>+ 新建教程</strong> 按平台补充说明。推荐统一以
+          <a
+            href="https://github.com/KaringX/clashmi"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-link"
+          >Clash Mi</a>
+          为默认客户端，并在教程中注明：在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅（标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>）。
+        </div>
+        <div class="empty-guide-actions">
+          <button type="button" class="btn btn-primary btn-sm" @click="openCreate">+ 新建教程</button>
+        </div>
+      </div>
+
+      <div v-else class="table-wrap">
         <table class="table">
           <thead>
             <tr>
@@ -89,7 +106,7 @@
           <div class="grid-3">
             <div class="form-group">
               <label class="form-label">教程标题</label>
-              <input v-model="draft.title" class="input" required />
+              <input v-model="draft.title" class="input" required placeholder="例如：Windows / macOS 快速上手（Clash Mi）" />
             </div>
             <div class="form-group">
               <label class="form-label">平台分类</label>
@@ -115,7 +132,13 @@
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">Markdown 内容</label>
-              <textarea v-model="draft.content" class="textarea mono" style="min-height: 300px;" required />
+              <textarea
+                v-model="draft.content"
+                class="textarea mono"
+                style="min-height: 300px;"
+                required
+                placeholder="支持 Markdown 语法。推荐填写客户端下载与导入步骤，例如推荐使用 Clash Mi（https://github.com/KaringX/clashmi），并注明在订阅配置中开启 X-HWID 开关后刷新一次订阅。"
+              />
             </div>
             <div class="form-group">
               <label class="form-label">实时预览（XSS 安全渲染）</label>
@@ -191,7 +214,7 @@ function openCreate() {
   editingId.value = null
   draft.title = ''
   draft.platform = 'windows'
-  draft.content = '## 步骤 1\n\n请填写使用说明...'
+  draft.content = ''
   draft.sort_order = 10
   draft.published = true
   showModal.value = true

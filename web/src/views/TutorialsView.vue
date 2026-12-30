@@ -30,8 +30,32 @@
       </div>
 
       <div v-if="loading" style="color: var(--text-muted); padding: 16px 0;">加载教程中...</div>
-      <div v-else-if="filtered.length === 0" style="color: var(--text-muted); padding: 16px 0; font-size: 13px;">
-        该分类暂无已发布教程。
+      <div v-else-if="filtered.length === 0" class="empty-guide">
+        <div class="empty-guide-title">
+          {{ tutorials.length === 0 ? '暂未发布使用教程' : '当前平台暂未发布使用教程' }}
+        </div>
+        <div>
+          {{
+            tutorials.length === 0
+              ? '当前站点尚未配置任何使用教程，请联系管理员配置。'
+              : '当前平台暂未发布使用教程，请联系管理员配置，或切换其他平台标签查看。'
+          }}
+        </div>
+        <div v-if="isAdmin" class="empty-guide-admin">
+          <div>
+            管理员提示：可前往「教程管理」按平台填写教程，推荐统一以
+            <a
+              href="https://github.com/KaringX/clashmi"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-link"
+            >Clash Mi</a>
+            为默认客户端，并注明在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅。
+          </div>
+          <div class="empty-guide-actions">
+            <router-link to="/admin/tutorials" class="btn btn-primary btn-sm">前往教程管理</router-link>
+          </div>
+        </div>
       </div>
       <div v-else>
         <article
@@ -54,9 +78,11 @@
 import { computed, onMounted, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import { apiGet } from '../api/client'
-import { showToast } from '../stores/auth'
+import { authState, showToast } from '../stores/auth'
 import type { DashboardData, Tutorial } from '../types'
 import { copyText, platformLabel, renderSafeMarkdown } from '../utils/format'
+
+const isAdmin = computed(() => authState.user?.role === 'admin')
 
 const platforms = [
   { value: 'windows', label: 'Windows' },
