@@ -913,7 +913,7 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 
 - **推荐与支持 `X-HWID` 的客户端（完美适配 `track` 与 `strict`）**：
   - 首选推荐 **[Clash Mi](https://github.com/KaringX/clashmi)**（请在 Clash Mi 的订阅配置中开启 **`X-HWID`** 开关后刷新一次订阅，即可自动登记设备并更新设备列表）。
-  - 亦支持 **FlClash**、**Koala Clash**、**Karing**、**Happ**、**Hiddify** 等支持硬件标识的客户端。
+  - 亦支持 **FlClashX**（FlClash 社区衍生版）、**Koala Clash**、**Karing**、**Happ**、**Hiddify** 等支持硬件标识的客户端。
 - **关键避坑 — 标准版 Clash Verge Rev（v2.4–v2.6）默认不发送 `X-HWID`**：
   - 在 **`track`** 模式下：标准版 Clash Verge Rev 可以正常拉取订阅与使用节点，但门户「我的设备」列表不会出现该电脑记录（这是正常兼容放行行为，并非故障）。
   - **如果团队成员正在使用标准版 Clash Verge Rev，切勿将系统切换为 `strict` 模式**；否则成员更新订阅时会直接被门户拦截并返回 `HTTP 403`（提示要求更换支持 HWID 的客户端，如 [Clash Mi](https://github.com/KaringX/clashmi)）。
