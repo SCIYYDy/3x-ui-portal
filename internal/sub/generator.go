@@ -736,13 +736,31 @@ func defaultBuiltinClashRules() []string {
 	}
 }
 
+func filterCustomRulesForProviders(custom []string, providers map[string]map[string]any) []string {
+	if len(custom) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(custom))
+	for _, rule := range custom {
+		parts := strings.Split(rule, ",")
+		if len(parts) >= 2 && strings.EqualFold(strings.TrimSpace(parts[0]), "RULE-SET") {
+			refName := strings.ToLower(strings.TrimSpace(parts[1]))
+			if _, ok := providers[refName]; !ok {
+				// Skip dangling RULE-SET references whose hosted provider is not yet cached/ready.
+				continue
+			}
+		}
+		out = append(out, rule)
+	}
+	return out
+}
+
 func buildClashRuleProvidersAndRules(opts ClashOptions) (map[string]map[string]any, []string) {
 	custom := parseCustomRules(opts.CustomRulesTemplate)
 
 	if opts.RulesetMode == model.ClashRulesetModeManaged && len(opts.RuleProviders) > 0 {
 		providers := make(map[string]map[string]any, len(opts.RuleProviders))
-		rules := make([]string, 0, len(custom)+len(opts.RuleProviders)+3)
-		rules = append(rules, custom...)
+		providerRules := make([]string, 0, len(opts.RuleProviders))
 		seen := make(map[string]struct{}, len(opts.RuleProviders))
 
 		for _, rp := range opts.RuleProviders {
@@ -775,10 +793,14 @@ func buildClashRuleProvidersAndRules(opts ClashOptions) (map[string]map[string]a
 				"path":     fmt.Sprintf("./ruleset/%s.yaml", name),
 				"interval": interval,
 			}
-			rules = append(rules, fmt.Sprintf("RULE-SET,%s,%s", name, target))
+			providerRules = append(providerRules, fmt.Sprintf("RULE-SET,%s,%s", name, target))
 		}
 
 		if len(providers) > 0 {
+			safeCustom := filterCustomRulesForProviders(custom, providers)
+			rules := make([]string, 0, len(safeCustom)+len(providerRules)+3)
+			rules = append(rules, safeCustom...)
+			rules = append(rules, providerRules...)
 			rules = append(rules,
 				"GEOIP,LAN,DIRECT",
 				"GEOIP,CN,DIRECT",
@@ -788,23 +810,25 @@ func buildClashRuleProvidersAndRules(opts ClashOptions) (map[string]map[string]a
 		}
 	}
 
-	// Managed mode with no cached rulesets yet: prepend custom rules before lightweight built-in fallback.
+	// Managed mode with no cached rulesets yet: prepend safe custom rules (dropping unready RULE-SET refs)
+	// before lightweight built-in fallback.
 	if opts.RulesetMode == model.ClashRulesetModeManaged {
-		if len(custom) == 0 {
+		safeCustom := filterCustomRulesForProviders(custom, nil)
+		if len(safeCustom) == 0 {
 			return nil, defaultBuiltinClashRules()
 		}
 		hasMatch := false
-		for _, rule := range custom {
+		for _, rule := range safeCustom {
 			if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(rule)), "MATCH,") {
 				hasMatch = true
 				break
 			}
 		}
 		if hasMatch {
-			return nil, custom
+			return nil, safeCustom
 		}
-		out := make([]string, 0, len(custom)+len(defaultBuiltinClashRules()))
-		out = append(out, custom...)
+		out := make([]string, 0, len(safeCustom)+len(defaultBuiltinClashRules()))
+		out = append(out, safeCustom...)
 		out = append(out, defaultBuiltinClashRules()...)
 		return nil, out
 	}

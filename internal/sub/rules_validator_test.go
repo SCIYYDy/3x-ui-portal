@@ -312,3 +312,45 @@ func TestValidateClashRulesetsCustomOrderAndDryRun(t *testing.T) {
 		t.Fatalf("expected invalid ruleset name error, got %+v", errs)
 	}
 }
+
+func TestGenerateClashYAMLSkipsUnreadyCustomRuleSetReferences(t *testing.T) {
+	node := xui.ParsedNode{
+		InboundID: 1, Name: "Edge-1", Protocol: "vless", Host: "edge.example.com", Port: 443,
+		UUID: "11111111-2222-3333-4444-555555555555", Network: "tcp", Security: "tls",
+	}
+
+	// Case 1: partial providers ready; custom RULE-SET referencing unsynced "pending_set" must be skipped.
+	optsPartial := sub.ClashOptions{
+		RulesetMode:         model.ClashRulesetModeManaged,
+		CustomRulesTemplate: "DOMAIN-SUFFIX,corp.example.com,DIRECT\nRULE-SET,pending_set," + sub.ClashSelectGroupName + "\nRULE-SET,direct,DIRECT",
+		RuleProviders: []sub.RuleProviderSpec{
+			{Name: "direct", Behavior: "domain", Target: "DIRECT", URL: "https://portal.example.com/clash-rules/direct.txt", Interval: 86400},
+		},
+	}
+	ymlPartial, err := sub.GenerateClashYAMLWithOptions([]xui.ParsedNode{node}, optsPartial)
+	if err != nil {
+		t.Fatalf("partial generate: %v", err)
+	}
+	if strings.Contains(ymlPartial, "RULE-SET,pending_set,") {
+		t.Fatalf("expected unready RULE-SET reference pending_set to be skipped, got:\n%s", ymlPartial)
+	}
+	if !strings.Contains(ymlPartial, "DOMAIN-SUFFIX,corp.example.com,DIRECT") || !strings.Contains(ymlPartial, "RULE-SET,direct,DIRECT") {
+		t.Fatalf("expected ready custom rules preserved, got:\n%s", ymlPartial)
+	}
+
+	// Case 2: zero providers ready (fallback mode); dangling RULE-SET must be skipped while other custom rules remain.
+	optsFallback := sub.ClashOptions{
+		RulesetMode:         model.ClashRulesetModeManaged,
+		CustomRulesTemplate: "DOMAIN-SUFFIX,corp.example.com,DIRECT\nRULE-SET,pending_set,DIRECT",
+	}
+	ymlFallback, err := sub.GenerateClashYAMLWithOptions([]xui.ParsedNode{node}, optsFallback)
+	if err != nil {
+		t.Fatalf("fallback generate: %v", err)
+	}
+	if strings.Contains(ymlFallback, "RULE-SET,pending_set,") {
+		t.Fatalf("expected dangling RULE-SET skipped in fallback mode, got:\n%s", ymlFallback)
+	}
+	if !strings.Contains(ymlFallback, "DOMAIN-SUFFIX,corp.example.com,DIRECT") {
+		t.Fatalf("expected non-RULE-SET custom rule preserved in fallback mode, got:\n%s", ymlFallback)
+	}
+}
