@@ -48,13 +48,12 @@ var canonicalBehaviors = map[string]string{
 	"lancidr": "ipcidr",
 }
 
-// IsValidName reports whether name is one of the 5 whitelisted ruleset names.
+// IsValidName reports whether name conforms to the safe ruleset naming rule (^[a-z0-9][a-z0-9_-]{0,31}$).
 func IsValidName(name string) bool {
-	_, ok := canonicalBehaviors[strings.ToLower(strings.TrimSpace(name))]
-	return ok
+	return model.IsValidClashRulesetName(strings.ToLower(strings.TrimSpace(name)))
 }
 
-// BehaviorFor returns the Clash rule-provider behavior ("domain" or "ipcidr") for a whitelisted name.
+// BehaviorFor returns the default Clash rule-provider behavior ("domain" or "ipcidr") for a canonical name.
 func BehaviorFor(name string) (string, bool) {
 	b, ok := canonicalBehaviors[strings.ToLower(strings.TrimSpace(name))]
 	return b, ok
@@ -64,8 +63,10 @@ func BehaviorFor(name string) (string, bool) {
 type RulesetStatus struct {
 	Name        string     `json:"name"`
 	Behavior    string     `json:"behavior"`
+	Target      string     `json:"target"`
 	UpstreamURL string     `json:"upstream_url"`
 	Source      string     `json:"source"`
+	Enabled     bool       `json:"enabled"`
 	Ready       bool       `json:"ready"`
 	LastSyncAt  *time.Time `json:"last_sync_at"`
 	LastError   string     `json:"last_error"`
@@ -230,7 +231,7 @@ func (m *Manager) syncDueRulesets(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if rs.Source == model.ClashRulesetSourceUploaded {
+		if !rs.Enabled || rs.Source == model.ClashRulesetSourceUploaded {
 			continue
 		}
 		m.mu.RLock()
@@ -247,7 +248,7 @@ func (m *Manager) syncDueRulesets(ctx context.Context) {
 	}
 }
 
-// ListStatus returns the merged config + runtime status for all 5 canonical rulesets.
+// ListStatus returns the merged config + runtime status for all configured rulesets in order.
 func (m *Manager) ListStatus(ctx context.Context, publicBaseURL string) ([]RulesetStatus, bool, error) {
 	var cfgList []model.ClashRulesetConfig
 	if m.store != nil {
@@ -262,7 +263,8 @@ func (m *Manager) ListStatus(ctx context.Context, publicBaseURL string) ([]Rules
 
 	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
 	out := make([]RulesetStatus, 0, len(cfgList))
-	allReady := len(cfgList) > 0
+	enabledCount := 0
+	allEnabledReady := true
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -270,8 +272,11 @@ func (m *Manager) ListStatus(ctx context.Context, publicBaseURL string) ([]Rules
 	for _, rs := range cfgList {
 		mt := m.meta[rs.Name]
 		ready := m.hasFileOnDisk(rs.Name)
-		if !ready {
-			allReady = false
+		if rs.Enabled {
+			enabledCount++
+			if !ready {
+				allEnabledReady = false
+			}
 		}
 		var syncAt *time.Time
 		if mt.LastSyncAt != nil {
@@ -282,11 +287,17 @@ func (m *Manager) ListStatus(ctx context.Context, publicBaseURL string) ([]Rules
 		if base != "" {
 			pubURL = base + pubURL
 		}
+		target := strings.TrimSpace(rs.Target)
+		if target == "" {
+			target = model.DefaultClashRulesetTarget(rs.Name)
+		}
 		out = append(out, RulesetStatus{
 			Name:        rs.Name,
 			Behavior:    rs.Behavior,
+			Target:      target,
 			UpstreamURL: rs.UpstreamURL,
 			Source:      rs.Source,
+			Enabled:     rs.Enabled,
 			Ready:       ready,
 			LastSyncAt:  syncAt,
 			LastError:   mt.LastError,
@@ -296,10 +307,11 @@ func (m *Manager) ListStatus(ctx context.Context, publicBaseURL string) ([]Rules
 			PublicURL:   pubURL,
 		})
 	}
-	return out, allReady, nil
+	return out, enabledCount > 0 && allEnabledReady, nil
 }
 
-// ReadyProviders returns RuleProviderSpec entries for every canonical ruleset that has a cached file on disk.
+// ReadyProviders returns RuleProviderSpec entries in configured order for every enabled ruleset
+// that has a cached file on disk.
 func (m *Manager) ReadyProviders(ctx context.Context, publicBaseURL string) []sub.RuleProviderSpec {
 	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
 	if base == "" {
@@ -318,12 +330,17 @@ func (m *Manager) ReadyProviders(ctx context.Context, publicBaseURL string) []su
 
 	out := make([]sub.RuleProviderSpec, 0, len(cfgList))
 	for _, rs := range cfgList {
-		if !m.hasFileOnDisk(rs.Name) {
+		if !rs.Enabled || !m.hasFileOnDisk(rs.Name) {
 			continue
+		}
+		target := strings.TrimSpace(rs.Target)
+		if target == "" {
+			target = model.DefaultClashRulesetTarget(rs.Name)
 		}
 		out = append(out, sub.RuleProviderSpec{
 			Name:     rs.Name,
 			Behavior: rs.Behavior,
+			Target:   target,
 			URL:      fmt.Sprintf("%s/clash-rules/%s.txt", base, rs.Name),
 			Interval: intervalSec,
 		})
@@ -331,10 +348,34 @@ func (m *Manager) ReadyProviders(ctx context.Context, publicBaseURL string) []su
 	return out
 }
 
+func (m *Manager) lookupConfiguredRuleset(ctx context.Context, name string) (model.ClashRulesetConfig, bool, error) {
+	if m.store == nil {
+		for _, rs := range model.DefaultClashRulesets() {
+			if rs.Name == name {
+				return rs, true, nil
+			}
+		}
+		return model.ClashRulesetConfig{}, false, nil
+	}
+	settings, err := m.store.GetSiteSettings(ctx)
+	if err != nil {
+		return model.ClashRulesetConfig{}, false, err
+	}
+	for _, rs := range settings.ClashRulesets {
+		if rs.Name == name {
+			return rs, true, nil
+		}
+	}
+	return model.ClashRulesetConfig{}, false, nil
+}
+
 // ReadFile loads a cached ruleset file for HTTP serving.
 func (m *Manager) ReadFile(name string) (FilePayload, error) {
 	canonical := strings.ToLower(strings.TrimSpace(name))
 	if !IsValidName(canonical) {
+		return FilePayload{}, ErrInvalidRuleset
+	}
+	if _, found, err := m.lookupConfiguredRuleset(context.Background(), canonical); err == nil && !found {
 		return FilePayload{}, ErrInvalidRuleset
 	}
 	path := m.filePath(canonical)
@@ -361,7 +402,68 @@ func (m *Manager) ReadFile(name string) (FilePayload, error) {
 	}, nil
 }
 
-// SyncAll synchronizes all URL-sourced rulesets (skipping uploaded overrides).
+// DeleteCache removes a ruleset's cached file from disk and purges its metadata.
+func (m *Manager) DeleteCache(name string) error {
+	canonical := strings.ToLower(strings.TrimSpace(name))
+	if !IsValidName(canonical) {
+		return ErrInvalidRuleset
+	}
+	if m.dir != "" {
+		if err := os.Remove(m.filePath(canonical)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	m.mu.Lock()
+	delete(m.meta, canonical)
+	m.saveMetaLocked()
+	m.mu.Unlock()
+	return nil
+}
+
+// PruneOrphanCaches removes cached files and metadata for rulesets no longer present in keep.
+func (m *Manager) PruneOrphanCaches(keep []model.ClashRulesetConfig) {
+	if m.dir == "" {
+		return
+	}
+	keepSet := make(map[string]struct{}, len(keep))
+	for _, rs := range keep {
+		name := strings.ToLower(strings.TrimSpace(rs.Name))
+		if IsValidName(name) {
+			keepSet[name] = struct{}{}
+		}
+	}
+
+	entries, err := os.ReadDir(m.dir)
+	if err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".txt") {
+				continue
+			}
+			name := strings.TrimSuffix(entry.Name(), ".txt")
+			if !IsValidName(name) {
+				continue
+			}
+			if _, ok := keepSet[name]; !ok {
+				_ = os.Remove(filepath.Join(m.dir, entry.Name()))
+			}
+		}
+	}
+
+	m.mu.Lock()
+	changed := false
+	for k := range m.meta {
+		if _, ok := keepSet[k]; !ok {
+			delete(m.meta, k)
+			changed = true
+		}
+	}
+	if changed {
+		m.saveMetaLocked()
+	}
+	m.mu.Unlock()
+}
+
+// SyncAll synchronizes all enabled URL-sourced rulesets (skipping disabled and uploaded overrides).
 // When onlyMissing is true, rulesets that already have a cached file on disk are skipped.
 func (m *Manager) SyncAll(ctx context.Context, onlyMissing bool) (SyncSummary, error) {
 	summary := SyncSummary{
@@ -380,7 +482,7 @@ func (m *Manager) SyncAll(ctx context.Context, onlyMissing bool) (SyncSummary, e
 		if ctx.Err() != nil {
 			return summary, ctx.Err()
 		}
-		if rs.Source == model.ClashRulesetSourceUploaded {
+		if !rs.Enabled || rs.Source == model.ClashRulesetSourceUploaded {
 			summary.Skipped = append(summary.Skipped, rs.Name)
 			continue
 		}
@@ -497,7 +599,7 @@ func (m *Manager) doSyncOne(ctx context.Context, name string) error {
 		return ErrTooLarge
 	}
 
-	normalized, ruleCount, err := ValidateAndNormalize(name, rawBytes)
+	normalized, ruleCount, err := ValidateAndNormalizeWithBehavior(target.Behavior, rawBytes)
 	if err != nil {
 		m.recordSyncError(name, err.Error())
 		return err
@@ -533,7 +635,15 @@ func (m *Manager) Upload(ctx context.Context, name string, raw []byte) (RulesetS
 		return RulesetStatus{}, ErrTooLarge
 	}
 
-	normalized, ruleCount, err := ValidateAndNormalize(canonical, raw)
+	rsCfg, found, err := m.lookupConfiguredRuleset(ctx, canonical)
+	if err != nil {
+		return RulesetStatus{}, err
+	}
+	if !found {
+		return RulesetStatus{}, ErrInvalidRuleset
+	}
+
+	normalized, ruleCount, err := ValidateAndNormalizeWithBehavior(rsCfg.Behavior, raw)
 	if err != nil {
 		return RulesetStatus{}, err
 	}
@@ -579,6 +689,11 @@ func (m *Manager) Upload(ctx context.Context, name string, raw []byte) (RulesetS
 func (m *Manager) RestoreURLSync(ctx context.Context, name string, syncNow bool) (RulesetStatus, error) {
 	canonical := strings.ToLower(strings.TrimSpace(name))
 	if !IsValidName(canonical) {
+		return RulesetStatus{}, ErrInvalidRuleset
+	}
+	if _, found, err := m.lookupConfiguredRuleset(ctx, canonical); err != nil {
+		return RulesetStatus{}, err
+	} else if !found {
 		return RulesetStatus{}, ErrInvalidRuleset
 	}
 	if m.store != nil {
@@ -655,25 +770,50 @@ func (m *Manager) loadMetaFromDisk() {
 		}
 	}
 
-	// Reconcile metadata with actual files present on disk.
-	for name := range canonicalBehaviors {
-		info, err := os.Stat(m.filePath(name))
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			continue
+	// Reconcile metadata with actual *.txt files present on disk.
+	behaviorByName := make(map[string]string, len(canonicalBehaviors))
+	for k, v := range canonicalBehaviors {
+		behaviorByName[k] = v
+	}
+	if m.store != nil {
+		if settings, err := m.store.GetSiteSettings(context.Background()); err == nil {
+			for _, rs := range settings.ClashRulesets {
+				behaviorByName[rs.Name] = rs.Behavior
+			}
 		}
-		mt := m.meta[name]
-		if mt.SizeBytes == 0 || mt.ETag == "" || mt.RuleCount == 0 {
-			if data, readErr := os.ReadFile(m.filePath(name)); readErr == nil {
-				if _, cnt, valErr := ValidateAndNormalize(name, data); valErr == nil {
-					mt.RuleCount = cnt
+	}
+
+	if entries, err := os.ReadDir(m.dir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".txt") {
+				continue
+			}
+			name := strings.TrimSuffix(entry.Name(), ".txt")
+			if !IsValidName(name) {
+				continue
+			}
+			info, statErr := entry.Info()
+			if statErr != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				continue
+			}
+			mt := m.meta[name]
+			if mt.SizeBytes == 0 || mt.ETag == "" || mt.RuleCount == 0 {
+				if data, readErr := os.ReadFile(m.filePath(name)); readErr == nil {
+					behavior := behaviorByName[name]
+					if behavior == "" {
+						behavior = model.DefaultClashRulesetBehavior(name)
+					}
+					if _, cnt, valErr := ValidateAndNormalizeWithBehavior(behavior, data); valErr == nil {
+						mt.RuleCount = cnt
+					}
+					mt.SizeBytes = int64(len(data))
+					mt.ETag = computeETag(data)
+					if mt.LastSyncAt == nil {
+						mod := info.ModTime().UTC()
+						mt.LastSyncAt = &mod
+					}
+					m.meta[name] = mt
 				}
-				mt.SizeBytes = int64(len(data))
-				mt.ETag = computeETag(data)
-				if mt.LastSyncAt == nil {
-					mod := info.ModTime().UTC()
-					mt.LastSyncAt = &mod
-				}
-				m.meta[name] = mt
 			}
 		}
 	}
@@ -731,12 +871,21 @@ func writeFileAtomic(dir, filename string, data []byte) error {
 	return nil
 }
 
-// ValidateAndNormalize checks that raw ruleset bytes are non-empty, not HTML/binary error pages,
-// and conform to either Clash YAML rule-provider format (payload: ...) or plain newline rules.
-// Plain newline rule lists are normalized into Clash YAML payload format.
+// ValidateAndNormalize checks raw ruleset bytes for a canonical ruleset name.
 func ValidateAndNormalize(name string, raw []byte) ([]byte, int, error) {
 	behavior, ok := BehaviorFor(name)
 	if !ok {
+		return nil, 0, ErrInvalidRuleset
+	}
+	return ValidateAndNormalizeWithBehavior(behavior, raw)
+}
+
+// ValidateAndNormalizeWithBehavior checks that raw ruleset bytes are non-empty, not HTML/binary error pages,
+// and conform to either Clash YAML rule-provider format (payload: ...) or plain newline rules for behavior
+// ("domain", "ipcidr", or "classical"). Plain newline rule lists are normalized into Clash YAML payload format.
+func ValidateAndNormalizeWithBehavior(behavior string, raw []byte) ([]byte, int, error) {
+	behavior = strings.ToLower(strings.TrimSpace(behavior))
+	if !model.IsValidClashRulesetBehavior(behavior) {
 		return nil, 0, ErrInvalidRuleset
 	}
 	if len(raw) == 0 {
@@ -865,6 +1014,27 @@ func trimRuleQuotes(s string) string {
 func isValidRuleEntry(val, behavior string) bool {
 	if val == "" || len(val) > 512 {
 		return false
+	}
+	if behavior == "classical" {
+		if strings.ContainsAny(val, "\r\n\x00") {
+			return false
+		}
+		commaIdx := strings.IndexByte(val, ',')
+		if commaIdx <= 0 || commaIdx == len(val)-1 {
+			return false
+		}
+		rType := strings.TrimSpace(val[:commaIdx])
+		rest := strings.TrimSpace(val[commaIdx+1:])
+		if rType == "" || rest == "" {
+			return false
+		}
+		for _, r := range rType {
+			if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				continue
+			}
+			return false
+		}
+		return true
 	}
 	if strings.ContainsAny(val, " \t\r\n<>{};") {
 		return false

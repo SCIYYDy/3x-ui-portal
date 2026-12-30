@@ -70,9 +70,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
-import { apiGet } from '../api/client'
+import { apiGetCached, peekApiCache } from '../api/client'
 import { showToast } from '../stores/auth'
 import type { DownloadItem } from '../types'
 import { copyText, formatBytes, platformLabel } from '../utils/format'
@@ -86,9 +86,11 @@ const platforms = [
   { value: 'other', label: '其他' },
 ]
 
+const cachedDownloads = peekApiCache<{ downloads: DownloadItem[] }>('/api/downloads')
 const activePlatform = ref('all')
-const loading = ref(true)
-const items = ref<DownloadItem[]>([])
+const loading = ref(!cachedDownloads)
+const items = ref<DownloadItem[]>(cachedDownloads?.downloads || [])
+let unmounted = false
 
 const localCount = computed(() => items.value.filter((i) => i.storage_mode === 'local').length)
 const coveredPlatformCount = computed(() => new Set(items.value.map((i) => i.platform)).size)
@@ -104,12 +106,20 @@ async function onCopyHash(hash: string) {
 
 onMounted(async () => {
   try {
-    const res = await apiGet<{ downloads: DownloadItem[] }>('/api/downloads')
-    items.value = res.downloads || []
+    const res = await apiGetCached<{ downloads: DownloadItem[] }>('/api/downloads', {
+      onRevalidate: (fresh) => {
+        if (!unmounted) items.value = fresh.downloads || []
+      },
+    })
+    if (!unmounted) items.value = res.downloads || []
   } catch (err: any) {
     showToast(err?.message || '加载下载列表失败', 'error')
   } finally {
     loading.value = false
   }
+})
+
+onBeforeUnmount(() => {
+  unmounted = true
 })
 </script>

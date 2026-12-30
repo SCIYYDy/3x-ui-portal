@@ -8,7 +8,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
+	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 )
 
@@ -241,4 +243,61 @@ func (s *Server) handleAdminRestoreRuleset(w http.ResponseWriter, r *http.Reques
 		resp["sync_error"] = syncErr.Error()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAdminDeleteRuleset(w http.ResponseWriter, r *http.Request) {
+	name := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "name")))
+	if !rulesets.IsValidName(name) {
+		writeError(w, http.StatusBadRequest, rulesets.ErrInvalidRuleset.Error())
+		return
+	}
+
+	settings, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取站点配置失败")
+		return
+	}
+
+	nextList := make([]model.ClashRulesetConfig, 0, len(settings.ClashRulesets))
+	found := false
+	for _, rs := range settings.ClashRulesets {
+		if rs.Name == name {
+			found = true
+			continue
+		}
+		nextList = append(nextList, rs)
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "规则集不存在")
+		return
+	}
+
+	candidate := settings
+	candidate.ClashRulesets = nextList
+	if valRes := sub.ValidateAndNormalizeCustomRules(candidate); len(valRes.Errors) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":       "无法删除该规则集，因为前置自定义规则仍引用了它：" + valRes.Errors[0].Message,
+			"rule_errors": valRes.Errors,
+		})
+		return
+	}
+
+	if err := s.store.SaveSiteSettings(r.Context(), candidate); err != nil {
+		writeError(w, http.StatusInternalServerError, "保存配置失败")
+		return
+	}
+	if s.rulesets != nil {
+		_ = s.rulesets.DeleteCache(name)
+	}
+
+	saved, err := s.store.GetSiteSettings(r.Context())
+	if err != nil {
+		saved = candidate
+	}
+	list, ready, _ := s.rulesets.ListStatus(r.Context(), s.resolvePublicBaseURL(r, saved))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":  name,
+		"ready":    ready,
+		"rulesets": list,
+	})
 }

@@ -82,7 +82,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiPost } from '../api/client'
-import { authState, showToast } from '../stores/auth'
+import { authState, showToast, syncAuthSessionUser } from '../stores/auth'
 import { toggleTheme, uiState } from '../stores/ui'
 import type { User } from '../types'
 
@@ -120,7 +120,7 @@ async function onSubmit() {
   errorMsg.value = ''
   try {
     const res = await apiPost<{ user: User }>('/api/auth/register', form)
-    authState.user = res.user
+    syncAuthSessionUser(res.user)
     showToast('注册成功，已为您自动开通节点订阅！')
     router.push('/dashboard')
   } catch (err: any) {

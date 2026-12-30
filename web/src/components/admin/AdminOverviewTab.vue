@@ -218,23 +218,27 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiGet, apiPost } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiGetCached, apiPost, peekApiCache, setApiCacheData } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { AdminNodesStatusResponse, AdminOverview, SyncReport } from '../../types'
 import { formatBytes, formatDate, formatTimeShort, probeStatusLabel } from '../../utils/format'
 import TrafficMonitorCard from './TrafficMonitorCard.vue'
 
-const loading = ref(true)
+const cachedOverview = peekApiCache<AdminOverview>('/api/admin/overview')
+const cachedProbe = peekApiCache<AdminNodesStatusResponse>('/api/admin/nodes/status')
+
+const loading = ref(!cachedOverview)
 const testing = ref(false)
 const syncing = ref(false)
 const probing = ref(false)
-const overview = ref<AdminOverview | null>(null)
+const overview = ref<AdminOverview | null>(cachedOverview || null)
+let unmounted = false
 
 const probeData = reactive<AdminNodesStatusResponse>({
-  nodes: [],
-  last_probed_at: null,
-  interval_seconds: 120,
+  nodes: cachedProbe?.nodes || [],
+  last_probed_at: cachedProbe?.last_probed_at || null,
+  interval_seconds: cachedProbe?.interval_seconds || 120,
 })
 
 const probeSummary = computed(() => {
@@ -256,17 +260,34 @@ function probeBadgeClass(st: string) {
   return 'badge-muted'
 }
 
-async function load() {
-  loading.value = true
+function applyProbe(ps: AdminNodesStatusResponse) {
+  probeData.nodes = ps.nodes || []
+  probeData.last_probed_at = ps.last_probed_at || null
+  probeData.interval_seconds = ps.interval_seconds || 120
+}
+
+async function load(force = false) {
+  if (!overview.value) {
+    loading.value = true
+  }
   try {
     const [ov, ps] = await Promise.all([
-      apiGet<AdminOverview>('/api/admin/overview'),
-      apiGet<AdminNodesStatusResponse>('/api/admin/nodes/status'),
+      apiGetCached<AdminOverview>('/api/admin/overview', {
+        force,
+        onRevalidate: (fresh) => {
+          if (!unmounted) overview.value = fresh
+        },
+      }),
+      apiGetCached<AdminNodesStatusResponse>('/api/admin/nodes/status', {
+        force,
+        onRevalidate: (fresh) => {
+          if (!unmounted) applyProbe(fresh)
+        },
+      }),
     ])
+    if (unmounted) return
     overview.value = ov
-    probeData.nodes = ps.nodes || []
-    probeData.last_probed_at = ps.last_probed_at || null
-    probeData.interval_seconds = ps.interval_seconds || 120
+    applyProbe(ps)
   } catch (err: any) {
     showToast(err?.message || '加载概览失败', 'error')
   } finally {
@@ -283,7 +304,7 @@ async function onTestXUI() {
     } else {
       showToast(res.error || '连接失败', 'error')
     }
-    await load()
+    await load(true)
   } catch (err: any) {
     showToast(err?.message || '测试失败', 'error')
   } finally {
@@ -296,7 +317,7 @@ async function onSyncNow() {
   try {
     const res = await apiPost<{ report: SyncReport }>('/api/admin/sync')
     showToast(`同步完成：处理 ${res.report.synced_users} 名成员`)
-    await load()
+    await load(true)
   } catch (err: any) {
     showToast(err?.message || '同步失败', 'error')
   } finally {
@@ -308,9 +329,8 @@ async function onProbeNow() {
   probing.value = true
   try {
     const res = await apiPost<AdminNodesStatusResponse>('/api/admin/nodes/probe')
-    probeData.nodes = res.nodes || []
-    probeData.last_probed_at = res.last_probed_at || null
-    probeData.interval_seconds = res.interval_seconds || 120
+    applyProbe(res)
+    setApiCacheData('/api/admin/nodes/status', res)
     showToast(`探活完成：共检测 ${probeData.nodes.length} 个节点`)
   } catch (err: any) {
     showToast(err?.message || '探活失败', 'error')
@@ -319,5 +339,8 @@ async function onProbeNow() {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

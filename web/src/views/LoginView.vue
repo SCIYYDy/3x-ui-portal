@@ -74,7 +74,7 @@
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiPost } from '../api/client'
-import { authState, showToast } from '../stores/auth'
+import { authState, showToast, syncAuthSessionUser } from '../stores/auth'
 import { toggleTheme, uiState } from '../stores/ui'
 import type { User } from '../types'
 
@@ -99,7 +99,7 @@ async function onSubmit() {
       username: username.value,
       password: password.value,
     })
-    authState.user = res.user
+    syncAuthSessionUser(res.user)
     showToast(`欢迎回来，${res.user.username}`)
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/dashboard'
     router.push(redirect)

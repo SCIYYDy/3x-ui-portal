@@ -75,9 +75,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
-import { apiGet } from '../api/client'
+import { apiGetCached, peekApiCache } from '../api/client'
 import { authState, showToast } from '../stores/auth'
 import type { DashboardData, Tutorial } from '../types'
 import { copyText, platformLabel, renderSafeMarkdown } from '../utils/format'
@@ -87,15 +87,18 @@ const isAdmin = computed(() => authState.user?.role === 'admin')
 const platforms = [
   { value: 'windows', label: 'Windows' },
   { value: 'macos', label: 'macOS' },
-  { value: 'ios', label: 'iOS' },
   { value: 'android', label: 'Android' },
+  { value: 'ios', label: 'iOS' },
   { value: 'general', label: '常见问题' },
 ]
 
+const cachedTutorials = peekApiCache<{ tutorials: Tutorial[] }>('/api/tutorials')
+const cachedDash = peekApiCache<DashboardData>('/api/member/dashboard')
 const activePlatform = ref('windows')
-const loading = ref(true)
-const tutorials = ref<Tutorial[]>([])
-const subUrl = ref('')
+const loading = ref(!cachedTutorials)
+const tutorials = ref<Tutorial[]>(cachedTutorials?.tutorials || [])
+const subUrl = ref(cachedDash?.sub_url || '')
+let unmounted = false
 
 const filtered = computed(() => tutorials.value.filter((t) => t.platform === activePlatform.value))
 
@@ -111,9 +114,18 @@ async function copySub() {
 onMounted(async () => {
   try {
     const [tutRes, dashRes] = await Promise.all([
-      apiGet<{ tutorials: Tutorial[] }>('/api/tutorials'),
-      apiGet<DashboardData>('/api/member/dashboard').catch(() => null),
+      apiGetCached<{ tutorials: Tutorial[] }>('/api/tutorials', {
+        onRevalidate: (fresh) => {
+          if (!unmounted) tutorials.value = fresh.tutorials || []
+        },
+      }),
+      apiGetCached<DashboardData>('/api/member/dashboard', {
+        onRevalidate: (fresh) => {
+          if (!unmounted && fresh) subUrl.value = fresh.sub_url
+        },
+      }).catch(() => null),
     ])
+    if (unmounted) return
     tutorials.value = tutRes.tutorials || []
     if (dashRes) {
       subUrl.value = dashRes.sub_url
@@ -123,5 +135,9 @@ onMounted(async () => {
   } finally {
     loading.value = false
   }
+})
+
+onBeforeUnmount(() => {
+  unmounted = true
 })
 </script>

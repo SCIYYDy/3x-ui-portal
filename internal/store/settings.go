@@ -72,30 +72,56 @@ func DefaultSiteSettings() model.SiteSettings {
 }
 
 func normalizeClashRulesets(input []model.ClashRulesetConfig) []model.ClashRulesetConfig {
-	defaults := model.DefaultClashRulesets()
-	byName := make(map[string]model.ClashRulesetConfig, len(input))
+	if input == nil {
+		return model.DefaultClashRulesets()
+	}
+	defaultsByName := make(map[string]model.ClashRulesetConfig, 5)
+	for _, def := range model.DefaultClashRulesets() {
+		defaultsByName[def.Name] = def
+	}
+
+	seen := make(map[string]struct{}, len(input))
+	out := make([]model.ClashRulesetConfig, 0, len(input))
 	for _, item := range input {
 		name := strings.ToLower(strings.TrimSpace(item.Name))
-		if name == "" {
+		if !model.IsValidClashRulesetName(name) {
 			continue
 		}
-		byName[name] = item
-	}
-	out := make([]model.ClashRulesetConfig, 0, len(defaults))
-	for _, def := range defaults {
-		merged := def
-		if cur, ok := byName[def.Name]; ok {
-			if u := strings.TrimSpace(cur.UpstreamURL); u != "" {
-				merged.UpstreamURL = u
-			}
-			switch strings.ToLower(strings.TrimSpace(cur.Source)) {
-			case model.ClashRulesetSourceUploaded:
-				merged.Source = model.ClashRulesetSourceUploaded
-			default:
-				merged.Source = model.ClashRulesetSourceURL
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+
+		behavior := strings.ToLower(strings.TrimSpace(item.Behavior))
+		if !model.IsValidClashRulesetBehavior(behavior) {
+			behavior = model.DefaultClashRulesetBehavior(name)
+		}
+
+		target := strings.TrimSpace(item.Target)
+		if target == "" {
+			target = model.DefaultClashRulesetTarget(name)
+		}
+
+		source := model.ClashRulesetSourceURL
+		if strings.EqualFold(strings.TrimSpace(item.Source), model.ClashRulesetSourceUploaded) {
+			source = model.ClashRulesetSourceUploaded
+		}
+
+		upstreamURL := strings.TrimSpace(item.UpstreamURL)
+		if upstreamURL == "" && source == model.ClashRulesetSourceURL {
+			if def, ok := defaultsByName[name]; ok {
+				upstreamURL = def.UpstreamURL
 			}
 		}
-		out = append(out, merged)
+
+		out = append(out, model.ClashRulesetConfig{
+			Name:        name,
+			Behavior:    behavior,
+			Target:      target,
+			UpstreamURL: upstreamURL,
+			Source:      source,
+			Enabled:     item.Enabled,
+		})
 	}
 	return out
 }

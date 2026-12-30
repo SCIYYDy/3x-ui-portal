@@ -24,7 +24,7 @@
     <div class="card">
       <div class="table-toolbar">
         <div class="table-toolbar-left">
-          <button type="button" class="btn btn-primary" @click="load">
+          <button type="button" class="btn btn-primary" @click="load(true)">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="23 4 23 10 17 10" />
               <polyline points="1 20 1 14 7 14" />
@@ -353,14 +353,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGet, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { AdminUserDevicesResponse, DeviceUnbindLog, Plan, User, UserDevice } from '../../types'
 import { formatBytes, formatShortDate, formatTimeShort, resetCycleLabel, shortHWID, statusLabel } from '../../utils/format'
 
-const users = ref<User[]>([])
-const plans = ref<Plan[]>([])
+const cachedUsers = peekApiCache<{ users: User[] }>('/api/admin/users')
+const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
+const users = ref<User[]>(cachedUsers?.users || [])
+const plans = ref<Plan[]>(cachedPlans?.plans || [])
+let unmounted = false
 const keyword = ref('')
 const statusFilter = ref('')
 const saving = ref(false)
@@ -453,12 +456,23 @@ function rawTrafficTooltip(u: User): string {
   return `计费流量：↑ ${formatBytes(u.traffic_up_bytes)} · ↓ ${formatBytes(u.traffic_down_bytes)}（合计 ${formatBytes(u.traffic_used_bytes)}）\n真实原始流量：↑ ${formatBytes(rawUp)} · ↓ ${formatBytes(rawDown)}（合计 ${formatBytes(rawUp + rawDown)}）`
 }
 
-async function load() {
+async function load(force = false) {
   try {
     const [uRes, pRes] = await Promise.all([
-      apiGet<{ users: User[] }>('/api/admin/users'),
-      apiGet<{ plans: Plan[] }>('/api/admin/plans'),
+      apiGetCached<{ users: User[] }>('/api/admin/users', {
+        force,
+        onRevalidate: (fresh) => {
+          if (!unmounted) users.value = fresh.users || []
+        },
+      }),
+      apiGetCached<{ plans: Plan[] }>('/api/admin/plans', {
+        force,
+        onRevalidate: (fresh) => {
+          if (!unmounted) plans.value = fresh.plans || []
+        },
+      }),
     ])
+    if (unmounted) return
     users.value = uRes.users || []
     plans.value = pRes.plans || []
   } catch (err: any) {
@@ -709,5 +723,8 @@ async function onDelete(u: User) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

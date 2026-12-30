@@ -5,6 +5,7 @@
       <div class="status-bar-left">
         <strong style="font-size: 14px;">3x-ui 后端连接与站点设置</strong>
         <span class="status-bar-meta">兼容 3x-ui v3.x（Bearer Token / Session）与 v2.x，支持带子路径面板地址</span>
+        <span v-if="isDirty" class="badge badge-warning">有未保存更改</span>
       </div>
       <div class="status-bar-actions">
         <button class="btn btn-sm" :disabled="testing" @click="onTest">
@@ -206,28 +207,10 @@
               <input v-model="form.default_public_host" class="input mono" placeholder="node.example.com" />
             </div>
           </div>
-          <div class="form-group">
-            <label class="form-label">站点公告</label>
-            <textarea v-model="form.announcement" class="textarea" style="min-height: 68px;" />
-          </div>
           <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label">
-              {{
-                form.clash_ruleset_mode === 'managed'
-                  ? '前置自定义 Clash 规则（高优先级，排在内置规则集之前生效）'
-                  : '自定义 Clash 分流规则（每行一条，留空使用内置国内直连规则）'
-              }}
-            </label>
-            <textarea
-              v-model="form.clash_rules_template"
-              class="textarea mono"
-              style="min-height: 112px;"
-              :placeholder="
-                form.clash_ruleset_mode === 'managed'
-                  ? 'DOMAIN-SUFFIX,corp.example.com,DIRECT\nDOMAIN-SUFFIX,custom.example.org,🚀 节点选择'
-                  : 'DOMAIN-SUFFIX,example.com,DIRECT\nGEOIP,CN,DIRECT\nMATCH,🐟 漏网之鱼'
-              "
-            />
+            <label class="form-label">站点公告</label>
+            <textarea v-model="form.announcement" class="textarea" style="min-height: 112px;" />
+            <div class="form-hint">Clash 自定义分流规则与自托管规则集已统一收拢至下方「Clash 分流规则」卡片，按真实匹配优先级管理。</div>
           </div>
         </div>
       </div>
@@ -242,6 +225,7 @@
           <div class="form-group">
             <label class="form-label">auto 策略组名称</label>
             <input v-model="form.clash_auto_group_name" class="input mono" placeholder="auto" />
+            <div class="form-hint">修改后下方规则目标下拉与校验会实时同步。</div>
           </div>
           <div class="form-group">
             <label class="form-label">测速间隔（秒，60–3600）</label>
@@ -302,33 +286,43 @@
         </div>
       </div>
 
-      <!-- 自托管完整规则集 -->
+      <!-- 统一卡片：Clash 分流规则（按真实生效优先级从上到下排布） -->
       <div class="card" style="margin-top: 12px;">
         <div class="card-header" style="flex-wrap: wrap; gap: 8px;">
           <div>
-            <h3 class="card-title">Clash 自托管完整规则集（Loyalsoldier/clash-rules）</h3>
-            <div class="form-hint" style="margin: 2px 0 0;">
-              由本门户拉取缓存并通过 <span class="mono">/clash-rules/*.txt</span> 免登录只读托管，客户端无需直连 GitHub。
+            <h3 class="card-title">Clash 分流规则</h3>
+            <div class="form-hint" style="margin: 2px 0 0; line-height: 1.55;">
+              按实际生效优先级从上到下排布。默认托管规则集上游为
+              <a
+                href="https://github.com/Loyalsoldier/clash-rules"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-link"
+              >Loyalsoldier/clash-rules</a>，由本门户拉取缓存并通过 <span class="mono">/clash-rules/*.txt</span> 免登录只读托管，客户端无需直连 GitHub。
             </div>
           </div>
           <div class="btn-group">
-            <button class="btn btn-sm" :disabled="rulesetsLoading" @click="loadRulesets">刷新状态</button>
-            <button class="btn btn-primary btn-sm" :disabled="syncingAll" @click="onSyncAllRulesets">
+            <button type="button" class="btn btn-sm" :disabled="rulesetsLoading" @click="loadRulesets(true)">
+              {{ rulesetsLoading ? '刷新中...' : '刷新状态' }}
+            </button>
+            <button type="button" class="btn btn-sm" @click="restoreDefaultFiveRulesets">恢复默认 5 套</button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="syncingAll" @click="onSyncAllRulesets">
               {{ syncingAll ? '同步中...' : '立即全量同步' }}
             </button>
           </div>
         </div>
 
-        <div class="grid-3" style="gap: 10px; margin-bottom: 12px;">
+        <!-- 顶部控制栏 -->
+        <div class="grid-3" style="gap: 10px; margin-bottom: 14px;">
           <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label">规则集模式</label>
+            <label class="form-label">规则模式</label>
             <select v-model="form.clash_ruleset_mode" class="select">
-              <option value="managed">内置自托管完整规则集（推荐）</option>
-              <option value="manual">纯手动规则模式（仅使用上方自定义规则）</option>
+              <option value="managed">托管规则集 + 前置自定义规则（推荐）</option>
+              <option value="manual">纯手动规则模式（仅使用下方自定义规则）</option>
             </select>
           </div>
           <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label">自动同步周期（小时，0 表示仅手动）</label>
+            <label class="form-label">自动同步周期（小时，0 仅手动）</label>
             <input
               v-model.number="form.clash_ruleset_sync_hours"
               type="number"
@@ -349,97 +343,336 @@
           </div>
         </div>
 
-        <input
-          ref="uploadInputRef"
-          type="file"
-          accept=".txt,.yaml,.yml"
-          style="display: none;"
-          @change="onUploadFileSelected"
-        />
+        <!-- 区块 ①：前置自定义规则 -->
+        <div class="rules-section">
+          <div class="rules-section-header">
+            <div>
+              <h4 class="rules-section-title">
+                <span class="rules-step-badge">1</span>
+                <span>
+                  {{
+                    form.clash_ruleset_mode === 'managed'
+                      ? '前置自定义规则（高优先级，排在托管规则集之前生效）'
+                      : '手动分流规则（纯手动模式下全权接管，留空使用内置国内直连规则）'
+                  }}
+                </span>
+              </h4>
+              <div class="form-hint" style="margin: 3px 0 0 28px;">
+                支持上方单行快捷插入或直接批量粘贴；保存时服务端严格按 Mihomo 语法校验、自动去除完全重复规则并干跑 YAML。
+              </div>
+            </div>
+          </div>
 
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>规则集</th>
-                <th>来源与状态</th>
-                <th>上游拉取地址</th>
-                <th>规则数 / 大小</th>
-                <th>上次同步</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(rs, idx) in form.clash_rulesets" :key="rs.name">
-                <td>
-                  <strong class="mono">{{ rs.name }}</strong>
-                  <div style="margin-top: 2px;">
-                    <span class="badge badge-info">{{ rs.behavior }}</span>
-                  </div>
-                </td>
-                <td>
-                  <div style="display: flex; gap: 4px; flex-wrap: wrap;">
-                    <span class="badge" :class="rs.source === 'uploaded' ? 'badge-purple' : 'badge-muted'">
-                      {{ rs.source === 'uploaded' ? '本地上传' : '地址同步' }}
-                    </span>
-                    <span class="badge" :class="rulesetStatusOf(rs.name)?.ready ? 'badge-success' : 'badge-warning'">
-                      {{ rulesetStatusOf(rs.name)?.ready ? '已就绪' : '未缓存' }}
-                    </span>
-                  </div>
-                  <div v-if="rulesetStatusOf(rs.name)?.last_error" class="form-error" style="margin-top: 4px; max-width: 240px;">
-                    {{ rulesetStatusOf(rs.name)?.last_error }}
-                  </div>
-                </td>
-                <td style="min-width: 260px;">
-                  <input
-                    v-model="form.clash_rulesets[idx].upstream_url"
-                    class="input mono"
-                    style="font-size: 12px;"
-                    :placeholder="`https://github.com/Loyalsoldier/clash-rules/releases/latest/download/${rs.name}.txt`"
-                  />
-                </td>
-                <td class="mono" style="white-space: nowrap;">
-                  <template v-if="rulesetStatusOf(rs.name)?.ready">
-                    {{ rulesetStatusOf(rs.name)?.rule_count || 0 }} 条
-                    <div class="form-hint" style="margin: 0;">{{ formatBytes(rulesetStatusOf(rs.name)?.size_bytes || 0) }}</div>
-                  </template>
-                  <span v-else style="color: var(--text-muted);">-</span>
-                </td>
-                <td class="mono" style="white-space: nowrap; font-size: 12px;">
-                  {{ rulesetStatusOf(rs.name)?.last_sync_at ? formatTimeShort(rulesetStatusOf(rs.name)?.last_sync_at) : '尚未同步' }}
-                </td>
-                <td style="white-space: nowrap;">
-                  <div class="btn-group">
+          <!-- 单行快捷插入表单 -->
+          <div class="rules-quick-bar">
+            <select v-model="quickRule.type" class="select mono rules-quick-type" aria-label="规则类型">
+              <option v-for="rt in QUICK_INSERT_RULE_TYPES" :key="rt" :value="rt">{{ rt }}</option>
+            </select>
+
+            <input
+              v-model="quickRule.value"
+              class="input mono rules-quick-value"
+              :list="quickRule.type === 'RULE-SET' ? 'enabled-rulesets-datalist' : undefined"
+              :placeholder="ruleValuePlaceholder(quickRule.type)"
+              @keydown.enter.prevent="insertQuickRule"
+            />
+            <datalist id="enabled-rulesets-datalist">
+              <option v-for="rs in enabledRulesetOptions" :key="rs.name" :value="rs.name" />
+            </datalist>
+
+            <select v-model="quickRule.target" class="select rules-quick-target" aria-label="目标策略组">
+              <optgroup v-if="proxyGroupTargets.length > 0" label="订阅策略组（动态）">
+                <option v-for="t in proxyGroupTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+              </optgroup>
+              <optgroup v-if="actionTargets.length > 0" label="Mihomo 内置动作">
+                <option v-for="t in actionTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+              </optgroup>
+            </select>
+
+            <label
+              class="rules-no-resolve"
+              :class="{ 'is-disabled': !quickRuleAllowsNoResolve }"
+              :title="quickRuleAllowsNoResolve ? '避免本地 DNS 泄漏（适用于 IP / GEOIP / RULE-SET）' : '当前规则类型不支持 no-resolve'"
+            >
+              <input
+                v-model="quickRule.noResolve"
+                type="checkbox"
+                :disabled="!quickRuleAllowsNoResolve"
+              />
+              <span class="mono">no-resolve</span>
+            </label>
+
+            <button type="button" class="btn btn-primary btn-sm" @click="insertQuickRule">+ 插入规则</button>
+          </div>
+
+          <!-- 原生等宽文本框 -->
+          <textarea
+            v-model="form.clash_rules_template"
+            class="textarea mono"
+            style="min-height: 150px; font-size: 12.5px; line-height: 1.55;"
+            :placeholder="
+              form.clash_ruleset_mode === 'managed'
+                ? `# 示例（支持 # 注释与空行）\nDOMAIN-SUFFIX,corp.example.com,DIRECT\nDOMAIN-SUFFIX,custom.example.org,${selectGroupName}`
+                : `DOMAIN-SUFFIX,example.com,DIRECT\nGEOIP,CN,DIRECT\nMATCH,${fallbackGroupName}`
+            "
+          />
+
+          <!-- 实时解析与校验反馈 -->
+          <div class="rules-feedback-bar">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <span class="badge badge-info">有效规则 {{ rulesAnalysis.validCount }} 条</span>
+              <span v-if="combinedRuleErrors.length > 0" class="badge badge-danger">
+                语法 / 冲突错误 {{ combinedRuleErrors.length }} 处
+              </span>
+              <span v-else class="badge badge-success">语法校验通过</span>
+              <span v-if="rulesAnalysis.duplicates.length > 0" class="badge badge-warning">
+                发现 {{ rulesAnalysis.duplicates.length }} 条重复（保存时自动去重）
+              </span>
+            </div>
+
+            <button
+              v-if="rulesAnalysis.hasProxyTypo"
+              type="button"
+              class="btn btn-outline-primary btn-sm"
+              @click="onReplaceProxyTypo"
+            >
+              一键将 PROXY 替换为 {{ selectGroupName }}
+            </button>
+          </div>
+
+          <div v-if="rulesAnalysis.matchTruncationLine !== null" class="rules-feedback-list is-warning">
+            <strong>MATCH 截断提醒：</strong>
+            第 {{ rulesAnalysis.matchTruncationLine }} 行包含 <code>MATCH</code> 兜底规则，其后的
+            {{ form.clash_ruleset_mode === 'managed' ? '自定义规则与下方自托管规则集' : '后续自定义规则' }}
+            将不会被匹配到；如非刻意全量接管，请移除或将其置于末尾。
+          </div>
+
+          <div v-if="combinedRuleErrors.length > 0" class="rules-feedback-list is-error">
+            <strong>请修正以下错误后再保存：</strong>
+            <ul>
+              <li v-for="(err, idx) in combinedRuleErrors" :key="`${err.line}-${idx}`">
+                {{ err.message }}
+              </li>
+            </ul>
+          </div>
+
+          <div v-if="rulesAnalysis.duplicates.length > 0" class="rules-feedback-list is-warning">
+            <strong>检测到完全重复规则（保存时将自动去重，保留首次出现优先级）：</strong>
+            <ul>
+              <li v-for="dup in rulesAnalysis.duplicates" :key="`${dup.line}-${dup.firstLine}`">
+                第 {{ dup.line }} 行与第 {{ dup.firstLine }} 行重复：<span class="mono">{{ dup.rule }}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- 区块 ②：自托管规则集（managed 模式下展示与生效） -->
+        <div v-if="form.clash_ruleset_mode === 'managed'" class="rules-section">
+          <div class="rules-section-header">
+            <div>
+              <h4 class="rules-section-title">
+                <span class="rules-step-badge">2</span>
+                <span>自托管规则集（<span class="mono">RULE-SET</span>，按表格从上到下顺序生成并匹配）</span>
+              </h4>
+              <div class="form-hint" style="margin: 3px 0 0 28px;">
+                支持自由增删、启停、调整匹配顺序及自定义目标策略组；仅「已启用且已缓存就绪」的规则集写入订阅 YAML。
+              </div>
+            </div>
+            <button type="button" class="btn btn-outline-primary btn-sm" @click="openAddRulesetModal">
+              + 添加托管规则集
+            </button>
+          </div>
+
+          <input
+            ref="uploadInputRef"
+            type="file"
+            accept=".txt,.yaml,.yml"
+            style="display: none;"
+            @change="onUploadFileSelected"
+          />
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th style="width: 78px;">顺序</th>
+                  <th style="width: 58px;">启用</th>
+                  <th>规则集 / 行为</th>
+                  <th style="min-width: 170px;">匹配目标</th>
+                  <th>来源与状态</th>
+                  <th style="min-width: 240px;">上游拉取地址</th>
+                  <th>规则数 / 上次同步</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(rs, idx) in form.clash_rulesets" :key="rs.name">
+                  <td>
+                    <div class="rules-order-cell">
+                      <button
+                        type="button"
+                        class="rules-order-btn"
+                        title="上移"
+                        :disabled="idx === 0"
+                        @click="moveRuleset(idx, -1)"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        class="rules-order-btn"
+                        title="下移"
+                        :disabled="idx === form.clash_rulesets.length - 1"
+                        @click="moveRuleset(idx, 1)"
+                      >
+                        ↓
+                      </button>
+                    </div>
+                  </td>
+                  <td>
                     <button
                       type="button"
-                      class="btn btn-sm"
-                      :disabled="syncingName === rs.name || rs.source === 'uploaded'"
-                      @click="onSyncOneRuleset(rs.name)"
+                      role="switch"
+                      class="ant-switch"
+                      :class="{ 'is-checked': rs.enabled }"
+                      :aria-checked="rs.enabled"
+                      :title="rs.enabled ? '点击停用该规则集' : '点击启用该规则集'"
+                      @click="rs.enabled = !rs.enabled"
                     >
-                      {{ syncingName === rs.name ? '同步中...' : '同步' }}
+                      <span class="ant-switch-handle" />
                     </button>
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      :disabled="uploadingName === rs.name"
-                      @click="triggerUpload(rs.name)"
+                  </td>
+                  <td>
+                    <strong class="mono">{{ rs.name }}</strong>
+                    <div style="margin-top: 4px;">
+                      <select
+                        v-model="form.clash_rulesets[idx].behavior"
+                        class="select mono"
+                        style="height: 26px; font-size: 11.5px; padding: 0 6px; width: 102px;"
+                      >
+                        <option value="domain">domain</option>
+                        <option value="ipcidr">ipcidr</option>
+                        <option value="classical">classical</option>
+                      </select>
+                    </div>
+                  </td>
+                  <td>
+                    <select
+                      v-model="form.clash_rulesets[idx].target"
+                      class="select"
+                      style="height: 30px; font-size: 12.5px;"
                     >
-                      {{ uploadingName === rs.name ? '上传中...' : '上传覆盖' }}
-                    </button>
-                    <button
-                      v-if="rs.source === 'uploaded'"
-                      type="button"
-                      class="btn btn-sm"
-                      :disabled="restoringName === rs.name"
-                      @click="onRestoreRuleset(rs.name)"
-                    >
-                      {{ restoringName === rs.name ? '恢复中...' : '恢复地址同步' }}
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                      <option
+                        v-if="rs.target && !effectiveRuleTargets.some((t) => t.value === rs.target)"
+                        :value="rs.target"
+                      >
+                        {{ rs.target }}（当前无效，请重选）
+                      </option>
+                      <optgroup v-if="proxyGroupTargets.length > 0" label="订阅策略组">
+                        <option v-for="t in proxyGroupTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                      </optgroup>
+                      <optgroup v-if="actionTargets.length > 0" label="内置动作">
+                        <option v-for="t in actionTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                      </optgroup>
+                    </select>
+                  </td>
+                  <td>
+                    <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+                      <span class="badge" :class="rs.source === 'uploaded' ? 'badge-purple' : 'badge-muted'">
+                        {{ rs.source === 'uploaded' ? '本地上传' : '地址同步' }}
+                      </span>
+                      <span class="badge" :class="rulesetStatusOf(rs.name)?.ready ? 'badge-success' : 'badge-warning'">
+                        {{ rulesetStatusOf(rs.name)?.ready ? '已就绪' : '未缓存' }}
+                      </span>
+                    </div>
+                    <div v-if="rulesetStatusOf(rs.name)?.last_error" class="form-error" style="margin-top: 4px; max-width: 210px;">
+                      {{ rulesetStatusOf(rs.name)?.last_error }}
+                    </div>
+                  </td>
+                  <td>
+                    <input
+                      v-model="form.clash_rulesets[idx].upstream_url"
+                      class="input mono"
+                      style="font-size: 12px;"
+                      :placeholder="
+                        rs.source === 'uploaded'
+                          ? '本地上传模式（可选填恢复地址）'
+                          : `https://github.com/Loyalsoldier/clash-rules/releases/latest/download/${rs.name}.txt`
+                      "
+                    />
+                  </td>
+                  <td class="mono" style="white-space: nowrap; font-size: 12px;">
+                    <template v-if="rulesetStatusOf(rs.name)?.ready">
+                      <div>{{ rulesetStatusOf(rs.name)?.rule_count || 0 }} 条 · {{ formatBytes(rulesetStatusOf(rs.name)?.size_bytes || 0) }}</div>
+                    </template>
+                    <div v-else style="color: var(--text-muted);">未缓存</div>
+                    <div class="form-hint" style="margin: 2px 0 0; font-size: 11px;">
+                      {{ rulesetStatusOf(rs.name)?.last_sync_at ? formatTimeShort(rulesetStatusOf(rs.name)?.last_sync_at) : '尚未同步' }}
+                    </div>
+                  </td>
+                  <td style="white-space: nowrap;">
+                    <div class="btn-group">
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="syncingName === rs.name || rs.source === 'uploaded'"
+                        @click="onSyncOneRuleset(rs.name)"
+                      >
+                        {{ syncingName === rs.name ? '同步中...' : '同步' }}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="uploadingName === rs.name"
+                        @click="triggerUpload(rs.name)"
+                      >
+                        {{ uploadingName === rs.name ? '上传中...' : '上传覆盖' }}
+                      </button>
+                      <button
+                        v-if="rs.source === 'uploaded'"
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="restoringName === rs.name"
+                        @click="onRestoreRuleset(rs.name)"
+                      >
+                        {{ restoringName === rs.name ? '恢复中...' : '恢复地址同步' }}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-soft-danger btn-sm"
+                        :disabled="deletingName === rs.name"
+                        @click="onDeleteRuleset(rs, idx)"
+                      >
+                        {{ deletingName === rs.name ? '删除中...' : '删除' }}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="form.clash_rulesets.length === 0">
+                  <td colspan="8" style="text-align: center; color: var(--text-muted);">
+                    当前暂无托管规则集，可点击右上角「+ 添加托管规则集」或「恢复默认 5 套」。
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 区块 ③：内置兜底规则（只读展示） -->
+        <div v-if="form.clash_ruleset_mode === 'managed'" class="rules-section">
+          <div class="rules-section-header" style="margin-bottom: 8px;">
+            <h4 class="rules-section-title">
+              <span class="rules-step-badge">3</span>
+              <span>内置兜底规则（只读，在所有托管规则集之后生效）</span>
+            </h4>
+          </div>
+          <div class="rules-fallback-chain mono">
+            <span class="rules-fallback-item">GEOIP,LAN,DIRECT</span>
+            <span class="rules-fallback-arrow">→</span>
+            <span class="rules-fallback-item">GEOIP,CN,DIRECT</span>
+            <span class="rules-fallback-arrow">→</span>
+            <span class="rules-fallback-item">MATCH,{{ fallbackGroupName }}</span>
+          </div>
         </div>
       </div>
 
@@ -482,50 +715,162 @@
         </div>
       </div>
     </template>
+
+    <!-- 添加托管规则集弹窗 -->
+    <div v-if="addRulesetModal.visible" class="modal-backdrop" @click.self="addRulesetModal.visible = false">
+      <div class="modal-box" style="max-width: 520px;">
+        <div class="modal-header">
+          <h3 class="modal-title">添加托管规则集</h3>
+          <button type="button" class="btn btn-sm" @click="addRulesetModal.visible = false">关闭</button>
+        </div>
+        <form @submit.prevent="confirmAddRuleset">
+          <div class="grid-2" style="gap: 10px;">
+            <div class="form-group">
+              <label class="form-label">标识名（小写字母/数字/-/_）</label>
+              <input
+                v-model="addRulesetModal.name"
+                class="input mono"
+                required
+                placeholder="例如 custom_ai 或 reject"
+              />
+              <div class="form-hint">公开托管路径为 <span class="mono">/clash-rules/{{ addRulesetModal.name.trim().toLowerCase() || 'name' }}.txt</span></div>
+            </div>
+            <div class="form-group">
+              <label class="form-label">规则行为（behavior）</label>
+              <select v-model="addRulesetModal.behavior" class="select mono">
+                <option value="domain">domain（域名列表）</option>
+                <option value="ipcidr">ipcidr（IP 段列表）</option>
+                <option value="classical">classical（经典混合规则）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2" style="gap: 10px;">
+            <div class="form-group">
+              <label class="form-label">匹配目标策略组</label>
+              <select v-model="addRulesetModal.target" class="select" required>
+                <optgroup v-if="proxyGroupTargets.length > 0" label="订阅策略组（动态）">
+                  <option v-for="t in proxyGroupTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                </optgroup>
+                <optgroup v-if="actionTargets.length > 0" label="Mihomo 内置动作">
+                  <option v-for="t in actionTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                </optgroup>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">来源方式</label>
+              <select v-model="addRulesetModal.source" class="select">
+                <option value="url">远程地址同步（url）</option>
+                <option value="uploaded">本地上传文件（uploaded）</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="addRulesetModal.source === 'url'" class="form-group">
+            <label class="form-label">上游拉取地址（http / https）</label>
+            <input
+              v-model="addRulesetModal.upstream_url"
+              class="input mono"
+              required
+              placeholder="https://github.com/Loyalsoldier/clash-rules/releases/latest/download/reject.txt"
+            />
+          </div>
+          <div v-else class="form-hint" style="margin-bottom: 12px;">
+            添加后请点击表格中该行的「上传覆盖」上传规则文件（支持 YAML payload 或纯文本逐行规则）。
+          </div>
+
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; margin-bottom: 14px;">
+            <input v-model="addRulesetModal.enabled" type="checkbox" />
+            添加后立即启用
+          </label>
+
+          <div class="btn-group" style="justify-content: flex-end;">
+            <button type="button" class="btn" @click="addRulesetModal.visible = false">取消</button>
+            <button type="submit" class="btn btn-primary">确认添加</button>
+          </div>
+        </form>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiGet, apiPost, apiPut, apiUpload } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import {
+  apiDelete,
+  apiGetCached,
+  apiPost,
+  apiPut,
+  apiUpload,
+  peekApiCache,
+  setApiCacheData,
+} from '../../api/client'
 import { authState, showToast } from '../../stores/auth'
 import type {
   AdminRulesetsResponse,
+  AdminSettingsResponse,
+  ClashRuleTargetOption,
+  ClashRuleValidationError,
+  ClashRulesetBehavior,
   ClashRulesetConfig,
+  ClashRulesetSource,
   ClashRulesetStatus,
   SiteSettings,
   XUIInboundSummary,
 } from '../../types'
+import {
+  NO_RESOLVE_RULE_TYPES,
+  QUICK_INSERT_RULE_TYPES,
+  RULESET_NAME_RE,
+  analyzeClashRules,
+  computeEffectiveRuleTargets,
+  findFallbackGroupName,
+  findSelectGroupName,
+  replaceProxyTarget,
+  ruleValuePlaceholder,
+} from '../../utils/clashRules'
 import { formatBytes, formatTimeShort } from '../../utils/format'
 
 const DEFAULT_RULESET_PREFIX = 'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/'
+const DEFAULT_CANONICAL_NAMES = new Set(['private', 'direct', 'proxy', 'cncidr', 'lancidr'])
 
-function defaultRulesets(): ClashRulesetConfig[] {
+function defaultRulesets(selectGroup: string): ClashRulesetConfig[] {
   return [
-    { name: 'private', behavior: 'domain', upstream_url: `${DEFAULT_RULESET_PREFIX}private.txt`, source: 'url' },
-    { name: 'direct', behavior: 'domain', upstream_url: `${DEFAULT_RULESET_PREFIX}direct.txt`, source: 'url' },
-    { name: 'proxy', behavior: 'domain', upstream_url: `${DEFAULT_RULESET_PREFIX}proxy.txt`, source: 'url' },
-    { name: 'cncidr', behavior: 'ipcidr', upstream_url: `${DEFAULT_RULESET_PREFIX}cncidr.txt`, source: 'url' },
-    { name: 'lancidr', behavior: 'ipcidr', upstream_url: `${DEFAULT_RULESET_PREFIX}lancidr.txt`, source: 'url' },
+    { name: 'private', behavior: 'domain', target: 'DIRECT', upstream_url: `${DEFAULT_RULESET_PREFIX}private.txt`, source: 'url', enabled: true },
+    { name: 'direct', behavior: 'domain', target: 'DIRECT', upstream_url: `${DEFAULT_RULESET_PREFIX}direct.txt`, source: 'url', enabled: true },
+    { name: 'proxy', behavior: 'domain', target: selectGroup, upstream_url: `${DEFAULT_RULESET_PREFIX}proxy.txt`, source: 'url', enabled: true },
+    { name: 'cncidr', behavior: 'ipcidr', target: 'DIRECT', upstream_url: `${DEFAULT_RULESET_PREFIX}cncidr.txt`, source: 'url', enabled: true },
+    { name: 'lancidr', behavior: 'ipcidr', target: 'DIRECT', upstream_url: `${DEFAULT_RULESET_PREFIX}lancidr.txt`, source: 'url', enabled: true },
   ]
 }
 
-const loading = ref(true)
+const cachedSettings = peekApiCache<AdminSettingsResponse>('/api/admin/settings')
+const cachedRulesets = peekApiCache<AdminRulesetsResponse>('/api/admin/rulesets')
+
+const loading = ref(!cachedSettings)
 const saving = ref(false)
 const testing = ref(false)
 const apiTokenSet = ref(false)
 const xuiPasswordSet = ref(false)
 const testInbounds = ref<XUIInboundSummary[]>([])
 
+const serverRuleTargets = ref<ClashRuleTargetOption[]>([])
+const savedAutoGroupName = ref('auto')
+const serverRuleErrors = ref<ClashRuleValidationError[]>([])
+
 const rulesetsLoading = ref(false)
-const rulesetStatuses = ref<ClashRulesetStatus[]>([])
+const rulesetStatuses = ref<ClashRulesetStatus[]>(cachedRulesets?.rulesets || [])
 const syncingAll = ref(false)
 const syncingName = ref('')
 const uploadingName = ref('')
 const restoringName = ref('')
+const deletingName = ref('')
 const pendingUploadTarget = ref('')
 const mirrorPrefix = ref('')
 const uploadInputRef = ref<HTMLInputElement | null>(null)
+
+let unmounted = false
+const cleanSnapshot = ref('')
 
 const form = reactive<SiteSettings>({
   site_name: '',
@@ -546,7 +891,7 @@ const form = reactive<SiteSettings>({
   clash_grpc_user_agent: '',
   clash_ruleset_mode: 'managed',
   clash_ruleset_sync_hours: 24,
-  clash_rulesets: defaultRulesets(),
+  clash_rulesets: [],
   hwid_enforce_mode: 'track',
   self_unbind_weekly_limit: 2,
   probe_interval_seconds: 120,
@@ -565,31 +910,142 @@ const form = reactive<SiteSettings>({
   },
 })
 
+function serializeForm(): string {
+  return JSON.stringify({
+    ...form,
+    xui: { ...form.xui },
+    clash_rulesets: form.clash_rulesets.map((rs) => ({ ...rs })),
+  })
+}
+
+const isDirty = computed(() => cleanSnapshot.value !== '' && serializeForm() !== cleanSnapshot.value)
+
+const effectiveRuleTargets = computed(() =>
+  computeEffectiveRuleTargets(serverRuleTargets.value, savedAutoGroupName.value, form.clash_auto_group_name),
+)
+
+const proxyGroupTargets = computed(() => effectiveRuleTargets.value.filter((t) => t.kind === 'proxy-group'))
+const actionTargets = computed(() => effectiveRuleTargets.value.filter((t) => t.kind === 'action'))
+const selectGroupName = computed(() => findSelectGroupName(effectiveRuleTargets.value))
+const fallbackGroupName = computed(() => findFallbackGroupName(effectiveRuleTargets.value))
+const enabledRulesetOptions = computed(() => form.clash_rulesets.filter((rs) => rs.enabled))
+
+const quickRule = reactive({
+  type: 'DOMAIN-SUFFIX' as string,
+  value: '',
+  target: 'DIRECT',
+  noResolve: false,
+})
+
+const quickRuleAllowsNoResolve = computed(() => NO_RESOLVE_RULE_TYPES.has(quickRule.type))
+
+watch(
+  () => quickRule.type,
+  (nextType) => {
+    if (!NO_RESOLVE_RULE_TYPES.has(nextType)) {
+      quickRule.noResolve = false
+    }
+  },
+)
+
+watch(
+  effectiveRuleTargets,
+  (targets) => {
+    if (targets.length === 0) return
+    if (!targets.some((t) => t.value === quickRule.target)) {
+      quickRule.target = targets.find((t) => t.value === 'DIRECT')?.value || targets[0].value
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => form.clash_rules_template,
+  () => {
+    if (serverRuleErrors.value.length > 0) {
+      serverRuleErrors.value = []
+    }
+  },
+)
+
+const rulesAnalysis = computed(() =>
+  analyzeClashRules(
+    form.clash_rules_template,
+    effectiveRuleTargets.value,
+    form.clash_rulesets,
+    form.clash_ruleset_mode,
+  ),
+)
+
+const combinedRuleErrors = computed<ClashRuleValidationError[]>(() => {
+  if (rulesAnalysis.value.errors.length > 0) {
+    return rulesAnalysis.value.errors
+  }
+  return serverRuleErrors.value
+})
+
+const addRulesetModal = reactive({
+  visible: false,
+  name: '',
+  behavior: 'domain' as ClashRulesetBehavior,
+  target: 'DIRECT',
+  source: 'url' as ClashRulesetSource,
+  upstream_url: '',
+  enabled: true,
+})
+
 function rulesetStatusOf(name: string): ClashRulesetStatus | undefined {
   return rulesetStatuses.value.find((item) => item.name === name)
 }
 
-function applySettingsResponse(res: { settings: SiteSettings; api_token_set: boolean; xui_password_set: boolean }) {
+function applySettingsResponse(res: AdminSettingsResponse) {
+  if (res.valid_rule_targets && res.valid_rule_targets.length > 0) {
+    serverRuleTargets.value = res.valid_rule_targets.map((t) => ({ ...t }))
+  }
+  savedAutoGroupName.value = (res.settings.clash_auto_group_name || '').trim() || 'auto'
+
   Object.assign(form, res.settings)
   Object.assign(form.xui, res.settings.xui)
-  form.clash_rulesets =
-    res.settings.clash_rulesets && res.settings.clash_rulesets.length > 0
-      ? res.settings.clash_rulesets.map((item) => ({ ...item }))
-      : defaultRulesets()
+  form.clash_rulesets = (res.settings.clash_rulesets || []).map((item) => ({
+    ...item,
+    enabled: item.enabled !== false,
+    target: item.target || (item.name === 'proxy' ? selectGroupName.value : 'DIRECT'),
+  }))
   apiTokenSet.value = res.api_token_set
   xuiPasswordSet.value = res.xui_password_set
+  serverRuleErrors.value = []
+  cleanSnapshot.value = serializeForm()
 }
 
-async function loadRulesets() {
-  rulesetsLoading.value = true
-  try {
-    const res = await apiGet<AdminRulesetsResponse>('/api/admin/rulesets')
-    rulesetStatuses.value = res.rulesets || []
+if (cachedSettings) {
+  applySettingsResponse(cachedSettings)
+}
+
+function applyRulesetsStatus(res: AdminRulesetsResponse, syncSourceIntoForm: boolean) {
+  rulesetStatuses.value = res.rulesets || []
+  if (syncSourceIntoForm && !isDirty.value) {
     for (const st of rulesetStatuses.value) {
       const cfgItem = form.clash_rulesets.find((c) => c.name === st.name)
       if (cfgItem) {
         cfgItem.source = st.source
       }
+    }
+    cleanSnapshot.value = serializeForm()
+  }
+}
+
+async function loadRulesets(force = false) {
+  rulesetsLoading.value = true
+  try {
+    const res = await apiGetCached<AdminRulesetsResponse>('/api/admin/rulesets', {
+      force,
+      onRevalidate: (fresh) => {
+        if (unmounted) return
+        applyRulesetsStatus(fresh, true)
+      },
+    })
+    if (!unmounted) {
+      applyRulesetsStatus(res, true)
     }
   } catch (err: any) {
     showToast(err?.message || '读取规则集状态失败', 'error')
@@ -599,11 +1055,37 @@ async function loadRulesets() {
 }
 
 async function load() {
-  loading.value = true
+  if (!cachedSettings) {
+    loading.value = true
+  }
   try {
-    const res = await apiGet<{ settings: SiteSettings; api_token_set: boolean; xui_password_set: boolean }>('/api/admin/settings')
-    applySettingsResponse(res)
-    await loadRulesets()
+    const [settingsRes, rulesetsRes] = await Promise.all([
+      apiGetCached<AdminSettingsResponse>('/api/admin/settings', {
+        onRevalidate: (fresh) => {
+          if (unmounted) return
+          if (fresh.valid_rule_targets && fresh.valid_rule_targets.length > 0) {
+            serverRuleTargets.value = fresh.valid_rule_targets.map((t) => ({ ...t }))
+          }
+          // Dirty-state protection: never clobber unsaved local edits during background SWR refresh!
+          if (!isDirty.value) {
+            applySettingsResponse(fresh)
+          }
+        },
+      }),
+      apiGetCached<AdminRulesetsResponse>('/api/admin/rulesets', {
+        onRevalidate: (fresh) => {
+          if (unmounted) return
+          applyRulesetsStatus(fresh, true)
+        },
+      }).catch(() => null),
+    ])
+    if (unmounted) return
+    if (!isDirty.value || !cleanSnapshot.value) {
+      applySettingsResponse(settingsRes)
+    }
+    if (rulesetsRes) {
+      applyRulesetsStatus(rulesetsRes, true)
+    }
   } catch (err: any) {
     showToast(err?.message || '读取设置失败', 'error')
   } finally {
@@ -723,29 +1205,133 @@ const fieldErrors = computed(() => {
   return errs
 })
 
-async function persistSettingsSilently(): Promise<boolean> {
+function insertQuickRule() {
+  const val = quickRule.value.trim()
+  if (!val) {
+    showToast('请输入匹配值', 'error')
+    return
+  }
+  if (!quickRule.target) {
+    showToast('请选择目标策略组', 'error')
+    return
+  }
+  const line = `${quickRule.type},${val},${quickRule.target}${quickRuleAllowsNoResolve.value && quickRule.noResolve ? ',no-resolve' : ''}`
+  const check = analyzeClashRules(line, effectiveRuleTargets.value, form.clash_rulesets, form.clash_ruleset_mode)
+  if (check.errors.length > 0) {
+    showToast(check.errors[0].message, 'error')
+    return
+  }
+  const cur = form.clash_rules_template.replace(/\s+$/, '')
+  form.clash_rules_template = cur ? `${cur}\n${line}` : line
+  quickRule.value = ''
+  showToast(`已插入规则：${line}`)
+}
+
+function onReplaceProxyTypo() {
+  form.clash_rules_template = replaceProxyTarget(form.clash_rules_template, selectGroupName.value)
+  showToast(`已将 PROXY 替换为 ${selectGroupName.value}`)
+}
+
+function moveRuleset(idx: number, delta: number) {
+  const nextIdx = idx + delta
+  if (nextIdx < 0 || nextIdx >= form.clash_rulesets.length) return
+  const list = [...form.clash_rulesets]
+  const [moved] = list.splice(idx, 1)
+  list.splice(nextIdx, 0, moved)
+  form.clash_rulesets = list
+}
+
+function openAddRulesetModal() {
+  addRulesetModal.name = ''
+  addRulesetModal.behavior = 'domain'
+  addRulesetModal.target = selectGroupName.value || 'DIRECT'
+  addRulesetModal.source = 'url'
+  addRulesetModal.upstream_url = ''
+  addRulesetModal.enabled = true
+  addRulesetModal.visible = true
+}
+
+function confirmAddRuleset() {
+  const name = addRulesetModal.name.trim().toLowerCase()
+  if (!RULESET_NAME_RE.test(name)) {
+    showToast('规则集标识名仅支持小写字母、数字、-、_，首字符为字母或数字，最长 32 位', 'error')
+    return
+  }
+  if (form.clash_rulesets.some((rs) => rs.name.toLowerCase() === name)) {
+    showToast(`规则集「${name}」已存在，请更换名称`, 'error')
+    return
+  }
+  if (addRulesetModal.source === 'url' && !addRulesetModal.upstream_url.trim()) {
+    showToast('地址同步模式下必须填写上游 URL', 'error')
+    return
+  }
+  form.clash_rulesets.push({
+    name,
+    behavior: addRulesetModal.behavior,
+    target: addRulesetModal.target,
+    source: addRulesetModal.source,
+    upstream_url: addRulesetModal.upstream_url.trim(),
+    enabled: addRulesetModal.enabled,
+  })
+  addRulesetModal.visible = false
+  showToast(`已添加规则集「${name}」，请点击「保存设置」或「同步 / 上传覆盖」生效`)
+}
+
+function restoreDefaultFiveRulesets() {
+  const defaults = defaultRulesets(selectGroupName.value)
+  const customOnly = form.clash_rulesets.filter((rs) => !DEFAULT_CANONICAL_NAMES.has(rs.name.toLowerCase()))
+  const msg =
+    customOnly.length > 0
+      ? `将恢复并补齐默认 5 套 Loyalsoldier 规则集（保留您自定义的 ${customOnly.length} 套规则集），确定继续吗？`
+      : '确定恢复默认 5 套 Loyalsoldier 规则集配置吗？'
+  if (!window.confirm(msg)) return
+
+  form.clash_rulesets = [...defaults, ...customOnly]
+  mirrorPrefix.value = ''
+  showToast(
+    customOnly.length > 0
+      ? `已恢复默认 5 套并保留 ${customOnly.length} 套自定义规则集，请点击「保存设置」生效`
+      : '已恢复默认 5 套 Loyalsoldier 规则集，请点击「保存设置」生效',
+  )
+}
+
+async function persistSettingsSilently(): Promise<AdminSettingsResponse | null> {
   const firstError = Object.values(fieldErrors.value)[0]
   if (firstError) {
     showToast(firstError, 'error')
-    return false
+    return null
   }
-  const res = await apiPut<{ settings: SiteSettings; api_token_set: boolean; xui_password_set: boolean }>('/api/admin/settings', form)
-  applySettingsResponse(res)
-  authState.siteName = form.site_name
-  document.title = form.site_name
-  return true
+  if (rulesAnalysis.value.errors.length > 0) {
+    showToast(rulesAnalysis.value.errors[0].message, 'error')
+    return null
+  }
+  try {
+    const res = await apiPut<AdminSettingsResponse>('/api/admin/settings', form)
+    applySettingsResponse(res)
+    setApiCacheData('/api/admin/settings', res)
+    authState.siteName = form.site_name
+    document.title = form.site_name
+    return res
+  } catch (err: any) {
+    if (Array.isArray(err?.data?.rule_errors)) {
+      serverRuleErrors.value = err.data.rule_errors
+    }
+    throw err
+  }
 }
 
 async function onSave() {
-  const firstError = Object.values(fieldErrors.value)[0]
-  if (firstError) {
-    showToast(firstError, 'error')
-    return
-  }
   saving.value = true
   try {
-    await persistSettingsSilently()
-    showToast('配置已保存')
+    const res = await persistSettingsSilently()
+    if (!res) return
+    const dedup = res.rules_dedup_removed || 0
+    if (dedup > 0) {
+      showToast(`配置已保存（已自动去除 ${dedup} 条重复规则）`)
+    } else {
+      showToast('配置已保存')
+    }
+    await loadRulesets(true)
   } catch (err: any) {
     showToast(err?.message || '保存失败', 'error')
   } finally {
@@ -760,15 +1346,24 @@ function applyMirrorPrefix() {
     return
   }
   const prefix = raw.endsWith('/') ? raw : `${raw}/`
+  let updated = 0
   for (const rs of form.clash_rulesets) {
-    rs.upstream_url = `${prefix}${DEFAULT_RULESET_PREFIX}${rs.name}.txt`
+    if (DEFAULT_CANONICAL_NAMES.has(rs.name)) {
+      rs.upstream_url = `${prefix}${DEFAULT_RULESET_PREFIX}${rs.name}.txt`
+      updated++
+    } else if (rs.upstream_url.startsWith('https://github.com/')) {
+      rs.upstream_url = `${prefix}${rs.upstream_url}`
+      updated++
+    }
   }
-  showToast('已更新 5 条规则集上游地址，请点击「保存设置」或「立即全量同步」生效')
+  showToast(`已更新 ${updated} 条规则集上游地址，请点击「保存设置」或「立即全量同步」生效`)
 }
 
 function resetDefaultRulesetURLs() {
   for (const rs of form.clash_rulesets) {
-    rs.upstream_url = `${DEFAULT_RULESET_PREFIX}${rs.name}.txt`
+    if (DEFAULT_CANONICAL_NAMES.has(rs.name)) {
+      rs.upstream_url = `${DEFAULT_RULESET_PREFIX}${rs.name}.txt`
+    }
   }
   mirrorPrefix.value = ''
   showToast('已恢复默认 Loyalsoldier 上游地址')
@@ -777,8 +1372,8 @@ function resetDefaultRulesetURLs() {
 async function onSyncAllRulesets() {
   syncingAll.value = true
   try {
-    const ok = await persistSettingsSilently()
-    if (!ok) return
+    const saved = await persistSettingsSilently()
+    if (!saved) return
     const res = await apiPost<{
       summary?: { synced?: string[]; skipped?: string[]; failed?: Record<string, string> }
       rulesets?: ClashRulesetStatus[]
@@ -795,7 +1390,7 @@ async function onSyncAllRulesets() {
     }
   } catch (err: any) {
     showToast(err?.message || '规则集同步失败', 'error')
-    await loadRulesets()
+    await loadRulesets(true)
   } finally {
     syncingAll.value = false
   }
@@ -804,8 +1399,8 @@ async function onSyncAllRulesets() {
 async function onSyncOneRuleset(name: string) {
   syncingName.value = name
   try {
-    const ok = await persistSettingsSilently()
-    if (!ok) return
+    const saved = await persistSettingsSilently()
+    if (!saved) return
     const res = await apiPost<{ rulesets?: ClashRulesetStatus[] }>('/api/admin/rulesets/sync', { name })
     if (res.rulesets) {
       rulesetStatuses.value = res.rulesets
@@ -837,6 +1432,12 @@ async function onUploadFileSelected(ev: Event) {
 
   uploadingName.value = name
   try {
+    // Ensure newly added custom rulesets exist in server settings before uploading
+    if (!rulesetStatuses.value.some((s) => s.name === name)) {
+      const saved = await persistSettingsSilently()
+      if (!saved) return
+    }
+    const wasClean = !isDirty.value
     const fd = new FormData()
     fd.append('file', file)
     const res = await apiUpload<{ rulesets?: ClashRulesetStatus[] }>(`/api/admin/rulesets/${name}/upload`, fd)
@@ -845,6 +1446,9 @@ async function onUploadFileSelected(ev: Event) {
     }
     const cfgItem = form.clash_rulesets.find((c) => c.name === name)
     if (cfgItem) cfgItem.source = 'uploaded'
+    if (wasClean) {
+      cleanSnapshot.value = serializeForm()
+    }
     showToast(`规则集 ${name} 已上传覆盖（不再被定时同步覆盖）`)
   } catch (err: any) {
     showToast(err?.message || `上传规则集 ${name} 失败`, 'error')
@@ -857,6 +1461,7 @@ async function onUploadFileSelected(ev: Event) {
 async function onRestoreRuleset(name: string) {
   restoringName.value = name
   try {
+    const wasClean = !isDirty.value
     const res = await apiPost<{ rulesets?: ClashRulesetStatus[]; sync_error?: string }>(
       `/api/admin/rulesets/${name}/restore`,
       { sync: true },
@@ -866,6 +1471,9 @@ async function onRestoreRuleset(name: string) {
     }
     const cfgItem = form.clash_rulesets.find((c) => c.name === name)
     if (cfgItem) cfgItem.source = 'url'
+    if (wasClean) {
+      cleanSnapshot.value = serializeForm()
+    }
     if (res.sync_error) {
       showToast(`已切回地址同步，但立即拉取失败：${res.sync_error}`, 'error')
     } else {
@@ -875,6 +1483,37 @@ async function onRestoreRuleset(name: string) {
     showToast(err?.message || `恢复 ${name} 地址同步失败`, 'error')
   } finally {
     restoringName.value = ''
+  }
+}
+
+async function onDeleteRuleset(rs: ClashRulesetConfig, idx: number) {
+  if (!window.confirm(`确定删除规则集「${rs.name}」吗？将同时清理该规则集的本地缓存文件。`)) return
+
+  const existsOnServer = rulesetStatuses.value.some((s) => s.name === rs.name)
+  if (!existsOnServer) {
+    form.clash_rulesets.splice(idx, 1)
+    showToast(`已移除未保存的规则集「${rs.name}」`)
+    return
+  }
+
+  deletingName.value = rs.name
+  try {
+    const wasClean = !isDirty.value
+    const res = await apiDelete<{ rulesets?: ClashRulesetStatus[] }>(`/api/admin/rulesets/${rs.name}`)
+    form.clash_rulesets.splice(idx, 1)
+    if (res.rulesets) {
+      rulesetStatuses.value = res.rulesets
+    } else {
+      rulesetStatuses.value = rulesetStatuses.value.filter((s) => s.name !== rs.name)
+    }
+    if (wasClean) {
+      cleanSnapshot.value = serializeForm()
+    }
+    showToast(`已删除规则集「${rs.name}」并清理缓存`)
+  } catch (err: any) {
+    showToast(err?.message || `删除规则集 ${rs.name} 失败`, 'error')
+  } finally {
+    deletingName.value = ''
   }
 }
 
@@ -902,4 +1541,7 @@ async function onTest() {
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

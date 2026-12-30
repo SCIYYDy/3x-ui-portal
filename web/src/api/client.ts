@@ -1,3 +1,24 @@
+import {
+  apiGetCached,
+  clearAllApiCache,
+  invalidateApiCache,
+  invalidateForMutation,
+  peekApiCache,
+  setApiCacheData,
+  setApiCacheFetcher,
+  setApiCacheSession,
+} from './cache'
+export type { ApiCacheGetOptions } from './cache'
+export {
+  apiGetCached,
+  clearAllApiCache,
+  invalidateApiCache,
+  invalidateForMutation,
+  peekApiCache,
+  setApiCacheData,
+  setApiCacheSession,
+}
+
 export class ApiError extends Error {
   status: number
   data?: any
@@ -69,7 +90,9 @@ export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
-  return handleResponse<T>(res, url)
+  const data = await handleResponse<T>(res, url)
+  invalidateForMutation(url)
+  return data
 }
 
 export async function apiPut<T>(url: string, body?: unknown): Promise<T> {
@@ -82,7 +105,9 @@ export async function apiPut<T>(url: string, body?: unknown): Promise<T> {
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
-  return handleResponse<T>(res, url)
+  const data = await handleResponse<T>(res, url)
+  invalidateForMutation(url)
+  return data
 }
 
 export async function apiDelete<T>(url: string): Promise<T> {
@@ -91,7 +116,9 @@ export async function apiDelete<T>(url: string): Promise<T> {
     credentials: 'include',
     headers: { Accept: 'application/json' },
   })
-  return handleResponse<T>(res, url)
+  const data = await handleResponse<T>(res, url)
+  invalidateForMutation(url)
+  return data
 }
 
 export async function apiUpload<T>(url: string, formData: FormData): Promise<T> {
@@ -100,5 +127,9 @@ export async function apiUpload<T>(url: string, formData: FormData): Promise<T> 
     credentials: 'include',
     body: formData,
   })
-  return handleResponse<T>(res, url)
+  const data = await handleResponse<T>(res, url)
+  invalidateForMutation(url)
+  return data
 }
+
+setApiCacheFetcher(apiGet)

@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { apiGet, apiPost } from '../api/client'
+import { apiGet, apiPost, clearAllApiCache, setApiCacheSession } from '../api/client'
 import type { User } from '../types'
 
 interface ToastItem {
@@ -32,34 +32,54 @@ export function showToast(message: string, type: 'success' | 'error' | 'info' = 
   }, 3200)
 }
 
-export async function loadInitialState() {
-  try {
-    const pub = await apiGet<{
-      site_name: string
-      announcement: string
-      needs_setup: boolean
-      public_base_url: string
-    }>('/api/public/site')
-    authState.siteName = pub.site_name || '3x-ui 团队门户'
-    authState.announcement = pub.announcement || ''
-    authState.needsSetup = pub.needs_setup
-    authState.publicBaseURL = pub.public_base_url || window.location.origin
-    document.title = authState.siteName
-  } catch {
-    // ignore
-  }
-
-  if (!authState.needsSetup) {
-    try {
-      const me = await apiGet<{ user: User }>('/api/auth/me')
-      authState.user = me.user
-    } catch {
-      authState.user = null
-    }
+export function syncAuthSessionUser(user: User | null) {
+  authState.user = user
+  if (user) {
+    setApiCacheSession(`${user.id}:${user.username}:${user.role}`)
   } else {
-    authState.user = null
+    clearAllApiCache()
+    setApiCacheSession(null)
   }
-  authState.initialized = true
+}
+
+let initialStatePromise: Promise<void> | null = null
+
+export async function loadInitialState() {
+  if (initialStatePromise) {
+    return initialStatePromise
+  }
+  initialStatePromise = (async () => {
+    try {
+      const pub = await apiGet<{
+        site_name: string
+        announcement: string
+        needs_setup: boolean
+        public_base_url: string
+      }>('/api/public/site')
+      authState.siteName = pub.site_name || '3x-ui 团队门户'
+      authState.announcement = pub.announcement || ''
+      authState.needsSetup = pub.needs_setup
+      authState.publicBaseURL = pub.public_base_url || window.location.origin
+      document.title = authState.siteName
+    } catch {
+      // ignore
+    }
+
+    if (!authState.needsSetup) {
+      try {
+        const me = await apiGet<{ user: User }>('/api/auth/me')
+        syncAuthSessionUser(me.user)
+      } catch {
+        syncAuthSessionUser(null)
+      }
+    } else {
+      syncAuthSessionUser(null)
+    }
+    authState.initialized = true
+  })().finally(() => {
+    initialStatePromise = null
+  })
+  return initialStatePromise
 }
 
 export async function logout() {
@@ -68,5 +88,5 @@ export async function logout() {
   } catch {
     // ignore
   }
-  authState.user = null
+  syncAuthSessionUser(null)
 }

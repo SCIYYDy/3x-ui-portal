@@ -390,3 +390,196 @@ func TestRulesetsHostingETag304GzipAndClashManagedSubscription(t *testing.T) {
 		t.Fatalf("unexpected managed rules: %v", parsed.Rules)
 	}
 }
+
+func TestAdminSettingsDynamicTargetsValidationDedupAndCustomRulesetFlow(t *testing.T) {
+	mockXUI := newE2EMockXUI()
+	xuiSrv := httptest.NewServer(mockXUI)
+	defer xuiSrv.Close()
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "portal.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{
+		DataDir:      tmp,
+		DBPath:       dbPath,
+		DownloadsDir: filepath.Join(tmp, "downloads"),
+		RulesetsDir:  filepath.Join(tmp, "rulesets"),
+		TrustProxy:   true,
+	}
+	authMgr := auth.NewManager("rules-val-secret", false)
+	sy := syncer.New(st, time.Minute, nil)
+	srv := server.New(cfg, st, authMgr, sy, nil, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	adminCli := &http.Client{Jar: jar}
+
+	doReq := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := adminCli.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	resp := doReq("POST", "/api/setup", map[string]string{"username": "admin", "password": "Password123!"})
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Fatalf("setup status=%d", resp.StatusCode)
+	}
+
+	// 1. GET /api/admin/settings returns valid_rule_targets dynamically
+	getResp := doReq("GET", "/api/admin/settings", nil)
+	var getOut struct {
+		Settings         model.SiteSettings    `json:"settings"`
+		ValidRuleTargets []sub.ClashRuleTarget `json:"valid_rule_targets"`
+	}
+	_ = json.NewDecoder(getResp.Body).Decode(&getOut)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || len(getOut.ValidRuleTargets) < 6 {
+		t.Fatalf("unexpected GET settings: status=%d targets=%+v", getResp.StatusCode, getOut.ValidRuleTargets)
+	}
+
+	// 2. Reject invalid Mihomo rules (PROXY typo + conflict) with 400 and structured rule_errors
+	badCfg := getOut.Settings
+	badCfg.ClashRulesTemplate = "DOMAIN-SUFFIX,a.example.com,PROXY\nDOMAIN-SUFFIX,b.example.com,DIRECT\nDOMAIN-SUFFIX,b.example.com," + sub.ClashSelectGroupName
+	badResp := doReq("PUT", "/api/admin/settings", badCfg)
+	var badOut struct {
+		Error      string                    `json:"error"`
+		RuleErrors []sub.RuleValidationError `json:"rule_errors"`
+	}
+	_ = json.NewDecoder(badResp.Body).Decode(&badOut)
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest || len(badOut.RuleErrors) != 2 {
+		t.Fatalf("expected 400 with 2 rule_errors, got status=%d out=%+v", badResp.StatusCode, badOut)
+	}
+	if !strings.Contains(badOut.RuleErrors[0].Message, sub.ClashSelectGroupName) {
+		t.Fatalf("expected PROXY error to hint select group, got %q", badOut.RuleErrors[0].Message)
+	}
+
+	// 3. Same save changes clash_auto_group_name to "⚡ 极速自动", uses it in custom rule + custom ruleset,
+	//    and includes an exact duplicate rule -> 200, dedup_removed=1, updated valid_rule_targets!
+	goodCfg := getOut.Settings
+	goodCfg.PublicBaseURL = "https://portal.example.com"
+	goodCfg.ClashAutoGroupName = "⚡ 极速自动"
+	goodCfg.ClashRulesetMode = model.ClashRulesetModeManaged
+	goodCfg.ClashRulesets = append([]model.ClashRulesetConfig{
+		{
+			Name:     "custom_ai",
+			Behavior: "domain",
+			Target:   "⚡ 极速自动",
+			Source:   model.ClashRulesetSourceUploaded,
+			Enabled:  true,
+		},
+	}, goodCfg.ClashRulesets...)
+	goodCfg.ClashRulesTemplate = strings.Join([]string{
+		"DOMAIN-SUFFIX,api.example.org,⚡ 极速自动",
+		"- 'domain-suffix,API.EXAMPLE.ORG,⚡ 极速自动'",
+		"RULE-SET,custom_ai,⚡ 极速自动",
+	}, "\n")
+	goodCfg.XUI = model.XUIConfig{
+		BaseURL:    xuiSrv.URL,
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   mockXUI.token,
+		APIVersion: model.XUIAPIVersionV3,
+	}
+
+	putResp := doReq("PUT", "/api/admin/settings", goodCfg)
+	var putOut struct {
+		Settings          model.SiteSettings    `json:"settings"`
+		ValidRuleTargets  []sub.ClashRuleTarget `json:"valid_rule_targets"`
+		RulesDedupRemoved int                   `json:"rules_dedup_removed"`
+	}
+	_ = json.NewDecoder(putResp.Body).Decode(&putOut)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid candidate save, got %d", putResp.StatusCode)
+	}
+	if putOut.RulesDedupRemoved != 1 {
+		t.Fatalf("expected rules_dedup_removed=1, got %d", putOut.RulesDedupRemoved)
+	}
+	hasNewAuto := false
+	for _, tgt := range putOut.ValidRuleTargets {
+		if tgt.Value == "⚡ 极速自动" {
+			hasNewAuto = true
+			break
+		}
+	}
+	if !hasNewAuto {
+		t.Fatalf("expected updated valid_rule_targets to contain ⚡ 极速自动: %+v", putOut.ValidRuleTargets)
+	}
+
+	// 4. Upload custom_ai ruleset -> verify public /clash-rules/custom_ai.txt returns 200
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	part, _ := mw.CreateFormFile("file", "custom_ai.txt")
+	_, _ = part.Write([]byte("+.ai.example.org\n+.llm.example.net\n"))
+	_ = mw.Close()
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/admin/rulesets/custom_ai/upload", &mpBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upResp, err := adminCli.Do(upReq)
+	if err != nil {
+		t.Fatalf("upload custom_ai: %v", err)
+	}
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("upload custom_ai status=%d", upResp.StatusCode)
+	}
+
+	pubResp, err := http.Get(ts.URL + "/clash-rules/custom_ai.txt")
+	if err != nil {
+		t.Fatalf("GET /clash-rules/custom_ai.txt: %v", err)
+	}
+	pubBody, _ := io.ReadAll(pubResp.Body)
+	pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusOK || !strings.Contains(string(pubBody), "+.ai.example.org") {
+		t.Fatalf("unexpected public custom_ai response: status=%d body=%q", pubResp.StatusCode, string(pubBody))
+	}
+
+	// 5. Deleting custom_ai while still referenced by RULE-SET in custom rules MUST be blocked (400)
+	delBlocked := doReq("DELETE", "/api/admin/rulesets/custom_ai", nil)
+	delBlocked.Body.Close()
+	if delBlocked.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when deleting ruleset referenced by custom rules, got %d", delBlocked.StatusCode)
+	}
+
+	// Remove RULE-SET reference, then DELETE custom_ai succeeds and removes disk cache -> 404 on public endpoint
+	cleanCfg := putOut.Settings
+	cleanCfg.ClashRulesTemplate = "DOMAIN-SUFFIX,api.example.org,⚡ 极速自动"
+	cleanResp := doReq("PUT", "/api/admin/settings", cleanCfg)
+	cleanResp.Body.Close()
+	if cleanResp.StatusCode != http.StatusOK {
+		t.Fatalf("update settings removing reference status=%d", cleanResp.StatusCode)
+	}
+
+	delOK := doReq("DELETE", "/api/admin/rulesets/custom_ai", nil)
+	delOK.Body.Close()
+	if delOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE custom_ai, got %d", delOK.StatusCode)
+	}
+
+	pubAfterDel, _ := http.Get(ts.URL + "/clash-rules/custom_ai.txt")
+	pubAfterDel.Body.Close()
+	if pubAfterDel.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted custom_ai ruleset, got %d", pubAfterDel.StatusCode)
+	}
+}

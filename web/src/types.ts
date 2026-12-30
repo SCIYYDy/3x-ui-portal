@@ -12,19 +12,36 @@ export type HWIDEnforceMode = 'off' | 'track' | 'strict'
 
 export type ClashRulesetMode = 'managed' | 'manual'
 export type ClashRulesetSource = 'url' | 'uploaded'
+export type ClashRulesetBehavior = 'domain' | 'ipcidr' | 'classical'
+
+export interface ClashRuleTargetOption {
+  value: string
+  label: string
+  kind: 'proxy-group' | 'action'
+}
+
+export interface ClashRuleValidationError {
+  line: number
+  raw?: string
+  message: string
+}
 
 export interface ClashRulesetConfig {
   name: string
-  behavior: 'domain' | 'ipcidr'
+  behavior: ClashRulesetBehavior
+  target: string
   upstream_url: string
   source: ClashRulesetSource
+  enabled: boolean
 }
 
 export interface ClashRulesetStatus {
   name: string
-  behavior: 'domain' | 'ipcidr'
+  behavior: ClashRulesetBehavior
+  target: string
   upstream_url: string
   source: ClashRulesetSource
+  enabled: boolean
   ready: boolean
   last_sync_at: string | null
   last_error: string
@@ -39,6 +56,14 @@ export interface AdminRulesetsResponse {
   sync_hours: number
   ready: boolean
   rulesets: ClashRulesetStatus[]
+}
+
+export interface AdminSettingsResponse {
+  settings: SiteSettings
+  api_token_set: boolean
+  xui_password_set: boolean
+  valid_rule_targets: ClashRuleTargetOption[]
+  rules_dedup_removed?: number
 }
 
 export interface SiteSettings {

@@ -23,6 +23,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
@@ -119,9 +120,10 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 	cfg.XUI.APIToken = ""
 	cfg.XUI.Password = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":         cfg,
-		"api_token_set":    hasToken,
-		"xui_password_set": hasPass,
+		"settings":           cfg,
+		"api_token_set":      hasToken,
+		"xui_password_set":   hasPass,
+		"valid_rule_targets": sub.ValidClashRuleTargetsFromSettings(cfg),
 	})
 }
 
@@ -152,6 +154,15 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+
+	// Validate hosted rulesets (names, uniqueness, behavior, dynamic targets, source & URL syntax)
+	if rsErrs := sub.ValidateClashRulesets(req); len(rsErrs) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":       rsErrs[0].Message,
+			"rule_errors": rsErrs,
+		})
+		return
+	}
 	for _, rs := range req.ClashRulesets {
 		if u := strings.TrimSpace(rs.UpstreamURL); u != "" {
 			if err := rulesets.ValidateUpstreamURLSyntax(u); err != nil {
@@ -159,6 +170,27 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
+	}
+
+	// Strictly validate Mihomo custom rules against candidate settings, dedup exact duplicates, reject conflicts
+	valRes := sub.ValidateAndNormalizeCustomRules(req)
+	if len(valRes.Errors) > 0 {
+		msg := valRes.Errors[0].Message
+		if len(valRes.Errors) > 1 {
+			msg = fmt.Sprintf("Clash 分流规则存在 %d 处错误：%s", len(valRes.Errors), valRes.Errors[0].Message)
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":       msg,
+			"rule_errors": valRes.Errors,
+		})
+		return
+	}
+	req.ClashRulesTemplate = valRes.NormalizedTemplate
+
+	// Dry-run Clash YAML generation & structural verification before persisting
+	if err := sub.DryRunClashSettings(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	if err := s.store.SaveSiteSettings(r.Context(), req); err != nil {
@@ -169,14 +201,19 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		saved = req
 	}
+	if s.rulesets != nil {
+		s.rulesets.PruneOrphanCaches(saved.ClashRulesets)
+	}
 	hasToken := saved.XUI.APIToken != ""
 	hasPass := saved.XUI.Password != ""
 	saved.XUI.APIToken = ""
 	saved.XUI.Password = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":         saved,
-		"api_token_set":    hasToken,
-		"xui_password_set": hasPass,
+		"settings":            saved,
+		"api_token_set":       hasToken,
+		"xui_password_set":    hasPass,
+		"valid_rule_targets":  sub.ValidClashRuleTargetsFromSettings(saved),
+		"rules_dedup_removed": valRes.DedupRemoved,
 	})
 }
 
