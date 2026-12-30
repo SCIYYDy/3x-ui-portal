@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { setUnauthorizedHandler } from '../api/client'
+import { clearAllApiCache, setApiCacheSession, setUnauthorizedHandler } from '../api/client'
 import { authState, loadInitialState, showToast } from '../stores/auth'
 
 import SetupView from '../views/SetupView.vue'
@@ -182,6 +182,8 @@ let redirectingToLogin = false
 setUnauthorizedHandler((url) => {
   if (!authState.initialized && url.startsWith('/api/auth/me')) {
     authState.user = null
+    clearAllApiCache()
+    setApiCacheSession(null)
     return false
   }
   const now = Date.now()
@@ -190,6 +192,8 @@ setUnauthorizedHandler((url) => {
   const isSessionExpired = hadSession || withinExpiryBurst
 
   authState.user = null
+  clearAllApiCache()
+  setApiCacheSession(null)
   const currentPath = router.currentRoute.value.path
   const isPublicPage = currentPath === '/login' || currentPath === '/register' || currentPath === '/setup'
 

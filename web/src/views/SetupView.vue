@@ -74,7 +74,7 @@
 import { reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiPost } from '../api/client'
-import { authState, showToast } from '../stores/auth'
+import { authState, showToast, syncAuthSessionUser } from '../stores/auth'
 import { toggleTheme, uiState } from '../stores/ui'
 import type { User } from '../types'
 
@@ -93,7 +93,7 @@ async function onSubmit() {
   try {
     const res = await apiPost<{ user: User }>('/api/setup', form)
     authState.needsSetup = false
-    authState.user = res.user
+    syncAuthSessionUser(res.user)
     authState.siteName = form.site_name || authState.siteName
     showToast('管理员初始化成功')
     router.push('/admin/overview')

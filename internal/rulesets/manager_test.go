@@ -318,3 +318,109 @@ func TestRulesetsConcurrentSingleflightSync(t *testing.T) {
 		t.Fatalf("expected singleflight to coalesce %d concurrent SyncOne calls into 1 fetch, got %d", workers, got)
 	}
 }
+
+func TestCustomRulesetClassicalBehaviorOrderDisableAndDeleteCache(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	dir := filepath.Join(t.TempDir(), "rulesets")
+	mgr := rulesets.New(st, dir, nil)
+
+	settings, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatalf("get settings: %v", err)
+	}
+	settings.ClashRulesets = []model.ClashRulesetConfig{
+		{
+			Name:        "custom_classical",
+			Behavior:    "classical",
+			Target:      "REJECT",
+			UpstreamURL: "https://rules.example.com/custom_classical.txt",
+			Source:      model.ClashRulesetSourceURL,
+			Enabled:     true,
+		},
+		{
+			Name:        "ai_domains",
+			Behavior:    "domain",
+			Target:      model.ClashSelectGroupName,
+			Source:      model.ClashRulesetSourceUploaded,
+			Enabled:     true,
+		},
+		{
+			Name:        "disabled_direct",
+			Behavior:    "domain",
+			Target:      "DIRECT",
+			UpstreamURL: "https://rules.example.com/disabled_direct.txt",
+			Source:      model.ClashRulesetSourceURL,
+			Enabled:     false,
+		},
+	}
+	if err := st.SaveSiteSettings(ctx, settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	mgr.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/custom_classical.txt":
+				return makeResponse(http.StatusOK, "payload:\n  - DOMAIN-SUFFIX,ads.example.com\n  - IP-CIDR,198.51.100.0/24,no-resolve\n"), nil
+			case "/disabled_direct.txt":
+				return makeResponse(http.StatusOK, "payload:\n  - '+.example.cn'\n"), nil
+			default:
+				return makeResponse(http.StatusNotFound, "not found"), nil
+			}
+		}),
+	})
+
+	// SyncAll should sync custom_classical and skip ai_domains (uploaded) & disabled_direct (disabled)
+	sum, err := mgr.SyncAll(ctx, false)
+	if err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if len(sum.Synced) != 1 || sum.Synced[0] != "custom_classical" {
+		t.Fatalf("expected only custom_classical synced, got %+v", sum)
+	}
+	if len(sum.Skipped) != 2 {
+		t.Fatalf("expected 2 skipped (uploaded + disabled), got %+v", sum)
+	}
+
+	// Upload ai_domains
+	upSt, err := mgr.Upload(ctx, "ai_domains", []byte("+.ai.example.org\n+.ml.example.net\n"))
+	if err != nil {
+		t.Fatalf("Upload(ai_domains): %v", err)
+	}
+	if upSt.RuleCount != 2 || !upSt.Ready {
+		t.Fatalf("unexpected uploaded status: %+v", upSt)
+	}
+
+	// Even if disabled_direct is manually synced, ReadyProviders must exclude it and preserve exact order!
+	if _, err := mgr.SyncOne(ctx, "disabled_direct"); err != nil {
+		t.Fatalf("SyncOne(disabled_direct): %v", err)
+	}
+	providers := mgr.ReadyProviders(ctx, "https://portal.example.com")
+	if len(providers) != 2 {
+		t.Fatalf("expected 2 enabled ready providers, got %+v", providers)
+	}
+	if providers[0].Name != "custom_classical" || providers[0].Behavior != "classical" || providers[0].Target != "REJECT" {
+		t.Fatalf("unexpected provider[0]: %+v", providers[0])
+	}
+	if providers[1].Name != "ai_domains" || providers[1].Behavior != "domain" || providers[1].Target != model.ClashSelectGroupName {
+		t.Fatalf("unexpected provider[1]: %+v", providers[1])
+	}
+
+	// DeleteCache removes file from disk
+	if err := mgr.DeleteCache("custom_classical"); err != nil {
+		t.Fatalf("DeleteCache: %v", err)
+	}
+	if _, err := mgr.ReadFile("custom_classical"); !errors.Is(err, rulesets.ErrNotReady) {
+		t.Fatalf("expected ErrNotReady after DeleteCache, got %v", err)
+	}
+
+	// PruneOrphanCaches cleans removed ruleset caches
+	mgr.PruneOrphanCaches([]model.ClashRulesetConfig{settings.ClashRulesets[1]}) // keep only ai_domains
+	if _, err := mgr.ReadFile("ai_domains"); err != nil {
+		t.Fatalf("expected ai_domains preserved after prune, got %v", err)
+	}
+	if _, err := mgr.ReadFile("disabled_direct"); !errors.Is(err, rulesets.ErrNotReady) {
+		t.Fatalf("expected disabled_direct cache removed by PruneOrphanCaches, got %v", err)
+	}
+}

@@ -1,8 +1,11 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -48,6 +51,9 @@ const (
 
 	ClashRulesetSourceURL      = "url"
 	ClashRulesetSourceUploaded = "uploaded"
+
+	ClashSelectGroupName   = "🚀 节点选择"
+	ClashFallbackGroupName = "🐟 漏网之鱼"
 
 	DefaultClashProfileName    = "portal-clash"
 	DefaultClashAutoGroupName  = "auto"
@@ -160,46 +166,117 @@ type XUIConfig struct {
 	APIVersion         string `json:"api_version"`          // "auto" | "v3" | "v2"
 }
 
-// ClashRulesetConfig configures one built-in Loyalsoldier/clash-rules rule-provider entry.
-type ClashRulesetConfig struct {
-	Name        string `json:"name"`         // "private" | "direct" | "proxy" | "cncidr" | "lancidr"
-	Behavior    string `json:"behavior"`     // "domain" | "ipcidr"
-	UpstreamURL string `json:"upstream_url"` // default Loyalsoldier release URL
-	Source      string `json:"source"`       // "url" | "uploaded"
+var clashRulesetNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// IsValidClashRulesetName reports whether name conforms to ^[a-z0-9][a-z0-9_-]{0,31}$
+// (safe against path traversal such as ".." or "/").
+func IsValidClashRulesetName(name string) bool {
+	return clashRulesetNameRe.MatchString(name)
 }
 
-// DefaultClashRulesets returns the canonical 5 Loyalsoldier/clash-rules whitelist entries.
+// IsValidClashRulesetBehavior reports whether behavior is a supported Mihomo rule-provider behavior.
+func IsValidClashRulesetBehavior(behavior string) bool {
+	switch strings.ToLower(strings.TrimSpace(behavior)) {
+	case "domain", "ipcidr", "classical":
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultClashRulesetTarget returns the default Clash routing target for a ruleset name.
+func DefaultClashRulesetTarget(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "proxy":
+		return ClashSelectGroupName
+	default:
+		return "DIRECT"
+	}
+}
+
+// DefaultClashRulesetBehavior returns the default rule-provider behavior for a ruleset name.
+func DefaultClashRulesetBehavior(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "cncidr", "lancidr":
+		return "ipcidr"
+	default:
+		return "domain"
+	}
+}
+
+// ClashRulesetConfig configures one self-hosted Clash rule-provider entry.
+type ClashRulesetConfig struct {
+	Name        string `json:"name"`         // ^[a-z0-9][a-z0-9_-]{0,31}$
+	Behavior    string `json:"behavior"`     // "domain" | "ipcidr" | "classical"
+	Target      string `json:"target"`       // target proxy-group or built-in action (e.g. "DIRECT", "🚀 节点选择")
+	UpstreamURL string `json:"upstream_url"` // remote upstream URL when source == "url"
+	Source      string `json:"source"`       // "url" | "uploaded"
+	Enabled     bool   `json:"enabled"`      // true by default; legacy JSON omitting "enabled" defaults to true
+}
+
+// UnmarshalJSON ensures legacy persisted JSON objects that omit "enabled" default Enabled to true,
+// while explicit `"enabled": false` is preserved.
+func (c *ClashRulesetConfig) UnmarshalJSON(data []byte) error {
+	type alias ClashRulesetConfig
+	aux := struct {
+		*alias
+		Enabled *bool `json:"enabled"`
+	}{
+		alias: (*alias)(c),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Enabled == nil {
+		c.Enabled = true
+	} else {
+		c.Enabled = *aux.Enabled
+	}
+	return nil
+}
+
+// DefaultClashRulesets returns the canonical 5 Loyalsoldier/clash-rules entries.
 func DefaultClashRulesets() []ClashRulesetConfig {
 	return []ClashRulesetConfig{
 		{
 			Name:        "private",
 			Behavior:    "domain",
+			Target:      "DIRECT",
 			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/private.txt",
 			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
 		},
 		{
 			Name:        "direct",
 			Behavior:    "domain",
+			Target:      "DIRECT",
 			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/direct.txt",
 			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
 		},
 		{
 			Name:        "proxy",
 			Behavior:    "domain",
+			Target:      ClashSelectGroupName,
 			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/proxy.txt",
 			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
 		},
 		{
 			Name:        "cncidr",
 			Behavior:    "ipcidr",
+			Target:      "DIRECT",
 			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/cncidr.txt",
 			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
 		},
 		{
 			Name:        "lancidr",
 			Behavior:    "ipcidr",
+			Target:      "DIRECT",
 			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/lancidr.txt",
 			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
 		},
 	}
 }

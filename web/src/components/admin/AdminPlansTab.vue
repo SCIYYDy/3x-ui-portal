@@ -341,14 +341,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Plan, PlanInboundBinding, XUIInboundSummary } from '../../types'
 import { resetCycleLabel } from '../../utils/format'
 
-const plans = ref<Plan[]>([])
-const xuiInbounds = ref<XUIInboundSummary[]>([])
+const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
+const cachedInbounds = peekApiCache<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
+const plans = ref<Plan[]>(cachedPlans?.plans || [])
+const xuiInbounds = ref<XUIInboundSummary[]>(cachedInbounds?.inbounds || [])
+let unmounted = false
 const keyword = ref('')
 const showModal = ref(false)
 const showBatchPanel = ref(false)
@@ -459,10 +462,15 @@ function normalizeBinding(b: Partial<PlanInboundBinding>): PlanInboundBinding {
   }
 }
 
-async function load() {
+async function load(force = false) {
   try {
-    const res = await apiGet<{ plans: Plan[] }>('/api/admin/plans')
-    plans.value = res.plans || []
+    const res = await apiGetCached<{ plans: Plan[] }>('/api/admin/plans', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) plans.value = fresh.plans || []
+      },
+    })
+    if (!unmounted) plans.value = res.plans || []
   } catch (err: any) {
     showToast(err?.message || '读取套餐失败', 'error')
   }
@@ -470,8 +478,8 @@ async function load() {
 
 async function fetchInbounds() {
   try {
-    const res = await apiGet<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
-    xuiInbounds.value = res.inbounds || []
+    const res = await apiGetCached<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds', { force: true })
+    if (!unmounted) xuiInbounds.value = res.inbounds || []
     showToast(`已拉取 ${xuiInbounds.value.length} 个 3x-ui 入站`)
   } catch (err: any) {
     showToast(err?.message || '拉取入站失败', 'error')
@@ -685,5 +693,8 @@ async function onDelete(p: Plan) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

@@ -141,7 +141,7 @@
               <span v-if="nodesLastProbedAt"> · 最近检测：{{ formatTimeShort(nodesLastProbedAt) }}</span>
             </div>
           </div>
-          <button class="btn btn-sm" :disabled="nodesLoading" @click="fetchNodesStatus">
+          <button class="btn btn-sm" :disabled="nodesLoading" @click="fetchNodesStatus(true)">
             {{ nodesLoading ? '刷新中...' : '刷新状态' }}
           </button>
         </div>
@@ -209,7 +209,7 @@
               <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>，并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅）。
             </div>
           </div>
-          <button class="btn btn-sm" :disabled="devicesLoading" @click="fetchDevices">
+          <button class="btn btn-sm" :disabled="devicesLoading" @click="fetchDevices(true)">
             {{ devicesLoading ? '刷新中...' : '刷新设备' }}
           </button>
         </div>
@@ -339,10 +339,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import QrModal from '../components/QrModal.vue'
-import { apiDelete, apiGet, apiPost } from '../api/client'
+import { apiDelete, apiGetCached, apiPost, peekApiCache } from '../api/client'
 import { showToast } from '../stores/auth'
 import type {
   DashboardData,
@@ -362,19 +362,24 @@ import {
   statusLabel,
 } from '../utils/format'
 
-const loading = ref(true)
-const data = ref<DashboardData | null>(null)
+const cachedDashboard = peekApiCache<DashboardData>('/api/member/dashboard')
+const cachedDevices = peekApiCache<MemberDevicesResponse>('/api/member/devices')
+const cachedNodes = peekApiCache<MemberNodesStatusResponse>('/api/member/nodes/status')
+
+const loading = ref(!cachedDashboard)
+const data = ref<DashboardData | null>(cachedDashboard || null)
 const showResetModal = ref(false)
 const resetting = ref(false)
 
 const devicesLoading = ref(false)
-const devicesData = ref<MemberDevicesResponse | null>(null)
+const devicesData = ref<MemberDevicesResponse | null>(cachedDevices || null)
 const unbindTarget = ref<UserDevice | null>(null)
 const unbinding = ref(false)
 
 const nodesLoading = ref(false)
-const nodeStatuses = ref<MemberNodeStatus[]>([])
-const nodesLastProbedAt = ref<string | null>(null)
+const nodeStatuses = ref<MemberNodeStatus[]>(cachedNodes?.nodes || [])
+const nodesLastProbedAt = ref<string | null>(cachedNodes?.last_probed_at || null)
+let unmounted = false
 
 const qrModal = reactive({
   visible: false,
@@ -406,10 +411,18 @@ function probeBadgeClass(st: string) {
   return 'badge-muted'
 }
 
-async function fetchDashboard() {
-  loading.value = true
+async function fetchDashboard(force = false) {
+  if (!data.value) {
+    loading.value = true
+  }
   try {
-    data.value = await apiGet<DashboardData>('/api/member/dashboard')
+    const res = await apiGetCached<DashboardData>('/api/member/dashboard', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) data.value = fresh
+      },
+    })
+    if (!unmounted) data.value = res
   } catch (err: any) {
     showToast(err?.message || '加载失败', 'error')
   } finally {
@@ -417,10 +430,18 @@ async function fetchDashboard() {
   }
 }
 
-async function fetchDevices() {
-  devicesLoading.value = true
+async function fetchDevices(force = false) {
+  if (force || !devicesData.value) {
+    devicesLoading.value = true
+  }
   try {
-    devicesData.value = await apiGet<MemberDevicesResponse>('/api/member/devices')
+    const res = await apiGetCached<MemberDevicesResponse>('/api/member/devices', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) devicesData.value = fresh
+      },
+    })
+    if (!unmounted) devicesData.value = res
   } catch (err: any) {
     showToast(err?.message || '读取设备列表失败', 'error')
   } finally {
@@ -428,10 +449,20 @@ async function fetchDevices() {
   }
 }
 
-async function fetchNodesStatus() {
-  nodesLoading.value = true
+async function fetchNodesStatus(force = false) {
+  if (force || nodeStatuses.value.length === 0) {
+    nodesLoading.value = true
+  }
   try {
-    const res = await apiGet<MemberNodesStatusResponse>('/api/member/nodes/status')
+    const res = await apiGetCached<MemberNodesStatusResponse>('/api/member/nodes/status', {
+      force,
+      onRevalidate: (fresh) => {
+        if (unmounted) return
+        nodeStatuses.value = fresh.nodes || []
+        nodesLastProbedAt.value = fresh.last_probed_at || null
+      },
+    })
+    if (unmounted) return
     nodeStatuses.value = res.nodes || []
     nodesLastProbedAt.value = res.last_probed_at || null
   } catch (err: any) {
@@ -466,7 +497,7 @@ async function onConfirmUnbind() {
     await apiDelete(`/api/member/devices/${unbindTarget.value.id}`)
     unbindTarget.value = null
     showToast('设备已解绑，名额已释放')
-    await fetchDevices()
+    await fetchDevices(true)
   } catch (err: any) {
     showToast(err?.message || '解绑失败', 'error')
   } finally {
@@ -480,7 +511,7 @@ async function onConfirmResetSub() {
     await apiPost('/api/member/reset-sub')
     showResetModal.value = false
     showToast('订阅链接、节点凭证已重置，旧设备记录已清空')
-    await Promise.all([fetchDashboard(), fetchDevices()])
+    await Promise.all([fetchDashboard(true), fetchDevices(true)])
   } catch (err: any) {
     showToast(err?.message || '重置失败', 'error')
   } finally {
@@ -504,5 +535,8 @@ async function onChangePassword() {
 
 onMounted(() => {
   Promise.all([fetchDashboard(), fetchDevices(), fetchNodesStatus()])
+})
+onBeforeUnmount(() => {
+  unmounted = true
 })
 </script>

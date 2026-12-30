@@ -843,11 +843,13 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 1. **初始化 `/setup` 与 `3x-ui` 连接**：
    - 访问 `https://panel.example.com/setup` 创建首个管理员账号。
    - 登录 **管理后台 → 系统设置**，点击 **测试连接** 确认 `3x-ui` v3 Bearer API 正常连通。
-2. **开启并同步内置自托管规则集（Loyalsoldier 5 件套）**：
-   - 在 **管理后台 → 系统设置 → Clash 自托管完整规则集（Loyalsoldier/clash-rules）**：
-     - 将 **规则集模式** 设为 **`managed`（内置自托管完整规则集）**；
+2. **开启并管理统一「Clash 分流规则」与自托管规则集**：
+   - 在 **管理后台 → 系统设置 → Clash 分流规则**（默认上游 [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules)）：
+     - 将 **规则模式** 设为 **`managed`（托管规则集 + 前置自定义规则）**；
      - **自动同步周期** 保持 `24` 小时；
-     - 点击 **立即全量同步**，将 `private`、`direct`、`proxy`、`cncidr`、`lancidr` 全部拉取缓存到本地，使其状态均变为 **已就绪**。
+     - 区块 ① 支持通过单行快捷插入或文本框批量维护前置自定义规则（目标策略组动态读取订阅真实 `proxy-groups`，保存前自动执行 Mihomo 严格语法校验、重复规则去重、冲突拦截与 YAML 干跑）；
+     - 区块 ② 默认内置 `private`、`direct`、`proxy`、`cncidr`、`lancidr` 5 套规则集，并支持按需 **+ 添加托管规则集**（`domain` / `ipcidr` / `classical`）、调整匹配顺序、启停开关、自定义目标、单条/全量同步、本地上传覆盖与删除清理缓存；
+     - 点击 **立即全量同步**，将已启用的规则集拉取缓存到本地，使其状态均变为 **已就绪**。
    - 同步后，门户将通过 `https://panel.example.com/clash-rules/<name>.txt` 免登录只读托管（自带 `ETag` 与 `gzip` 压缩），成员客户端更新订阅时无需直连 GitHub。
    - 同页的 **Clash 订阅参数与自动测速（auto）策略组** 建议保持默认：`auto` 策略组、`url-test`、启用 `lazy: true` 惰性测速、启用 WS `0-RTT Early Data`、默认 `gRPC User-Agent` 使用浏览器 UA。
 3. **两套示范套餐参数表（在 `/admin/plans` 创建）**：

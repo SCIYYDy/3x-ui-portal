@@ -191,6 +191,7 @@ func (s *Server) setupRoutes() {
 			adm.Post("/rulesets/sync", s.handleAdminSyncRulesets)
 			adm.Post("/rulesets/{name}/upload", s.handleAdminUploadRuleset)
 			adm.Post("/rulesets/{name}/restore", s.handleAdminRestoreRuleset)
+			adm.Delete("/rulesets/{name}", s.handleAdminDeleteRuleset)
 			adm.Post("/xui/test", s.handleAdminTestXUI)
 			adm.Get("/xui/inbounds", s.handleAdminListXUIInbounds)
 			adm.Post("/xui/inbounds", s.handleAdminCreateXUIInbound)

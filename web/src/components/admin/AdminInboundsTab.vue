@@ -73,7 +73,7 @@
             添加入站
           </button>
 
-          <button type="button" class="btn" :disabled="loading" @click="load">
+          <button type="button" class="btn" :disabled="loading" @click="load(true)">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="23 4 23 10 17 10" />
               <polyline points="1 20 1 14 7 14" />
@@ -533,15 +533,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { ApiError, apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { ApiError, apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { XUIInboundSummary } from '../../types'
 import { formatBytes } from '../../utils/format'
 
-const loading = ref(true)
+const cachedInbounds = peekApiCache<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
+const loading = ref(!cachedInbounds)
 const loadError = ref('')
-const inbounds = ref<XUIInboundSummary[]>([])
+const inbounds = ref<XUIInboundSummary[]>(cachedInbounds?.inbounds || [])
+let unmounted = false
 const keyword = ref('')
 const saving = ref(false)
 const busyMap = reactive<Record<string, boolean>>({})
@@ -642,12 +644,19 @@ function parseCSVList(raw: string): string[] {
     .filter(Boolean)
 }
 
-async function load() {
-  loading.value = true
+async function load(force = false) {
+  if (force || inbounds.value.length === 0) {
+    loading.value = true
+  }
   loadError.value = ''
   try {
-    const res = await apiGet<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
-    inbounds.value = res.inbounds || []
+    const res = await apiGetCached<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) inbounds.value = fresh.inbounds || []
+      },
+    })
+    if (!unmounted) inbounds.value = res.inbounds || []
   } catch (err: any) {
     loadError.value = err?.message || '读取 3x-ui 入站列表失败'
     showToast(loadError.value, 'error')
@@ -885,5 +894,8 @@ async function onConfirmDelete(force: boolean) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

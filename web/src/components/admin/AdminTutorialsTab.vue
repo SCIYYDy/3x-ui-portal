@@ -161,13 +161,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Tutorial } from '../../types'
 import { platformLabel, renderSafeMarkdown } from '../../utils/format'
 
-const tutorials = ref<Tutorial[]>([])
+const cachedTutorials = peekApiCache<{ tutorials: Tutorial[] }>('/api/admin/tutorials')
+const tutorials = ref<Tutorial[]>(cachedTutorials?.tutorials || [])
+let unmounted = false
 const keyword = ref('')
 const platformFilter = ref('')
 const showModal = ref(false)
@@ -201,10 +203,15 @@ const draft = reactive({
   published: true,
 })
 
-async function load() {
+async function load(force = false) {
   try {
-    const res = await apiGet<{ tutorials: Tutorial[] }>('/api/admin/tutorials')
-    tutorials.value = res.tutorials || []
+    const res = await apiGetCached<{ tutorials: Tutorial[] }>('/api/admin/tutorials', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) tutorials.value = fresh.tutorials || []
+      },
+    })
+    if (!unmounted) tutorials.value = res.tutorials || []
   } catch (err: any) {
     showToast(err?.message || '读取教程失败', 'error')
   }
@@ -260,5 +267,8 @@ async function onDelete(t: Tutorial) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

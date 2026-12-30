@@ -157,14 +157,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiDelete, apiGet, apiPost } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGet, apiGetCached, apiPost, peekApiCache } from '../../api/client'
 import { authState, showToast } from '../../stores/auth'
 import type { InviteCode, InviteUsage, Plan } from '../../types'
 import { copyText, formatDate } from '../../utils/format'
 
-const invites = ref<InviteCode[]>([])
-const plans = ref<Plan[]>([])
+const cachedInvites = peekApiCache<{ invites: InviteCode[] }>('/api/admin/invites')
+const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
+const invites = ref<InviteCode[]>(cachedInvites?.invites || [])
+const plans = ref<Plan[]>(cachedPlans?.plans || [])
+let unmounted = false
 const keyword = ref('')
 const showCreate = ref(false)
 const creating = ref(false)
@@ -202,12 +205,27 @@ const usageModal = reactive({
   usages: [] as InviteUsage[],
 })
 
-async function load() {
+async function load(force = false) {
   try {
     const [invRes, planRes] = await Promise.all([
-      apiGet<{ invites: InviteCode[] }>('/api/admin/invites'),
-      apiGet<{ plans: Plan[] }>('/api/admin/plans'),
+      apiGetCached<{ invites: InviteCode[] }>('/api/admin/invites', {
+        force,
+        onRevalidate: (fresh) => {
+          if (!unmounted) invites.value = fresh.invites || []
+        },
+      }),
+      apiGetCached<{ plans: Plan[] }>('/api/admin/plans', {
+        force,
+        onRevalidate: (fresh) => {
+          if (unmounted) return
+          plans.value = fresh.plans || []
+          if (!createForm.plan_id && plans.value.length > 0) {
+            createForm.plan_id = plans.value[0].id
+          }
+        },
+      }),
     ])
+    if (unmounted) return
     invites.value = invRes.invites || []
     plans.value = planRes.plans || []
     if (!createForm.plan_id && plans.value.length > 0) {
@@ -287,5 +305,8 @@ async function onDelete(inv: InviteCode) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>
