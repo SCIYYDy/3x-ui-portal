@@ -14,6 +14,7 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
+	"github.com/SCIYYDy/3x-ui-portal/internal/ipguard"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
 	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
@@ -54,9 +55,12 @@ func main() {
 	pr := probe.New(st, cfg.ProbeInterval, logger)
 	tc := traffic.New(st, cfg, logger)
 	rs := rulesets.New(st, cfg.RulesetsDir, logger)
+	ig := ipguard.New(st, cfg, logger)
+	ig.SetActiveInboundPortFunc(tc.IsActiveInboundPort)
 	srv := server.New(cfg, st, authMgr, sy, pr, logger)
 	srv.SetTrafficCollector(tc)
 	srv.SetRulesetsManager(rs)
+	srv.SetIPGuardManager(ig)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -64,6 +68,7 @@ func main() {
 	go pr.Run(runCtx)
 	go tc.Run(runCtx)
 	go rs.Run(runCtx)
+	go ig.Run(runCtx)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

@@ -23,6 +23,7 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
+	"github.com/SCIYYDy/3x-ui-portal/internal/ipguard"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
 	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
@@ -44,6 +45,7 @@ type Server struct {
 	prober         *probe.Prober
 	traffic        *traffic.Collector
 	rulesets       *rulesets.Manager
+	ipGuard        *ipguard.Manager
 	logger         *slog.Logger
 	loginLimiter   *auth.RateLimiter
 	regLimiter     *auth.RateLimiter
@@ -75,6 +77,8 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 	}
 	tc := traffic.New(st, cfg, logger)
 	rs := rulesets.New(st, resolveRulesetsDir(cfg), logger)
+	ig := ipguard.New(st, cfg, logger)
+	ig.SetActiveInboundPortFunc(tc.IsActiveInboundPort)
 	s := &Server{
 		cfg:            cfg,
 		store:          st,
@@ -83,6 +87,7 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 		prober:         pr,
 		traffic:        tc,
 		rulesets:       rs,
+		ipGuard:        ig,
 		logger:         logger,
 		loginLimiter:   auth.NewRateLimiter(20, time.Minute),
 		regLimiter:     auth.NewRateLimiter(15, time.Minute),
@@ -106,6 +111,9 @@ func (s *Server) SetNowFunc(fn func() time.Time) {
 		if s.rulesets != nil {
 			s.rulesets.SetNowFunc(fn)
 		}
+		if s.ipGuard != nil {
+			s.ipGuard.SetNowFunc(fn)
+		}
 	}
 }
 
@@ -113,6 +121,9 @@ func (s *Server) SetNowFunc(fn func() time.Time) {
 func (s *Server) SetTrafficCollector(tc *traffic.Collector) {
 	if tc != nil {
 		s.traffic = tc
+		if s.ipGuard != nil {
+			s.ipGuard.SetActiveInboundPortFunc(tc.IsActiveInboundPort)
+		}
 	}
 }
 
@@ -131,6 +142,21 @@ func (s *Server) SetRulesetsManager(rm *rulesets.Manager) {
 // Rulesets returns the active self-hosted ruleset manager attached to this server.
 func (s *Server) Rulesets() *rulesets.Manager {
 	return s.rulesets
+}
+
+// SetIPGuardManager replaces the server's local IP guard manager (e.g. shared with background Run loop).
+func (s *Server) SetIPGuardManager(ig *ipguard.Manager) {
+	if ig != nil {
+		s.ipGuard = ig
+		if s.traffic != nil {
+			ig.SetActiveInboundPortFunc(s.traffic.IsActiveInboundPort)
+		}
+	}
+}
+
+// IPGuard returns the active local IP guard manager attached to this server.
+func (s *Server) IPGuard() *ipguard.Manager {
+	return s.ipGuard
 }
 
 // SetRateLimits allows tests to customize rate limit thresholds.
@@ -221,6 +247,13 @@ func (s *Server) setupRoutes() {
 			adm.Get("/traffic/summary", s.handleAdminTrafficSummary)
 			adm.Get("/traffic/non-node/top", s.handleAdminTrafficNonNodeTop)
 			adm.Post("/traffic/sample", s.handleAdminTrafficSample)
+
+			adm.Get("/ip-guard/overview", s.handleAdminIPGuardOverview)
+			adm.Post("/ip-guard/refresh", s.handleAdminIPGuardRefresh)
+			adm.Put("/ip-guard/config", s.handleAdminIPGuardUpdateConfig)
+			adm.Post("/ip-guard/bans", s.handleAdminIPGuardCreateBan)
+			adm.Post("/ip-guard/bans/{id}/unban", s.handleAdminIPGuardUnban)
+			adm.Get("/ip-guard/ips/{ip}", s.handleAdminIPGuardIPDetail)
 
 			adm.Get("/plans", s.handleAdminListPlans)
 			adm.Post("/plans", s.handleAdminCreatePlan)

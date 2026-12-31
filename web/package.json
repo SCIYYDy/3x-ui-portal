@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test:cache": "node --test tests/cache.test.ts"
+    "test:cache": "node --test tests/cache.test.ts",
+    "test:ip-guard": "node --test tests/ipGuard.test.ts"
   },
   "dependencies": {
     "dompurify": "^3.2.4",

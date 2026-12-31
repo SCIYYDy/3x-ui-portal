@@ -134,6 +134,9 @@
       <!-- 网卡流量监控与来源溯源卡片 -->
       <TrafficMonitorCard />
 
+      <!-- 本机 IP 防护紧凑卡片 -->
+      <IPGuardCard />
+
       <!-- 全宽节点探活状态表格卡片 -->
       <div class="card">
         <div class="card-header">
@@ -223,6 +226,7 @@ import { apiGetCached, apiPost, peekApiCache, setApiCacheData } from '../../api/
 import { showToast } from '../../stores/auth'
 import type { AdminNodesStatusResponse, AdminOverview, SyncReport } from '../../types'
 import { formatBytes, formatDate, formatTimeShort, probeStatusLabel } from '../../utils/format'
+import IPGuardCard from './IPGuardCard.vue'
 import TrafficMonitorCard from './TrafficMonitorCard.vue'
 
 const cachedOverview = peekApiCache<AdminOverview>('/api/admin/overview')

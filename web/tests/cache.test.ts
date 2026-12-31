@@ -179,6 +179,16 @@ test('Mutation invalidation clears dependent resources while preserving unrelate
   invalidateForMutation('/api/member/devices/7')
   assert.equal(peekApiCache('/api/member/devices'), undefined)
   assert.equal(peekApiCache('/api/admin/users'), undefined)
+
+  // Mutating IP guard invalidates IP guard overview and IP details without affecting unrelated caches
+  await seed('/api/admin/ip-guard/overview', 'ipg-v1')
+  await seed('/api/admin/ip-guard/ips/198.51.100.5', 'ipg-detail-v1')
+  const ipgInv = invalidateForMutation('/api/admin/ip-guard/bans')
+  assert.ok(ipgInv.includes('/api/admin/ip-guard/overview'))
+  assert.ok(ipgInv.includes('/api/admin/ip-guard/ips'))
+  assert.equal(peekApiCache('/api/admin/ip-guard/overview'), undefined)
+  assert.equal(peekApiCache('/api/admin/ip-guard/ips/198.51.100.5'), undefined)
+  assert.equal(peekApiCache('/api/admin/tutorials'), 'tutorials-v1')
 })
 
 test('In-flight GET started before mutation does not pollute cache with stale response', async () => {

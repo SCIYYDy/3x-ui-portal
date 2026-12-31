@@ -1,0 +1,1184 @@
+package ipguard
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/config"
+	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+)
+
+// Manager coordinates passive rejected-TCP log ingestion, consecutive 2x5m port-scan detection,
+// manual/auto ban management, and dedicated inet portal_ip_guard nftables enforcement.
+type Manager struct {
+	store  *store.Store
+	cfg    config.Config
+	logger *slog.Logger
+
+	opMu sync.Mutex
+
+	nowFunc               func() time.Time
+	enforcer              Enforcer
+	tailer                *LogTailer
+	cursorLoaded          bool
+	listeningTCPPortsFunc func() map[int]bool
+	activeInboundPortFunc func(port int) bool
+
+	// Runtime diagnostics protected by opMu.
+	logAvailable    bool
+	logError        string
+	lastScanAt      *time.Time
+	lastEventAt     *time.Time
+	totalParsed     int64
+	totalIgnored    int64
+	lastSyncAt      *time.Time
+	lastSyncError   string
+	lastKernelState KernelState
+	hasKernelState  bool
+}
+
+func New(st *store.Store, cfg config.Config, logger *slog.Logger) *Manager {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if cfg.IPGuardScanInterval < 5*time.Second {
+		cfg.IPGuardScanInterval = 30 * time.Second
+	}
+	m := &Manager{
+		store:                 st,
+		cfg:                   cfg,
+		logger:                logger,
+		nowFunc:               func() time.Time { return time.Now().UTC() },
+		enforcer:              NewDefaultEnforcer(cfg.IPGuardNftBin),
+		listeningTCPPortsFunc: readLocalListeningTCPPorts,
+		lastKernelState:       KernelState{BlockedIPs: make(map[string]bool)},
+	}
+	if strings.TrimSpace(cfg.IPGuardLogPath) != "" {
+		m.tailer = NewLogTailer(cfg.IPGuardLogPath)
+	}
+	return m
+}
+
+// SetNowFunc overrides the manager clock (primarily for deterministic offline tests).
+func (m *Manager) SetNowFunc(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	m.opMu.Lock()
+	m.nowFunc = fn
+	m.opMu.Unlock()
+}
+
+// SetEnforcer replaces the firewall rule enforcer (primarily for isolated offline test doubles).
+func (m *Manager) SetEnforcer(e Enforcer) {
+	if e == nil {
+		return
+	}
+	m.opMu.Lock()
+	m.enforcer = e
+	m.hasKernelState = false
+	m.opMu.Unlock()
+}
+
+// SetListeningTCPPortsFunc injects local listening TCP port discovery (primarily for tests).
+func (m *Manager) SetListeningTCPPortsFunc(fn func() map[int]bool) {
+	m.opMu.Lock()
+	m.listeningTCPPortsFunc = fn
+	m.opMu.Unlock()
+}
+
+// SetActiveInboundPortFunc wires 3x-ui active inbound port checks (e.g. from traffic.Collector).
+func (m *Manager) SetActiveInboundPortFunc(fn func(port int) bool) {
+	m.opMu.Lock()
+	m.activeInboundPortFunc = fn
+	m.opMu.Unlock()
+}
+
+func (m *Manager) nowLocked() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Init prepares the log cursor (restoring persisted cursor or skipping existing historical log content)
+// and runs an initial expiry + kernel reconciliation pass. Safe to call repeatedly.
+func (m *Manager) Init(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.ensureCursorLocked(ctx)
+	return m.reconcileLocked(ctx)
+}
+
+// Run starts the background passive log scan and ban expiry/reconcile loop.
+// Degradation or missing privileges never block Portal startup.
+func (m *Manager) Run(ctx context.Context) {
+	if err := m.Init(ctx); err != nil && ctx.Err() == nil {
+		m.logger.Warn("ip-guard initial reconcile completed with warning", "error", err)
+	}
+
+	interval := m.cfg.IPGuardScanInterval
+	if interval < 5*time.Second {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := m.Tick(ctx); err != nil && ctx.Err() == nil {
+				m.logger.Warn("ip-guard periodic tick finished with warning", "error", err)
+			}
+		}
+	}
+}
+
+// Tick runs one full scan + detection + expiry + kernel reconcile + 7-day retention prune cycle.
+func (m *Manager) Tick(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.tickLocked(ctx)
+}
+
+// Refresh forces an immediate passive log scan, expiry sweep, and kernel verification, returning the fresh overview.
+func (m *Manager) Refresh(ctx context.Context) (OverviewResponse, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	_ = m.tickLocked(ctx)
+	return m.buildOverviewLocked(ctx)
+}
+
+// Overview expires any past-due bans, verifies live kernel state, and returns the compact Admin Overview payload.
+func (m *Manager) Overview(ctx context.Context) (OverviewResponse, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.ensureCursorLocked(ctx)
+	m.probeLogSourceLocked()
+	_ = m.expireAndReconcileLocked(ctx, false)
+	return m.buildOverviewLocked(ctx)
+}
+
+// SetAutoBanEnabled toggles the auto-ban switch.
+// Enabling auto-ban is rejected if log source or nftables enforcement is unavailable or misconfigured.
+func (m *Manager) SetAutoBanEnabled(ctx context.Context, enabled bool) (OverviewResponse, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if m.store == nil {
+		return OverviewResponse{}, fmt.Errorf("%w: 存储未初始化", ErrUnavailable)
+	}
+
+	m.ensureCursorLocked(ctx)
+	m.probeLogSourceLocked()
+
+	now := m.nowLocked()
+	if enabled {
+		if !m.logAvailable {
+			reason := m.logError
+			if reason == "" {
+				reason = "未配置或无法读取防火墙拒绝日志"
+			}
+			return OverviewResponse{}, fmt.Errorf("%w: 无法开启自动封禁（%s）", ErrUnavailable, reason)
+		}
+		enfStatus := m.evaluateEnforcerReadinessLocked(ctx)
+		if !enfStatus.Available {
+			if enfStatus.ConfigConflict {
+				return OverviewResponse{}, fmt.Errorf("%w: %s", ErrConfigConflict, enfStatus.Error)
+			}
+			return OverviewResponse{}, fmt.Errorf("%w: 无法开启自动封禁（%s）", ErrUnavailable, enfStatus.Error)
+		}
+
+		t := now
+		if err := m.store.SaveIPGuardConfig(ctx, store.IPGuardConfig{
+			AutoBanEnabled:   true,
+			AutoBanEnabledAt: &t,
+		}); err != nil {
+			return OverviewResponse{}, err
+		}
+	} else {
+		existing, _ := m.store.GetIPGuardConfig(ctx)
+		existing.AutoBanEnabled = false
+		if err := m.store.SaveIPGuardConfig(ctx, existing); err != nil {
+			return OverviewResponse{}, err
+		}
+	}
+
+	_ = m.expireAndReconcileLocked(ctx, false)
+	return m.buildOverviewLocked(ctx)
+}
+
+// ManualBan validates input, applies the ban to table inet portal_ip_guard FIRST,
+// then persists the ban record to SQLite. If kernel apply fails, no fake active DB record is committed.
+func (m *Manager) ManualBan(ctx context.Context, ipRaw, durationKey, reasonRaw, operator string) (BanDTO, OverviewResponse, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if m.store == nil {
+		return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: 存储未初始化", ErrUnavailable)
+	}
+
+	addr, err := NormalizeExternalIP(ipRaw)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	dur, permanent, err := ParseBanDuration(durationKey)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	reason, err := ValidateReason(reasonRaw)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	op := strings.TrimSpace(operator)
+	if op == "" {
+		op = "admin"
+	}
+
+	enfStatus := m.evaluateEnforcerReadinessLocked(ctx)
+	if !enfStatus.Available {
+		if enfStatus.ConfigConflict {
+			return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: %s", ErrConfigConflict, enfStatus.Error)
+		}
+		return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: %s", ErrUnavailable, enfStatus.Error)
+	}
+
+	now := m.nowLocked()
+	_, _ = m.store.ExpireIPGuardBans(ctx, now)
+
+	activeBans, err := m.store.ListIPGuardActiveBans(ctx)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+
+	var expiresAt *time.Time
+	if !permanent {
+		t := now.Add(dur)
+		expiresAt = &t
+	}
+
+	ipStr := addr.String()
+	desired := make([]DesiredBan, 0, len(activeBans)+1)
+	for _, b := range activeBans {
+		if b.IP == ipStr {
+			continue // superseded by the new manual ban
+		}
+		if parsed, pErr := NormalizeExternalIP(b.IP); pErr == nil {
+			desired = append(desired, DesiredBan{IP: parsed, ExpiresAt: b.ExpiresAt})
+		}
+	}
+	desired = append(desired, DesiredBan{IP: addr, ExpiresAt: expiresAt})
+
+	// Apply to kernel BEFORE committing DB state so failures never misreport success.
+	if err := m.enforcer.Sync(ctx, enfStatus.TargetPorts, desired, now); err != nil {
+		m.lastSyncError = err.Error()
+		m.refreshKernelStateLocked(ctx)
+		return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: %v", ErrKernelSync, err)
+	}
+	syncTS := now
+	m.lastSyncAt = &syncTS
+	m.lastSyncError = ""
+	m.refreshKernelStateLocked(ctx)
+
+	created, err := m.store.CreateIPGuardBan(ctx, store.IPGuardBanRow{
+		IP:          ipStr,
+		Source:      store.IPGuardBanSourceManual,
+		Status:      store.IPGuardBanStatusActive,
+		DurationKey: strings.ToLower(strings.TrimSpace(durationKey)),
+		Reason:      reason,
+		CreatedBy:   op,
+		CreatedAt:   now,
+		ExpiresAt:   expiresAt,
+	}, true, 0)
+	if err != nil {
+		// Roll back kernel state on unexpected DB failure to keep kernel & DB consistent.
+		rollbackDesired := desired[:len(desired)-1]
+		for _, b := range activeBans {
+			if b.IP == ipStr {
+				if parsed, pErr := NormalizeExternalIP(b.IP); pErr == nil {
+					rollbackDesired = append(rollbackDesired, DesiredBan{IP: parsed, ExpiresAt: b.ExpiresAt})
+				}
+			}
+		}
+		_ = m.enforcer.Sync(ctx, enfStatus.TargetPorts, rollbackDesired, now)
+		m.refreshKernelStateLocked(ctx)
+		return BanDTO{}, OverviewResponse{}, err
+	}
+
+	ov, err := m.buildOverviewLocked(ctx)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	banDTO := m.toBanDTO(created, now)
+	return banDTO, ov, nil
+}
+
+// ManualUnban removes an active ban from table inet portal_ip_guard first, then marks it unbanned
+// in SQLite and advances the IP's evidence_cutoff_at so old anomaly windows cannot immediately re-ban it.
+func (m *Manager) ManualUnban(ctx context.Context, banID int64, operator string) (BanDTO, OverviewResponse, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if m.store == nil {
+		return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: 存储未初始化", ErrUnavailable)
+	}
+
+	existing, err := m.store.GetIPGuardBanByID(ctx, banID)
+	if errors.Is(err, store.ErrNotFound) {
+		return BanDTO{}, OverviewResponse{}, ErrNotFound
+	}
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	if existing.Status != store.IPGuardBanStatusActive {
+		return BanDTO{}, OverviewResponse{}, ErrBanNotActive
+	}
+
+	enfStatus := m.evaluateEnforcerReadinessLocked(ctx)
+	if !enfStatus.Available {
+		if enfStatus.ConfigConflict {
+			return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: %s", ErrConfigConflict, enfStatus.Error)
+		}
+		return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: %s", ErrUnavailable, enfStatus.Error)
+	}
+
+	now := m.nowLocked()
+	_, _ = m.store.ExpireIPGuardBans(ctx, now)
+
+	// Re-check status in case it just expired.
+	existing, err = m.store.GetIPGuardBanByID(ctx, banID)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	if existing.Status != store.IPGuardBanStatusActive {
+		return BanDTO{}, OverviewResponse{}, ErrBanNotActive
+	}
+
+	activeBans, err := m.store.ListIPGuardActiveBans(ctx)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	remaining := make([]DesiredBan, 0, len(activeBans))
+	for _, b := range activeBans {
+		if b.ID == banID || b.IP == existing.IP {
+			continue
+		}
+		if parsed, pErr := NormalizeExternalIP(b.IP); pErr == nil {
+			remaining = append(remaining, DesiredBan{IP: parsed, ExpiresAt: b.ExpiresAt})
+		}
+	}
+
+	// Remove from kernel FIRST; if kernel update fails, do NOT falsely report unban success.
+	if err := m.enforcer.Sync(ctx, enfStatus.TargetPorts, remaining, now); err != nil {
+		m.lastSyncError = err.Error()
+		m.refreshKernelStateLocked(ctx)
+		return BanDTO{}, OverviewResponse{}, fmt.Errorf("%w: %v", ErrKernelSync, err)
+	}
+	syncTS := now
+	m.lastSyncAt = &syncTS
+	m.lastSyncError = ""
+	m.refreshKernelStateLocked(ctx)
+
+	op := strings.TrimSpace(operator)
+	if op == "" {
+		op = "admin"
+	}
+	updated, err := m.store.MarkIPGuardBanUnbanned(ctx, banID, op, now)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+
+	ov, err := m.buildOverviewLocked(ctx)
+	if err != nil {
+		return BanDTO{}, OverviewResponse{}, err
+	}
+	return m.toBanDTO(updated, now), ov, nil
+}
+
+// GetIPDetail returns per-port hit counts, first/last seen times, active/historical bans, and counts for one IP.
+func (m *Manager) GetIPDetail(ctx context.Context, ipRaw string) (IPDetailResponse, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if m.store == nil {
+		return IPDetailResponse{}, fmt.Errorf("%w: 存储未初始化", ErrUnavailable)
+	}
+	addr, err := NormalizeExternalIP(ipRaw)
+	if err != nil {
+		return IPDetailResponse{}, err
+	}
+
+	now := m.nowLocked()
+	_ = m.expireAndReconcileLocked(ctx, false)
+
+	data, err := m.store.GetIPGuardIPDetail(ctx, addr.String())
+	if err != nil {
+		return IPDetailResponse{}, err
+	}
+
+	resp := IPDetailResponse{
+		IP:               addr.String(),
+		Anomaly:          data.Anomaly,
+		Ports:            data.Ports,
+		BanHistory:       make([]BanDTO, 0, len(data.Bans)),
+		EvidenceCutoffAt: data.EvidenceCutoffAt,
+		ServerTime:       now,
+	}
+	if resp.Ports == nil {
+		resp.Ports = []store.IPGuardAnomalyPort{}
+	}
+
+	for _, b := range data.Bans {
+		dto := m.toBanDTO(b, now)
+		resp.BanHistory = append(resp.BanHistory, dto)
+		resp.BanStats.TotalCount++
+		switch b.Source {
+		case store.IPGuardBanSourceAuto:
+			resp.BanStats.AutoCount++
+		case store.IPGuardBanSourceManual:
+			resp.BanStats.ManualCount++
+		}
+		if b.Status == store.IPGuardBanStatusActive && resp.ActiveBan == nil {
+			cp := dto
+			resp.ActiveBan = &cp
+		}
+	}
+	return resp, nil
+}
+
+func (m *Manager) ensureCursorLocked(ctx context.Context) {
+	if m.tailer == nil || m.cursorLoaded {
+		return
+	}
+	m.cursorLoaded = true
+	if m.store != nil {
+		if cur, ok, err := m.store.GetIPGuardLogCursor(ctx); err == nil && ok && m.tailer.RestoreCursor(cur) {
+			if cur.LastEventTS != nil {
+				t := cur.LastEventTS.UTC()
+				m.lastEventAt = &t
+			}
+			m.probeLogSourceLocked()
+			return
+		}
+	}
+
+	// Cold start: seek to current EOF so historical log files never trigger new anomalies or bans.
+	if err := m.tailer.SkipExisting(); err != nil {
+		m.logAvailable = false
+		m.logError = classifyLogFileError(m.tailer.Path(), err)
+		return
+	}
+	m.logAvailable = true
+	m.logError = ""
+	if m.store != nil {
+		_ = m.store.SaveIPGuardLogCursor(ctx, m.tailer.SnapshotCursor(m.lastEventAt, m.nowLocked()))
+	}
+}
+
+func (m *Manager) probeLogSourceLocked() {
+	if m.tailer == nil {
+		m.logAvailable = false
+		m.logError = "未配置防火墙拒绝日志路径（PORTAL_IP_GUARD_LOG_PATH）"
+		return
+	}
+	f, err := os.Open(m.tailer.Path())
+	if err != nil {
+		m.logAvailable = false
+		m.logError = classifyLogFileError(m.tailer.Path(), err)
+		return
+	}
+	_ = f.Close()
+	m.logAvailable = true
+	m.logError = ""
+}
+
+func classifyLogFileError(path string, err error) string {
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Sprintf("防火墙日志文件不存在：%s", path)
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Sprintf("无权读取防火墙日志文件：%s（请为非 root 用户 portal 授予只读权限）", path)
+	}
+	return fmt.Sprintf("无法读取防火墙日志文件 %s：%v", path, err)
+}
+
+func (m *Manager) tickLocked(ctx context.Context) error {
+	if m.store == nil {
+		return nil
+	}
+	m.ensureCursorLocked(ctx)
+	now := m.nowLocked()
+
+	// 1. Passively scan newly appended rejected inbound TCP firewall log lines.
+	var touched []store.IPGuardTouchedWindow
+	if m.tailer != nil {
+		lines, _, readErr := m.tailer.ReadNewLines()
+		scanTS := now
+		m.lastScanAt = &scanTS
+		if readErr != nil {
+			m.logAvailable = false
+			m.logError = classifyLogFileError(m.tailer.Path(), readErr)
+		} else {
+			m.logAvailable = true
+			m.logError = ""
+
+			excludedPorts := m.buildExcludedPortSetLocked(ctx)
+			retentionCutoff := now.Add(-AnomalyRetention)
+			events := make([]store.IPGuardEventInput, 0, len(lines))
+
+			for _, line := range lines {
+				ev, ok := ParseFirewallRejectLine(line, now)
+				if !ok {
+					m.totalIgnored++
+					continue
+				}
+				if excludedPorts[ev.DstPort] {
+					m.totalIgnored++
+					continue
+				}
+				if m.activeInboundPortFunc != nil && m.activeInboundPortFunc(ev.DstPort) {
+					m.totalIgnored++
+					continue
+				}
+				// Ignore entries older than the 7-day retention horizon or unreasonably far in the future.
+				if ev.Timestamp.Before(retentionCutoff) || ev.Timestamp.After(now.Add(10*time.Minute)) {
+					m.totalIgnored++
+					continue
+				}
+
+				m.totalParsed++
+				if m.lastEventAt == nil || ev.Timestamp.After(*m.lastEventAt) {
+					t := ev.Timestamp
+					m.lastEventAt = &t
+				}
+
+				events = append(events, store.IPGuardEventInput{
+					IP:          ev.SourceIP,
+					DstPort:     ev.DstPort,
+					EventTime:   ev.Timestamp,
+					WindowStart: ev.Timestamp.Truncate(WindowDuration).Unix(),
+				})
+			}
+
+			if len(events) > 0 {
+				var recErr error
+				touched, recErr = m.store.RecordIPGuardEvents(ctx, events, MinDistinctPorts, now)
+				if recErr != nil {
+					return recErr
+				}
+			}
+
+			_ = m.store.SaveIPGuardLogCursor(ctx, m.tailer.SnapshotCursor(m.lastEventAt, now))
+		}
+	} else {
+		m.logAvailable = false
+		m.logError = "未配置防火墙拒绝日志路径（PORTAL_IP_GUARD_LOG_PATH）"
+	}
+
+	// 2. Expire past-due bans before evaluating new auto-bans.
+	expired, _ := m.store.ExpireIPGuardBans(ctx, now)
+	needSync := len(expired) > 0
+
+	// 3. Evaluate consecutive 2x5-minute auto-ban triggers for touched IPs (only when auto-ban is enabled).
+	if len(touched) > 0 {
+		if triggered := m.evaluateAutoBansLocked(ctx, touched, now); triggered {
+			needSync = false // already synced atomically when each auto-ban was applied
+		}
+	}
+
+	// 4. Prune anomaly records older than 7 days (ban history is kept).
+	_, _ = m.store.PruneIPGuardAnomalies(ctx, now.Add(-AnomalyRetention))
+
+	// 5. Reconcile kernel nftables state (expiry removals, startup restore, or external drift recovery).
+	return m.expireAndReconcileLocked(ctx, needSync)
+}
+
+func (m *Manager) evaluateAutoBansLocked(ctx context.Context, touched []store.IPGuardTouchedWindow, now time.Time) bool {
+	guardCfg, err := m.store.GetIPGuardConfig(ctx)
+	if err != nil || !guardCfg.AutoBanEnabled {
+		return false
+	}
+
+	enfStatus := m.evaluateEnforcerReadinessLocked(ctx)
+	if !enfStatus.Available {
+		return false
+	}
+
+	currentWinStart := now.Truncate(WindowDuration).Unix()
+	prevWinStart := currentWinStart - WindowSeconds
+	anyTriggered := false
+
+	for _, tw := range touched {
+		// Prevent historical/replayed logs from triggering new auto-bans:
+		// W2 must be either the current 5-minute window or the immediately preceding 5-minute window.
+		if tw.WindowStart != currentWinStart && tw.WindowStart != prevWinStart {
+			continue
+		}
+		// Require fresh evidence arriving at or after auto-ban was turned on.
+		if guardCfg.AutoBanEnabledAt != nil && tw.LatestEvent.Before(*guardCfg.AutoBanEnabledAt) {
+			continue
+		}
+
+		// Skip if this IP is already actively banned.
+		if _, hasActive, err := m.store.GetIPGuardActiveBanByIP(ctx, tw.IP); err != nil || hasActive {
+			continue
+		}
+
+		meta, err := m.store.GetIPGuardIPMeta(ctx, tw.IP)
+		if err != nil {
+			continue
+		}
+		if tw.WindowStart <= meta.LastAutoBanWindowStart {
+			continue
+		}
+
+		w2Start := tw.WindowStart
+		w1Start := w2Start - WindowSeconds
+
+		w1Count, _, err := m.store.CountIPGuardWindowPortsAfter(ctx, tw.IP, w1Start, meta.EvidenceCutoffAt)
+		if err != nil || w1Count < MinDistinctPorts {
+			continue
+		}
+		w2Count, w2Latest, err := m.store.CountIPGuardWindowPortsAfter(ctx, tw.IP, w2Start, meta.EvidenceCutoffAt)
+		if err != nil || w2Count < MinDistinctPorts {
+			continue
+		}
+		if guardCfg.AutoBanEnabledAt != nil && !w2Latest.IsZero() && w2Latest.Before(*guardCfg.AutoBanEnabledAt) {
+			continue
+		}
+
+		addr, err := NormalizeExternalIP(tw.IP)
+		if err != nil {
+			continue
+		}
+
+		// Apply to kernel FIRST before recording active ban in DB.
+		activeBans, err := m.store.ListIPGuardActiveBans(ctx)
+		if err != nil {
+			continue
+		}
+		expiresAt := now.Add(AutoBanDuration)
+		desired := make([]DesiredBan, 0, len(activeBans)+1)
+		for _, b := range activeBans {
+			if parsed, pErr := NormalizeExternalIP(b.IP); pErr == nil {
+				desired = append(desired, DesiredBan{IP: parsed, ExpiresAt: b.ExpiresAt})
+			}
+		}
+		desired = append(desired, DesiredBan{IP: addr, ExpiresAt: &expiresAt})
+
+		if err := m.enforcer.Sync(ctx, enfStatus.TargetPorts, desired, now); err != nil {
+			m.lastSyncError = err.Error()
+			m.refreshKernelStateLocked(ctx)
+			m.logger.Warn("ip-guard auto-ban kernel sync failed", "ip", tw.IP, "error", err)
+			continue
+		}
+		syncTS := now
+		m.lastSyncAt = &syncTS
+		m.lastSyncError = ""
+		m.refreshKernelStateLocked(ctx)
+
+		w1S := time.Unix(w1Start, 0).UTC()
+		w1E := time.Unix(w1Start+WindowSeconds, 0).UTC()
+		w2S := time.Unix(w2Start, 0).UTC()
+		w2E := time.Unix(w2Start+WindowSeconds, 0).UTC()
+		reason := fmt.Sprintf(
+			"连续两个 5 分钟窗口探测关闭端口：窗口 1 命中 %d 个关闭端口，窗口 2 命中 %d 个关闭端口",
+			w1Count, w2Count,
+		)
+
+		if _, err := m.store.CreateIPGuardBan(ctx, store.IPGuardBanRow{
+			IP:                  tw.IP,
+			Source:              store.IPGuardBanSourceAuto,
+			Status:              store.IPGuardBanStatusActive,
+			DurationKey:         Duration1H,
+			Reason:              reason,
+			CreatedBy:           "system",
+			CreatedAt:           now,
+			ExpiresAt:           &expiresAt,
+			TriggerWindow1Start: &w1S,
+			TriggerWindow1End:   &w1E,
+			TriggerWindow1Ports: w1Count,
+			TriggerWindow2Start: &w2S,
+			TriggerWindow2End:   &w2E,
+			TriggerWindow2Ports: w2Count,
+		}, false, w2Start); err != nil {
+			m.logger.Error("ip-guard persist auto-ban failed", "ip", tw.IP, "error", err)
+			// Roll back kernel addition so DB and kernel never diverge.
+			_ = m.enforcer.Sync(ctx, enfStatus.TargetPorts, desired[:len(desired)-1], now)
+			m.refreshKernelStateLocked(ctx)
+			continue
+		}
+		anyTriggered = true
+	}
+
+	return anyTriggered
+}
+
+func (m *Manager) reconcileLocked(ctx context.Context) error {
+	return m.expireAndReconcileLocked(ctx, true)
+}
+
+func (m *Manager) expireAndReconcileLocked(ctx context.Context, forceSync bool) error {
+	if m.store == nil {
+		return nil
+	}
+	now := m.nowLocked()
+	expired, err := m.store.ExpireIPGuardBans(ctx, now)
+	if err != nil {
+		return err
+	}
+	if len(expired) > 0 {
+		forceSync = true
+	}
+
+	enfStatus := m.evaluateEnforcerReadinessLocked(ctx)
+	if !enfStatus.Available {
+		return nil
+	}
+
+	activeBans, err := m.store.ListIPGuardActiveBans(ctx)
+	if err != nil {
+		return err
+	}
+
+	m.refreshKernelStateLocked(ctx)
+	inSync := m.isKernelInSyncLocked(activeBans, enfStatus.TargetPorts)
+	if !forceSync && inSync {
+		return nil
+	}
+
+	desired := make([]DesiredBan, 0, len(activeBans))
+	for _, b := range activeBans {
+		if parsed, pErr := NormalizeExternalIP(b.IP); pErr == nil {
+			desired = append(desired, DesiredBan{IP: parsed, ExpiresAt: b.ExpiresAt})
+		}
+	}
+
+	if err := m.enforcer.Sync(ctx, enfStatus.TargetPorts, desired, now); err != nil {
+		m.lastSyncError = err.Error()
+		m.refreshKernelStateLocked(ctx)
+		return err
+	}
+	syncTS := now
+	m.lastSyncAt = &syncTS
+	m.lastSyncError = ""
+	m.refreshKernelStateLocked(ctx)
+	return nil
+}
+
+func (m *Manager) refreshKernelStateLocked(ctx context.Context) {
+	if m.enforcer == nil {
+		m.hasKernelState = false
+		m.lastKernelState = KernelState{BlockedIPs: make(map[string]bool)}
+		return
+	}
+	st, err := m.enforcer.ReadState(ctx)
+	if err != nil {
+		m.hasKernelState = false
+		m.lastKernelState = KernelState{BlockedIPs: make(map[string]bool)}
+		return
+	}
+	if st.BlockedIPs == nil {
+		st.BlockedIPs = make(map[string]bool)
+	}
+	m.lastKernelState = st
+	m.hasKernelState = true
+}
+
+func (m *Manager) isKernelInSyncLocked(activeBans []store.IPGuardBanRow, targetPorts []int) bool {
+	if !m.hasKernelState {
+		return false
+	}
+	if len(activeBans) == 0 {
+		return !m.lastKernelState.TablePresent || len(m.lastKernelState.BlockedIPs) == 0
+	}
+	if !m.lastKernelState.TablePresent {
+		return false
+	}
+	if len(m.lastKernelState.BlockedIPs) != len(activeBans) {
+		return false
+	}
+	for _, b := range activeBans {
+		if !m.lastKernelState.BlockedIPs[b.IP] {
+			return false
+		}
+	}
+	if len(m.lastKernelState.TargetPorts) > 0 && !intSlicesEqual(m.lastKernelState.TargetPorts, targetPorts) {
+		return false
+	}
+	return true
+}
+
+type protectedPortInfo struct {
+	ports   []int
+	reasons map[int]string
+}
+
+func (m *Manager) computeProtectedPortsLocked(ctx context.Context) protectedPortInfo {
+	reasons := make(map[int]string)
+	add := func(port int, label string) {
+		if port < 1 || port > 65535 {
+			return
+		}
+		if prev, ok := reasons[port]; ok {
+			if !strings.Contains(prev, label) {
+				reasons[port] = prev + " / " + label
+			}
+			return
+		}
+		reasons[port] = label
+	}
+
+	// Always protect SSH (22 + custom) and Cloudflare origin 443.
+	add(22, "SSH")
+	for _, p := range m.cfg.IPGuardSSHPorts {
+		add(p, "SSH")
+	}
+	add(443, "CF 回源 443")
+
+	// Protect Portal HTTP listen port.
+	if p := parsePortFromListenAddr(m.cfg.ListenAddr); p > 0 {
+		add(p, "门户监听端口")
+	}
+
+	// Protect 3x-ui panel management port (from env and/or stored settings).
+	if p := parsePortFromURL(m.cfg.XUIBaseURL); p > 0 {
+		add(p, "3x-ui 面板端口")
+	}
+	if m.store != nil {
+		if settings, err := m.store.GetSiteSettings(ctx); err == nil {
+			if p := parsePortFromURL(settings.XUI.BaseURL); p > 0 {
+				add(p, "3x-ui 面板端口")
+			}
+		}
+	}
+
+	// Protect any additional operator-declared protected ports.
+	for _, p := range m.cfg.IPGuardProtectedPorts {
+		add(p, "受保护入口")
+	}
+
+	ports := make([]int, 0, len(reasons))
+	for p := range reasons {
+		ports = append(ports, p)
+	}
+	sort.Ints(ports)
+	return protectedPortInfo{ports: ports, reasons: reasons}
+}
+
+func (m *Manager) buildExcludedPortSetLocked(ctx context.Context) map[int]bool {
+	excluded := make(map[int]bool)
+	prot := m.computeProtectedPortsLocked(ctx)
+	for _, p := range prot.ports {
+		excluded[p] = true
+	}
+	// Configured target direct business TCP ports (e.g. 8443) are normal listening business ports,
+	// so traffic to them must NEVER be counted as closed-port scanning.
+	for _, p := range m.cfg.IPGuardTargetPorts {
+		if p >= 1 && p <= 65535 {
+			excluded[p] = true
+		}
+	}
+	// Live host listening TCP ports (e.g. /proc/net/tcp{,6}).
+	if m.listeningTCPPortsFunc != nil {
+		for p, ok := range m.listeningTCPPortsFunc() {
+			if ok && p >= 1 && p <= 65535 {
+				excluded[p] = true
+			}
+		}
+	}
+	return excluded
+}
+
+func (m *Manager) evaluateEnforcerReadinessLocked(ctx context.Context) EnforcerStatusDTO {
+	prot := m.computeProtectedPortsLocked(ctx)
+	backend := "none"
+	if m.enforcer != nil {
+		backend = m.enforcer.Name()
+	}
+
+	status := EnforcerStatusDTO{
+		Backend:        backend,
+		TableName:      TableFamily + " " + TableName,
+		TargetPorts:    append([]int(nil), m.cfg.IPGuardTargetPorts...),
+		ProtectedPorts: prot.ports,
+		LastSyncAt:     m.lastSyncAt,
+		LastSyncError:  m.lastSyncError,
+	}
+	if status.TargetPorts == nil {
+		status.TargetPorts = []int{}
+	}
+
+	if len(m.cfg.IPGuardInvalidTargetPorts) > 0 {
+		status.ConfigConflict = true
+		status.ConflictDetails = append(status.ConflictDetails, "无效端口配置："+strings.Join(m.cfg.IPGuardInvalidTargetPorts, ", "))
+		status.Error = fmt.Sprintf("目标业务端口配置无效（%s），已禁止写入 nftables", strings.Join(m.cfg.IPGuardInvalidTargetPorts, ", "))
+		return status
+	}
+
+	if len(status.TargetPorts) == 0 {
+		status.Error = "未配置直连业务 TCP 目标端口（PORTAL_IP_GUARD_TARGET_PORTS），已禁止写入 nftables"
+		return status
+	}
+
+	for _, tp := range status.TargetPorts {
+		if reason, conflict := prot.reasons[tp]; conflict {
+			status.ConfigConflict = true
+			status.ConflictPorts = append(status.ConflictPorts, tp)
+			status.ConflictDetails = append(status.ConflictDetails, fmt.Sprintf("%d（%s）", tp, reason))
+		}
+	}
+	if status.ConfigConflict {
+		status.Error = fmt.Sprintf("目标业务端口与受保护入口冲突：%s，已禁止写入 nftables", strings.Join(status.ConflictDetails, "、"))
+		return status
+	}
+
+	if m.enforcer == nil {
+		status.Error = "防火墙执行器未初始化"
+		return status
+	}
+	if err := m.enforcer.Probe(ctx); err != nil {
+		status.Error = err.Error()
+		return status
+	}
+
+	status.Available = true
+	return status
+}
+
+func (m *Manager) buildOverviewLocked(ctx context.Context) (OverviewResponse, error) {
+	now := m.nowLocked()
+	guardCfg, err := m.store.GetIPGuardConfig(ctx)
+	if err != nil {
+		return OverviewResponse{}, err
+	}
+
+	enfStatus := m.evaluateEnforcerReadinessLocked(ctx)
+	if enfStatus.Available {
+		m.refreshKernelStateLocked(ctx)
+	}
+
+	anomalies, err := m.store.ListIPGuardAnomalies(ctx, DefaultMaxListEntries)
+	if err != nil {
+		return OverviewResponse{}, err
+	}
+	bans, err := m.store.ListIPGuardBans(ctx, DefaultMaxListEntries)
+	if err != nil {
+		return OverviewResponse{}, err
+	}
+	activeBans, err := m.store.ListIPGuardActiveBans(ctx)
+	if err != nil {
+		return OverviewResponse{}, err
+	}
+
+	enfStatus.DBActiveCount = len(activeBans)
+	enfStatus.KernelTablePresent = m.hasKernelState && m.lastKernelState.TablePresent
+	enfStatus.KernelActiveCount = len(m.lastKernelState.BlockedIPs)
+	if enfStatus.Available {
+		enfStatus.InSync = m.isKernelInSyncLocked(activeBans, enfStatus.TargetPorts)
+	}
+
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.Add(24 * time.Hour)
+
+	todaySuspicious, err := m.store.CountIPGuardTodaySuspiciousIPs(ctx, dayStart.Unix(), dayEnd.Unix(), MinDistinctPorts)
+	if err != nil {
+		return OverviewResponse{}, err
+	}
+	todayAutoBans, err := m.store.CountIPGuardTodayAutoBans(ctx, dayStart, dayEnd)
+	if err != nil {
+		return OverviewResponse{}, err
+	}
+
+	activeByIP := make(map[string]store.IPGuardBanRow, len(activeBans))
+	for _, b := range activeBans {
+		activeByIP[b.IP] = b
+	}
+	banCountByIP := make(map[string]int, len(bans))
+	historyCount := 0
+	banDTOs := make([]BanDTO, 0, len(bans))
+	for _, b := range bans {
+		banCountByIP[b.IP]++
+		if b.Status != store.IPGuardBanStatusActive {
+			historyCount++
+		}
+		banDTOs = append(banDTOs, m.toBanDTO(b, now))
+	}
+
+	anomalyDTOs := make([]AnomalyDTO, 0, len(anomalies))
+	for _, a := range anomalies {
+		st := "observed"
+		var activeBanID int64
+		var activeBanSource string
+		if ab, ok := activeByIP[a.IP]; ok {
+			st = "banned"
+			activeBanID = ab.ID
+			activeBanSource = ab.Source
+		} else if a.Suspicious {
+			st = "suspicious"
+		}
+		topPorts := a.TopPorts
+		if topPorts == nil {
+			topPorts = []store.IPGuardAnomalyPort{}
+		}
+		anomalyDTOs = append(anomalyDTOs, AnomalyDTO{
+			IP:                a.IP,
+			Status:            st,
+			FirstSeenAt:       a.FirstSeenAt,
+			LastSeenAt:        a.LastSeenAt,
+			HitCount:          a.HitCount,
+			DistinctPortCount: a.DistinctPortCount,
+			Suspicious:        a.Suspicious,
+			LastSuspiciousAt:  a.LastSuspiciousAt,
+			TopPorts:          topPorts,
+			ActiveBanID:       activeBanID,
+			ActiveBanSource:   activeBanSource,
+			BanCount:          banCountByIP[a.IP],
+		})
+	}
+
+	excludedSet := m.buildExcludedPortSetLocked(ctx)
+	excludedPorts := make([]int, 0, len(excludedSet))
+	for p := range excludedSet {
+		excludedPorts = append(excludedPorts, p)
+	}
+	sort.Ints(excludedPorts)
+
+	logStatus := LogSourceStatusDTO{
+		Configured:   m.tailer != nil,
+		Available:    m.logAvailable,
+		Error:        m.logError,
+		LastScanAt:   m.lastScanAt,
+		LastEventAt:  m.lastEventAt,
+		TotalParsed:  m.totalParsed,
+		TotalIgnored: m.totalIgnored,
+	}
+	if m.tailer != nil {
+		logStatus.Path = m.tailer.Path()
+	}
+
+	return OverviewResponse{
+		Summary: SummaryDTO{
+			TodaySuspiciousCount: todaySuspicious,
+			ActiveBanCount:       len(activeBans),
+			TodayAutoBanCount:    todayAutoBans,
+			AnomalyCount:         len(anomalyDTOs),
+			HistoryBanCount:      historyCount,
+		},
+		Config: ConfigDTO{
+			AutoBanEnabled:         guardCfg.AutoBanEnabled,
+			AutoBanEnabledAt:       guardCfg.AutoBanEnabledAt,
+			AutoBanEffective:       guardCfg.AutoBanEnabled && logStatus.Available && enfStatus.Available,
+			WindowSeconds:          WindowSeconds,
+			MinDistinctPorts:       MinDistinctPorts,
+			ConsecutiveWindows:     ConsecutiveWindows,
+			AutoBanDurationSeconds: int(AutoBanDuration.Seconds()),
+			AnomalyRetentionDays:   AnomalyRetentionDays,
+		},
+		Status: StatusDTO{
+			LogSource:     logStatus,
+			Enforcer:      enfStatus,
+			ExcludedPorts: excludedPorts,
+		},
+		Anomalies:  anomalyDTOs,
+		Bans:       banDTOs,
+		ServerTime: now,
+	}, nil
+}
+
+func (m *Manager) toBanDTO(b store.IPGuardBanRow, now time.Time) BanDTO {
+	dto := BanDTO{
+		ID:                  b.ID,
+		IP:                  b.IP,
+		Source:              b.Source,
+		Status:              b.Status,
+		DurationKey:         b.DurationKey,
+		Reason:              b.Reason,
+		CreatedBy:           b.CreatedBy,
+		CreatedAt:           b.CreatedAt,
+		ExpiresAt:           b.ExpiresAt,
+		EndedAt:             b.EndedAt,
+		UnbannedBy:          b.UnbannedBy,
+		UnbannedAt:          b.UnbannedAt,
+		TriggerWindow1Start: b.TriggerWindow1Start,
+		TriggerWindow1End:   b.TriggerWindow1End,
+		TriggerWindow1Ports: b.TriggerWindow1Ports,
+		TriggerWindow2Start: b.TriggerWindow2Start,
+		TriggerWindow2End:   b.TriggerWindow2End,
+		TriggerWindow2Ports: b.TriggerWindow2Ports,
+	}
+	if b.Status == store.IPGuardBanStatusActive {
+		if b.ExpiresAt != nil {
+			rem := int64(b.ExpiresAt.UTC().Sub(now.UTC()).Seconds())
+			if rem < 0 {
+				rem = 0
+			}
+			dto.RemainingSeconds = &rem
+		}
+		if m.hasKernelState && m.lastKernelState.TablePresent && m.lastKernelState.BlockedIPs[b.IP] {
+			dto.KernelEnforced = true
+		}
+	}
+	return dto
+}
+
+func parsePortFromListenAddr(addr string) int {
+	s := strings.TrimSpace(addr)
+	if s == "" {
+		return 0
+	}
+	if _, portStr, err := net.SplitHostPort(s); err == nil {
+		if p, pErr := strconv.Atoi(portStr); pErr == nil && p >= 1 && p <= 65535 {
+			return p
+		}
+	}
+	return 0
+}
+
+func parsePortFromURL(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return 0
+	}
+	if portStr := u.Port(); portStr != "" {
+		if p, pErr := strconv.Atoi(portStr); pErr == nil && p >= 1 && p <= 65535 {
+			return p
+		}
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	default:
+		return 0
+	}
+}
+
+func intSlicesEqual(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
