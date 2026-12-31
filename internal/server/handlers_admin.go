@@ -734,12 +734,24 @@ func (s *Server) handleAdminDeleteXUIInbound(w http.ResponseWriter, r *http.Requ
 	var referencingPlans []model.Plan
 	var referencingNames []string
 	for _, p := range plans {
-		for _, b := range p.InboundBindings {
-			if b.InboundID == inboundID {
-				referencingPlans = append(referencingPlans, p)
-				referencingNames = append(referencingNames, p.Name)
+		referenced := false
+		for _, nid := range p.NodeIDs {
+			if nid == inboundID {
+				referenced = true
 				break
 			}
+		}
+		if !referenced {
+			for _, b := range p.InboundBindings {
+				if b.InboundID == inboundID {
+					referenced = true
+					break
+				}
+			}
+		}
+		if referenced {
+			referencingPlans = append(referencingPlans, p)
+			referencingNames = append(referencingNames, p.Name)
 		}
 	}
 
@@ -757,15 +769,26 @@ func (s *Server) handleAdminDeleteXUIInbound(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if _, catErr := s.store.DeleteNodeCatalogEntry(r.Context(), inboundID); catErr != nil {
+		s.logger.Warn("delete node catalog entry for deleted inbound failed", "inbound_id", inboundID, "error", catErr)
+	}
+
 	cleanedNames := make([]string, 0, len(referencingPlans))
 	if len(referencingPlans) > 0 && force {
 		for _, p := range referencingPlans {
+			filteredIDs := make([]int, 0, len(p.NodeIDs))
+			for _, nid := range p.NodeIDs {
+				if nid != inboundID {
+					filteredIDs = append(filteredIDs, nid)
+				}
+			}
 			filtered := make([]model.PlanInboundBinding, 0, len(p.InboundBindings))
 			for _, b := range p.InboundBindings {
 				if b.InboundID != inboundID {
 					filtered = append(filtered, b)
 				}
 			}
+			p.NodeIDs = filteredIDs
 			p.InboundBindings = filtered
 			if _, upErr := s.store.UpdatePlan(r.Context(), p); upErr != nil {
 				s.logger.Warn("clean deleted inbound binding from plan failed", "plan", p.Name, "inbound_id", inboundID, "error", upErr)
@@ -826,10 +849,26 @@ func (s *Server) handleAdminTriggerProbe(w http.ResponseWriter, r *http.Request)
 // --- Plans ---
 
 func (s *Server) handleAdminListPlans(w http.ResponseWriter, r *http.Request) {
+	var cachedInbounds []xui.Inbound
+	var hasCachedInbounds bool
+	if s.nodeCatalog != nil {
+		loaded, inbs, known, _, _, bootErr := s.nodeCatalog.EnsureBootstrappedWithLoader(r.Context(), s.fetchXUIInboundsForCatalog)
+		if bootErr != nil {
+			s.logger.Warn("legacy node catalog bootstrap during list plans failed", "error", bootErr)
+		} else if loaded && known {
+			cachedInbounds = inbs
+			hasCachedInbounds = true
+		}
+	}
 	list, err := s.store.ListPlans(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取套餐失败")
 		return
+	}
+	if hasCachedInbounds {
+		list = s.resolvePlansForAdminListWithInbounds(r.Context(), list, cachedInbounds, true)
+	} else {
+		list = s.resolvePlansForAdminList(r.Context(), list)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"plans": list})
 }
@@ -842,10 +881,11 @@ type adminPlanRequest struct {
 	ValidDays       int                        `json:"valid_days"`
 	DeviceLimit     int                        `json:"device_limit"`
 	ResetCycle      string                     `json:"reset_cycle"`
+	NodeIDs         *[]int                     `json:"node_ids"`
 	InboundBindings []model.PlanInboundBinding `json:"inbound_bindings"`
 }
 
-func buildPlanFromRequest(req adminPlanRequest, existing *model.Plan) (model.Plan, error) {
+func (s *Server) buildPlanFromRequest(ctx context.Context, req adminPlanRequest, existing *model.Plan) (model.Plan, error) {
 	if strings.TrimSpace(req.Name) == "" {
 		return model.Plan{}, errors.New("套餐名称不能为空")
 	}
@@ -879,9 +919,9 @@ func buildPlanFromRequest(req adminPlanRequest, existing *model.Plan) (model.Pla
 		return model.Plan{}, errors.New("无效的流量重置周期")
 	}
 
-	bindings := req.InboundBindings
-	if bindings == nil && existing != nil {
-		bindings = existing.InboundBindings
+	nodeIDs, bindings, err := s.resolvePlanBindingsFromRequest(ctx, req, existing)
+	if err != nil {
+		return model.Plan{}, err
 	}
 
 	return model.Plan{
@@ -892,6 +932,7 @@ func buildPlanFromRequest(req adminPlanRequest, existing *model.Plan) (model.Pla
 		ValidDays:       req.ValidDays,
 		DeviceLimit:     req.DeviceLimit,
 		ResetCycle:      resetCycle,
+		NodeIDs:         nodeIDs,
 		InboundBindings: bindings,
 	}, nil
 }
@@ -902,9 +943,9 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	p, err := buildPlanFromRequest(req, nil)
+	p, err := s.buildPlanFromRequest(r.Context(), req, nil)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writePlanBuildError(w, err)
 		return
 	}
 	created, err := s.store.CreatePlan(r.Context(), p)
@@ -943,9 +984,9 @@ func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	p, err := buildPlanFromRequest(req, &existing)
+	p, err := s.buildPlanFromRequest(r.Context(), req, &existing)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writePlanBuildError(w, err)
 		return
 	}
 	p.ID = id
@@ -1424,7 +1465,7 @@ func (s *Server) handleAdminResetUserSub(w http.ResponseWriter, r *http.Request)
 	updated.ClientUUID = newUUID
 
 	if u.PlanID != nil {
-		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil && len(p.InboundBindings) > 0 {
+		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil && (len(p.InboundBindings) > 0 || len(p.NodeIDs) > 0) {
 			if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, p); err != nil {
 				writeError(w, http.StatusBadGateway, "同步 3x-ui UUID 失败: "+err.Error())
 				return

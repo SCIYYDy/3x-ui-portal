@@ -25,6 +25,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
 	"github.com/SCIYYDy/3x-ui-portal/internal/ipguard"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
 	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
@@ -45,6 +46,7 @@ type Server struct {
 	prober         *probe.Prober
 	traffic        *traffic.Collector
 	rulesets       *rulesets.Manager
+	nodeCatalog    *nodecatalog.Manager
 	ipGuard        *ipguard.Manager
 	logger         *slog.Logger
 	loginLimiter   *auth.RateLimiter
@@ -77,6 +79,7 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 	}
 	tc := traffic.New(st, cfg, logger)
 	rs := rulesets.New(st, resolveRulesetsDir(cfg), logger)
+	nc := nodecatalog.New(st, logger)
 	ig := ipguard.New(st, cfg, logger)
 	ig.SetActiveInboundPortFunc(tc.IsActiveInboundPort)
 	s := &Server{
@@ -87,6 +90,7 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 		prober:         pr,
 		traffic:        tc,
 		rulesets:       rs,
+		nodeCatalog:    nc,
 		ipGuard:        ig,
 		logger:         logger,
 		loginLimiter:   auth.NewRateLimiter(20, time.Minute),
@@ -94,6 +98,7 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 		nowFunc:        func() time.Time { return time.Now().UTC() },
 		maxUploadBytes: 512 << 20,
 	}
+	nc.SetOnChanged(s.triggerProbeAsync)
 	if distFS, err := webui.DistFS(); err == nil {
 		s.spaFS = distFS
 	}
@@ -110,6 +115,9 @@ func (s *Server) SetNowFunc(fn func() time.Time) {
 		}
 		if s.rulesets != nil {
 			s.rulesets.SetNowFunc(fn)
+		}
+		if s.nodeCatalog != nil {
+			s.nodeCatalog.SetNowFunc(fn)
 		}
 		if s.ipGuard != nil {
 			s.ipGuard.SetNowFunc(fn)
@@ -142,6 +150,19 @@ func (s *Server) SetRulesetsManager(rm *rulesets.Manager) {
 // Rulesets returns the active self-hosted ruleset manager attached to this server.
 func (s *Server) Rulesets() *rulesets.Manager {
 	return s.rulesets
+}
+
+// SetNodeCatalogManager replaces the server's node catalog & CF pool manager (e.g. shared with background Run loop).
+func (s *Server) SetNodeCatalogManager(nc *nodecatalog.Manager) {
+	if nc != nil {
+		s.nodeCatalog = nc
+		nc.SetOnChanged(s.triggerProbeAsync)
+	}
+}
+
+// NodeCatalog returns the active node catalog & CF pool manager attached to this server.
+func (s *Server) NodeCatalog() *nodecatalog.Manager {
+	return s.nodeCatalog
 }
 
 // SetIPGuardManager replaces the server's local IP guard manager (e.g. shared with background Run loop).
@@ -241,6 +262,10 @@ func (s *Server) setupRoutes() {
 			adm.Post("/xui/inbounds/{id}/enable", s.handleAdminSetXUIInboundEnable)
 			adm.Post("/xui/inbounds/{id}/reset-traffic", s.handleAdminResetXUIInboundTraffic)
 			adm.Delete("/xui/inbounds/{id}", s.handleAdminDeleteXUIInbound)
+			adm.Get("/node-catalog", s.handleAdminGetNodeCatalog)
+			adm.Put("/node-catalog/{id}", s.handleAdminUpsertNodeCatalogEntry)
+			adm.Put("/cf-pool", s.handleAdminUpdateCFPool)
+			adm.Post("/cf-pool/refresh", s.handleAdminRefreshCFPool)
 			adm.Post("/sync", s.handleAdminTriggerSync)
 			adm.Get("/nodes/status", s.handleAdminNodesStatus)
 			adm.Post("/nodes/probe", s.handleAdminTriggerProbe)

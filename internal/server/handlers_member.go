@@ -14,6 +14,7 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 )
@@ -108,9 +109,18 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 	nodeCount := 0
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
+			inbounds, inboundsKnown, _, xuiErr := s.fetchXUIInboundsForCatalog(r.Context())
+			if (xuiErr != nil || !inboundsKnown) && s.prober != nil {
+				if cached, ok := s.prober.CachedInbounds(); ok {
+					inbounds = cached
+					inboundsKnown = true
+				}
+			}
+			effectiveBindings := nodecatalog.ResolvePlanBindingsForInbounds(r.Context(), s.store, p, inbounds, inboundsKnown)
+			p.InboundBindings = effectiveBindings
 			dto := toMemberPlanDTO(p)
 			plan = &dto
-			nodeCount = len(p.InboundBindings)
+			nodeCount = len(effectiveBindings)
 		}
 	}
 
@@ -161,7 +171,7 @@ func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
 
 	if u.PlanID != nil {
 		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
-		if err == nil && len(plan.InboundBindings) > 0 {
+		if err == nil && (len(plan.InboundBindings) > 0 || len(plan.NodeIDs) > 0) {
 			if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, plan); err != nil {
 				s.logger.Error("rotate user uuid in 3x-ui failed", "user", u.Username, "error", err)
 				writeError(w, http.StatusBadGateway, "同步更新 3x-ui 凭证失败，旧订阅未变更")

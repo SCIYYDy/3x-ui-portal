@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
@@ -109,7 +110,7 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	var nodes []xui.ParsedNode
 	if u.PlanID != nil {
 		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
-		if err == nil && len(plan.InboundBindings) > 0 {
+		if err == nil && (len(plan.InboundBindings) > 0 || len(plan.NodeIDs) > 0) {
 			cli, cliErr := xui.NewClient(settings.XUI)
 			if cliErr != nil {
 				http.Error(w, "3x-ui backend not configured", http.StatusServiceUnavailable)
@@ -126,8 +127,9 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 				inMap[in.ID] = in
 			}
 
-			for i := range plan.InboundBindings {
-				b := plan.InboundBindings[i]
+			effectiveBindings := nodecatalog.ResolvePlanBindingsForInbounds(r.Context(), s.store, plan, inbounds, true)
+			for i := range effectiveBindings {
+				b := effectiveBindings[i]
 				in, ok := inMap[b.InboundID]
 				if !ok || !in.Enable {
 					continue
