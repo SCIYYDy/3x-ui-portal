@@ -257,6 +257,75 @@ CREATE TABLE IF NOT EXISTS traffic_top_items (
 
 CREATE INDEX IF NOT EXISTS idx_traffic_top_items_hour_cat_total ON traffic_top_items(hour_ts, category, total_bytes DESC);
 CREATE INDEX IF NOT EXISTS idx_traffic_top_items_hour_ip ON traffic_top_items(hour_ts, source_ip);
+
+CREATE TABLE IF NOT EXISTS ip_guard_anomalies (
+	ip TEXT PRIMARY KEY,
+	first_seen_at DATETIME NOT NULL,
+	last_seen_at DATETIME NOT NULL,
+	hit_count INTEGER NOT NULL DEFAULT 0,
+	distinct_port_count INTEGER NOT NULL DEFAULT 0,
+	suspicious INTEGER NOT NULL DEFAULT 0,
+	last_suspicious_at DATETIME,
+	updated_at DATETIME NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_guard_anomalies_last_seen ON ip_guard_anomalies(last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS ip_guard_anomaly_ports (
+	ip TEXT NOT NULL,
+	dst_port INTEGER NOT NULL,
+	hit_count INTEGER NOT NULL DEFAULT 0,
+	first_seen_at DATETIME NOT NULL,
+	last_seen_at DATETIME NOT NULL,
+	PRIMARY KEY (ip, dst_port)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_guard_anomaly_ports_last_seen ON ip_guard_anomaly_ports(last_seen_at);
+
+CREATE TABLE IF NOT EXISTS ip_guard_window_ports (
+	ip TEXT NOT NULL,
+	window_start INTEGER NOT NULL,
+	dst_port INTEGER NOT NULL,
+	first_seen_at DATETIME NOT NULL,
+	last_seen_at DATETIME NOT NULL,
+	hit_count INTEGER NOT NULL DEFAULT 1,
+	PRIMARY KEY (ip, window_start, dst_port)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_guard_window_ports_window ON ip_guard_window_ports(window_start);
+CREATE INDEX IF NOT EXISTS idx_ip_guard_window_ports_ip_window ON ip_guard_window_ports(ip, window_start);
+
+CREATE TABLE IF NOT EXISTS ip_guard_bans (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ip TEXT NOT NULL,
+	source TEXT NOT NULL,
+	status TEXT NOT NULL,
+	duration_key TEXT NOT NULL,
+	reason TEXT NOT NULL,
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	expires_at DATETIME,
+	ended_at DATETIME,
+	unbanned_by TEXT NOT NULL DEFAULT '',
+	unbanned_at DATETIME,
+	trigger_window1_start DATETIME,
+	trigger_window1_end DATETIME,
+	trigger_window1_ports INTEGER NOT NULL DEFAULT 0,
+	trigger_window2_start DATETIME,
+	trigger_window2_end DATETIME,
+	trigger_window2_ports INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_guard_bans_ip_created ON ip_guard_bans(ip, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ip_guard_bans_status ON ip_guard_bans(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_ip_guard_bans_created_source ON ip_guard_bans(created_at, source);
+
+CREATE TABLE IF NOT EXISTS ip_guard_ip_meta (
+	ip TEXT PRIMARY KEY,
+	evidence_cutoff_at DATETIME,
+	last_auto_ban_window_start INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL
+);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return err

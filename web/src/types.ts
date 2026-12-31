@@ -460,3 +460,172 @@ export interface TrafficManualSampleResponse {
   message?: string
   collector: TrafficCollectorStatus
 }
+
+export type IPGuardDurationKey = '1h' | '24h' | '7d' | 'permanent'
+export type IPGuardBanSource = 'auto' | 'manual'
+export type IPGuardBanStatus = 'active' | 'unbanned' | 'expired' | 'superseded'
+export type IPGuardAnomalyStatus = 'banned' | 'suspicious' | 'observed'
+
+export interface IPGuardPortHit {
+  dst_port: number
+  hit_count: number
+  first_seen_at: string
+  last_seen_at: string
+}
+
+export interface IPGuardSummary {
+  today_suspicious_count: number
+  active_ban_count: number
+  today_auto_ban_count: number
+  anomaly_count: number
+  history_ban_count: number
+}
+
+export interface IPGuardConfig {
+  auto_ban_enabled: boolean
+  auto_ban_enabled_at?: string | null
+  auto_ban_effective: boolean
+  window_seconds: number
+  min_distinct_ports: number
+  consecutive_windows: number
+  auto_ban_duration_seconds: number
+  anomaly_retention_days: number
+}
+
+export interface IPGuardLogSourceStatus {
+  configured: boolean
+  available: boolean
+  path?: string
+  error?: string
+  last_scan_at?: string | null
+  last_event_at?: string | null
+  total_parsed: number
+  total_ignored: number
+}
+
+export type IPGuardKernelVerifyState =
+  | 'verified'
+  | 'unverified'
+  | 'mismatch'
+  | 'residual'
+  | 'unavailable'
+
+export interface IPGuardEnforcerStatus {
+  available: boolean
+  backend: string
+  table_name: string
+  target_ports: number[]
+  protected_ports: number[]
+  config_conflict: boolean
+  conflict_ports?: number[]
+  conflict_details?: string[]
+  error?: string
+  kernel_table_present: boolean
+  kernel_active_count: number
+  db_active_count: number
+  in_sync: boolean
+  kernel_verify_state: IPGuardKernelVerifyState
+  residual_table?: boolean
+  last_sync_at?: string | null
+  last_sync_error?: string
+  last_read_error?: string
+}
+
+export interface IPGuardStatus {
+  log_source: IPGuardLogSourceStatus
+  enforcer: IPGuardEnforcerStatus
+  listening_ports_available: boolean
+  listening_ports_error?: string
+  excluded_ports: number[]
+}
+
+export interface IPGuardAnomaly {
+  ip: string
+  status: IPGuardAnomalyStatus
+  first_seen_at: string
+  last_seen_at: string
+  hit_count: number
+  distinct_port_count: number
+  suspicious: boolean
+  last_suspicious_at?: string | null
+  top_ports: IPGuardPortHit[]
+  active_ban_id?: number
+  active_ban_source?: IPGuardBanSource | ''
+  ban_count: number
+}
+
+export interface IPGuardBan {
+  id: number
+  ip: string
+  source: IPGuardBanSource
+  status: IPGuardBanStatus
+  duration_key: IPGuardDurationKey
+  reason: string
+  created_by: string
+  created_at: string
+  expires_at: string | null
+  ended_at?: string | null
+  unbanned_by?: string
+  unbanned_at?: string | null
+  trigger_window1_start?: string | null
+  trigger_window1_end?: string | null
+  trigger_window1_ports?: number
+  trigger_window2_start?: string | null
+  trigger_window2_end?: string | null
+  trigger_window2_ports?: number
+  remaining_seconds?: number | null
+  kernel_enforced: boolean
+}
+
+export interface IPGuardOverviewResponse {
+  summary: IPGuardSummary
+  config: IPGuardConfig
+  status: IPGuardStatus
+  anomalies: IPGuardAnomaly[]
+  bans: IPGuardBan[]
+  has_more_history: boolean
+  has_more_anomalies: boolean
+  server_time: string
+}
+
+export interface IPGuardBanListPageResponse {
+  items: IPGuardBan[]
+  total: number
+  has_more: boolean
+  server_time: string
+}
+
+export interface IPGuardAnomalyListPageResponse {
+  items: IPGuardAnomaly[]
+  total: number
+  has_more: boolean
+  server_time: string
+}
+
+export interface IPGuardBanMutationResponse {
+  ban: IPGuardBan
+  overview: IPGuardOverviewResponse
+}
+
+export interface IPGuardIPDetailResponse {
+  ip: string
+  anomaly: {
+    ip: string
+    first_seen_at: string
+    last_seen_at: string
+    hit_count: number
+    distinct_port_count: number
+    suspicious: boolean
+    last_suspicious_at?: string | null
+  } | null
+  ports: IPGuardPortHit[]
+  active_ban: IPGuardBan | null
+  ban_history: IPGuardBan[]
+  ban_stats: {
+    total_count: number
+    auto_count: number
+    manual_count: number
+  }
+  evidence_cutoff_at?: string | null
+  server_time: string
+}

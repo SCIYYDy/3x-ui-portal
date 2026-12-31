@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -10,16 +11,16 @@ import (
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
-	ListenAddr       string
-	DataDir          string
-	DBPath           string
-	DownloadsDir     string
-	RulesetsDir      string
-	JWTSecret        string
-	SessionTTL       time.Duration
-	AdminUser        string
-	AdminPass        string
-	SyncInterval     time.Duration
+	ListenAddr               string
+	DataDir                  string
+	DBPath                   string
+	DownloadsDir             string
+	RulesetsDir              string
+	JWTSecret                string
+	SessionTTL               time.Duration
+	AdminUser                string
+	AdminPass                string
+	SyncInterval             time.Duration
 	ProbeInterval            time.Duration
 	ProbeIntervalSet         bool
 	TrafficSampleInterval    time.Duration
@@ -27,8 +28,19 @@ type Config struct {
 	AccessLogPath            string
 	ConntrackMode            string
 	PublicBaseURL            string
-	CookieSecure     bool
-	TrustProxy       bool
+	CookieSecure             bool
+	TrustProxy               bool
+
+	// Local IP Guard passive log & scoped nftables configuration.
+	IPGuardLogPath               string
+	IPGuardTargetPorts           []int
+	IPGuardInvalidTargetPorts    []string
+	IPGuardSSHPorts              []int
+	IPGuardInvalidSSHPorts       []string
+	IPGuardProtectedPorts        []int
+	IPGuardInvalidProtectedPorts []string
+	IPGuardScanInterval          time.Duration
+	IPGuardNftBin                string
 
 	// Optional initial 3x-ui bootstrap configuration from env.
 	XUIBaseURL            string
@@ -76,34 +88,90 @@ func Load() Config {
 		sessionTTLHours = 720
 	}
 
-	return Config{
-		ListenAddr:            getEnv("PORTAL_LISTEN", ":8080"),
-		DataDir:               dataDir,
-		DBPath:                dbPath,
-		DownloadsDir:          downloadsDir,
-		RulesetsDir:           rulesetsDir,
-		JWTSecret:             os.Getenv("PORTAL_JWT_SECRET"),
-		SessionTTL:            time.Duration(sessionTTLHours) * time.Hour,
-		AdminUser:             strings.TrimSpace(os.Getenv("PORTAL_ADMIN_USER")),
-		AdminPass:             os.Getenv("PORTAL_ADMIN_PASS"),
-		SyncInterval:          time.Duration(syncSec) * time.Second,
-		ProbeInterval:            time.Duration(probeSec) * time.Second,
-		ProbeIntervalSet:         probeEnvRaw != "",
-		TrafficSampleInterval:    time.Duration(trafficSec) * time.Second,
-		TrafficSampleIntervalSet: trafficEnvRaw != "",
-		AccessLogPath:            strings.TrimSpace(os.Getenv("PORTAL_ACCESS_LOG_PATH")),
-		ConntrackMode:            conntrackMode,
-		PublicBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_PUBLIC_BASE_URL")), "/"),
-		CookieSecure:          getEnvBool("PORTAL_COOKIE_SECURE", false),
-		TrustProxy:            getEnvBool("PORTAL_TRUST_PROXY", true),
-		XUIBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_XUI_BASE_URL")), "/"),
-		XUIAuthMode:           getEnv("PORTAL_XUI_AUTH_MODE", "session"),
-		XUIAPIToken:           os.Getenv("PORTAL_XUI_API_TOKEN"),
-		XUIUsername:           os.Getenv("PORTAL_XUI_USERNAME"),
-		XUIPassword:           os.Getenv("PORTAL_XUI_PASSWORD"),
-		XUIInsecureSkipVerify: getEnvBool("PORTAL_XUI_INSECURE", false),
-		XUIAPIVersion:         getEnv("PORTAL_XUI_API_VERSION", "auto"),
+	ipGuardScanSec := getEnvInt("PORTAL_IP_GUARD_SCAN_INTERVAL", 30)
+	if ipGuardScanSec < 5 {
+		ipGuardScanSec = 5
 	}
+	targetPorts, invalidTargetPorts := parsePortList(os.Getenv("PORTAL_IP_GUARD_TARGET_PORTS"))
+	sshPorts, invalidSSHPorts := parsePortList(os.Getenv("PORTAL_IP_GUARD_SSH_PORTS"))
+	sshPorts = ensurePortIncluded(sshPorts, 22)
+	protectedPorts, invalidProtectedPorts := parsePortList(os.Getenv("PORTAL_IP_GUARD_PROTECTED_PORTS"))
+
+	return Config{
+		ListenAddr:                getEnv("PORTAL_LISTEN", ":8080"),
+		DataDir:                   dataDir,
+		DBPath:                    dbPath,
+		DownloadsDir:              downloadsDir,
+		RulesetsDir:               rulesetsDir,
+		JWTSecret:                 os.Getenv("PORTAL_JWT_SECRET"),
+		SessionTTL:                time.Duration(sessionTTLHours) * time.Hour,
+		AdminUser:                 strings.TrimSpace(os.Getenv("PORTAL_ADMIN_USER")),
+		AdminPass:                 os.Getenv("PORTAL_ADMIN_PASS"),
+		SyncInterval:              time.Duration(syncSec) * time.Second,
+		ProbeInterval:             time.Duration(probeSec) * time.Second,
+		ProbeIntervalSet:          probeEnvRaw != "",
+		TrafficSampleInterval:     time.Duration(trafficSec) * time.Second,
+		TrafficSampleIntervalSet:  trafficEnvRaw != "",
+		AccessLogPath:             strings.TrimSpace(os.Getenv("PORTAL_ACCESS_LOG_PATH")),
+		ConntrackMode:             conntrackMode,
+		PublicBaseURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_PUBLIC_BASE_URL")), "/"),
+		CookieSecure:              getEnvBool("PORTAL_COOKIE_SECURE", false),
+		TrustProxy:                getEnvBool("PORTAL_TRUST_PROXY", true),
+		IPGuardLogPath:               strings.TrimSpace(os.Getenv("PORTAL_IP_GUARD_LOG_PATH")),
+		IPGuardTargetPorts:           targetPorts,
+		IPGuardInvalidTargetPorts:    invalidTargetPorts,
+		IPGuardSSHPorts:              sshPorts,
+		IPGuardInvalidSSHPorts:       invalidSSHPorts,
+		IPGuardProtectedPorts:        protectedPorts,
+		IPGuardInvalidProtectedPorts: invalidProtectedPorts,
+		IPGuardScanInterval:          time.Duration(ipGuardScanSec) * time.Second,
+		IPGuardNftBin:             getEnv("PORTAL_IP_GUARD_NFT_BIN", "nft"),
+		XUIBaseURL:                strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_XUI_BASE_URL")), "/"),
+		XUIAuthMode:               getEnv("PORTAL_XUI_AUTH_MODE", "session"),
+		XUIAPIToken:               os.Getenv("PORTAL_XUI_API_TOKEN"),
+		XUIUsername:               os.Getenv("PORTAL_XUI_USERNAME"),
+		XUIPassword:               os.Getenv("PORTAL_XUI_PASSWORD"),
+		XUIInsecureSkipVerify:     getEnvBool("PORTAL_XUI_INSECURE", false),
+		XUIAPIVersion:             getEnv("PORTAL_XUI_API_VERSION", "auto"),
+	}
+}
+
+func parsePortList(raw string) ([]int, []string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	seen := make(map[int]struct{})
+	var valid []int
+	var invalid []string
+	for _, part := range strings.Split(trimmed, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			continue
+		}
+		p, err := strconv.Atoi(tok)
+		if err != nil || p < 1 || p > 65535 {
+			invalid = append(invalid, tok)
+			continue
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			valid = append(valid, p)
+		}
+	}
+	sort.Ints(valid)
+	return valid, invalid
+}
+
+func ensurePortIncluded(ports []int, port int) []int {
+	for _, p := range ports {
+		if p == port {
+			return ports
+		}
+	}
+	out := append(append([]int(nil), ports...), port)
+	sort.Ints(out)
+	return out
 }
 
 func getEnv(key, def string) string {

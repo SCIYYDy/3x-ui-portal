@@ -92,3 +92,67 @@ func TestTrafficMonitorConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestIPGuardConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		t.Setenv("PORTAL_IP_GUARD_LOG_PATH", "")
+		t.Setenv("PORTAL_IP_GUARD_TARGET_PORTS", "")
+		t.Setenv("PORTAL_IP_GUARD_SSH_PORTS", "")
+		t.Setenv("PORTAL_IP_GUARD_PROTECTED_PORTS", "")
+		t.Setenv("PORTAL_IP_GUARD_SCAN_INTERVAL", "")
+		t.Setenv("PORTAL_IP_GUARD_NFT_BIN", "")
+		cfg := config.Load()
+		if cfg.IPGuardLogPath != "" {
+			t.Fatalf("expected empty IPGuardLogPath, got %q", cfg.IPGuardLogPath)
+		}
+		if len(cfg.IPGuardTargetPorts) != 0 || len(cfg.IPGuardInvalidTargetPorts) != 0 {
+			t.Fatalf("expected empty target ports, got valid=%v invalid=%v", cfg.IPGuardTargetPorts, cfg.IPGuardInvalidTargetPorts)
+		}
+		if len(cfg.IPGuardSSHPorts) != 1 || cfg.IPGuardSSHPorts[0] != 22 {
+			t.Fatalf("expected default SSH ports [22], got %v", cfg.IPGuardSSHPorts)
+		}
+		if cfg.IPGuardScanInterval != 30*time.Second {
+			t.Fatalf("expected default scan interval 30s, got %v", cfg.IPGuardScanInterval)
+		}
+		if cfg.IPGuardNftBin != "nft" {
+			t.Fatalf("expected default nft bin 'nft', got %q", cfg.IPGuardNftBin)
+		}
+	})
+
+	t.Run("custom ports, invalid token preservation, and lower bound", func(t *testing.T) {
+		t.Setenv("PORTAL_IP_GUARD_LOG_PATH", " /var/log/portal-ip-guard/ufw.log ")
+		t.Setenv("PORTAL_IP_GUARD_TARGET_PORTS", "8443, 8443, badport, 70000")
+		t.Setenv("PORTAL_IP_GUARD_SSH_PORTS", "22222, <YOUR_SSH_PORT>, 0")
+		t.Setenv("PORTAL_IP_GUARD_PROTECTED_PORTS", "9090, 9091, invalid-prot, 65536")
+		t.Setenv("PORTAL_IP_GUARD_SCAN_INTERVAL", "2")
+		t.Setenv("PORTAL_IP_GUARD_NFT_BIN", "/usr/sbin/nft")
+		cfg := config.Load()
+		if cfg.IPGuardLogPath != "/var/log/portal-ip-guard/ufw.log" {
+			t.Fatalf("unexpected log path %q", cfg.IPGuardLogPath)
+		}
+		if len(cfg.IPGuardTargetPorts) != 1 || cfg.IPGuardTargetPorts[0] != 8443 {
+			t.Fatalf("expected [8443], got %v", cfg.IPGuardTargetPorts)
+		}
+		if len(cfg.IPGuardInvalidTargetPorts) != 2 {
+			t.Fatalf("expected 2 invalid target tokens, got %v", cfg.IPGuardInvalidTargetPorts)
+		}
+		if len(cfg.IPGuardSSHPorts) != 2 || cfg.IPGuardSSHPorts[0] != 22 || cfg.IPGuardSSHPorts[1] != 22222 {
+			t.Fatalf("expected SSH ports [22 22222], got %v", cfg.IPGuardSSHPorts)
+		}
+		if len(cfg.IPGuardInvalidSSHPorts) != 2 || cfg.IPGuardInvalidSSHPorts[0] != "<YOUR_SSH_PORT>" || cfg.IPGuardInvalidSSHPorts[1] != "0" {
+			t.Fatalf("expected 2 invalid SSH tokens, got %v", cfg.IPGuardInvalidSSHPorts)
+		}
+		if len(cfg.IPGuardProtectedPorts) != 2 || cfg.IPGuardProtectedPorts[0] != 9090 || cfg.IPGuardProtectedPorts[1] != 9091 {
+			t.Fatalf("expected protected ports [9090 9091], got %v", cfg.IPGuardProtectedPorts)
+		}
+		if len(cfg.IPGuardInvalidProtectedPorts) != 2 || cfg.IPGuardInvalidProtectedPorts[0] != "invalid-prot" || cfg.IPGuardInvalidProtectedPorts[1] != "65536" {
+			t.Fatalf("expected 2 invalid protected tokens, got %v", cfg.IPGuardInvalidProtectedPorts)
+		}
+		if cfg.IPGuardScanInterval != 5*time.Second {
+			t.Fatalf("expected scan interval clamped to 5s, got %v", cfg.IPGuardScanInterval)
+		}
+		if cfg.IPGuardNftBin != "/usr/sbin/nft" {
+			t.Fatalf("expected custom nft bin, got %q", cfg.IPGuardNftBin)
+		}
+	})
+}

@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/3x-ui-p
 
 # Stage 3: Minimal runtime image
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata wget setpriv \
+RUN apk add --no-cache ca-certificates tzdata wget setpriv nftables \
     && adduser -D -u 10001 portal \
     && mkdir -p /data/downloads \
     && chown -R portal:portal /data
