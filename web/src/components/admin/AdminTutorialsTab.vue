@@ -107,7 +107,8 @@
       @close="closeModal"
     >
       <form @submit.prevent="onSave">
-        <div class="grid-3">
+        <fieldset :disabled="saving || createdWithoutId" class="panel-form-fieldset">
+          <div class="grid-3">
           <div class="form-group">
             <label class="form-label">教程标题</label>
             <input v-model="draft.title" class="input" required placeholder="例如：Windows / macOS 快速上手（Clash Mi）" />
@@ -154,24 +155,33 @@
           </div>
         </div>
 
-        <div class="btn-group" style="justify-content: flex-end;">
-          <button class="btn btn-primary" :disabled="saving">
-            {{ saving ? '保存中...' : (editingId ? '保存修改' : '保存教程') }}
-          </button>
-        </div>
+          <div class="btn-group" style="justify-content: flex-end;">
+            <button class="btn btn-primary" :disabled="saving || createdWithoutId">
+              {{
+                saving
+                  ? '保存中...'
+                  : createdWithoutId
+                    ? '已创建（请关闭后重新进入编辑）'
+                    : editingId
+                      ? '保存修改'
+                      : '保存教程'
+              }}
+            </button>
+          </div>
+        </fieldset>
       </form>
     </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Tutorial } from '../../types'
 import { platformLabel, renderSafeMarkdown } from '../../utils/format'
-import { serializeBaseline } from '../../utils/panelCloseGuard'
+import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
 
 const cachedTutorials = peekApiCache<{ tutorials: Tutorial[] }>('/api/admin/tutorials')
 const tutorials = ref<Tutorial[]>(cachedTutorials?.tutorials || [])
@@ -180,6 +190,7 @@ const keyword = ref('')
 const platformFilter = ref('')
 const showModal = ref(false)
 const editingId = ref<number | null>(null)
+const createdWithoutId = ref(false)
 const saving = ref(false)
 const savedMessage = ref('')
 const cleanSnapshot = ref('')
@@ -215,12 +226,21 @@ function serializeDraft(): string {
   return serializeBaseline({ ...draft })
 }
 
+const currentDraftSnapshot = computed(() => serializeDraft())
+
 const isFormDirty = computed(
-  () => showModal.value && cleanSnapshot.value !== '' && serializeDraft() !== cleanSnapshot.value,
+  () => showModal.value && cleanSnapshot.value !== '' && currentDraftSnapshot.value !== cleanSnapshot.value,
 )
+
+watch(currentDraftSnapshot, (next, prev) => {
+  if (showModal.value && prev && next !== prev && next !== cleanSnapshot.value && savedMessage.value) {
+    savedMessage.value = ''
+  }
+})
 
 function closeModal() {
   showModal.value = false
+  createdWithoutId.value = false
   savedMessage.value = ''
   cleanSnapshot.value = ''
 }
@@ -241,6 +261,7 @@ async function load(force = false) {
 
 function openCreate() {
   editingId.value = null
+  createdWithoutId.value = false
   savedMessage.value = ''
   draft.title = ''
   draft.platform = 'windows'
@@ -253,6 +274,7 @@ function openCreate() {
 
 function openEdit(t: Tutorial) {
   editingId.value = t.id
+  createdWithoutId.value = false
   savedMessage.value = ''
   draft.title = t.title
   draft.platform = t.platform
@@ -264,23 +286,37 @@ function openEdit(t: Tutorial) {
 }
 
 async function onSave() {
+  if (saving.value) return
+  if (!editingId.value && createdWithoutId.value) {
+    showToast('教程已创建但未返回可靠 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
+    return
+  }
+  savedMessage.value = ''
+  const submittedSnapshot = serializeDraft()
+  const payload = { ...draft }
   saving.value = true
   try {
     if (editingId.value) {
-      await apiPut<{ tutorial: Tutorial }>(`/api/admin/tutorials/${editingId.value}`, draft)
-      cleanSnapshot.value = serializeDraft()
-      savedMessage.value = `教程 #${editingId.value} 已保存，可继续编辑或点击右上角 × 关闭`
+      await apiPut<{ tutorial?: Tutorial }>(`/api/admin/tutorials/${editingId.value}`, payload)
+      cleanSnapshot.value = submittedSnapshot
+      if (serializeDraft() === submittedSnapshot) {
+        savedMessage.value = `教程 #${editingId.value} 已保存，可继续编辑或点击右上角 × 关闭`
+      }
       showToast('教程已更新')
     } else {
-      const res = await apiPost<{ tutorial: Tutorial }>('/api/admin/tutorials', draft)
-      if (res?.tutorial?.id) {
+      const res = await apiPost<{ tutorial?: Tutorial }>('/api/admin/tutorials', payload)
+      if (isReliableEntityId(res?.tutorial?.id)) {
         editingId.value = res.tutorial.id
+      } else {
+        createdWithoutId.value = true
       }
-      cleanSnapshot.value = serializeDraft()
-      savedMessage.value = editingId.value
-        ? `教程已创建（#${editingId.value}），继续修改并保存将更新此教程`
-        : '教程已创建，可点击右上角 × 关闭'
-      showToast('教程已创建')
+      cleanSnapshot.value = submittedSnapshot
+      if (serializeDraft() === submittedSnapshot) {
+        savedMessage.value = editingId.value
+          ? `教程已创建（#${editingId.value}），继续修改并保存将更新此教程`
+          : '教程已创建，但服务端未返回教程 ID；为防重复创建，请点击右上角 × 关闭后从列表重新进入编辑'
+      }
+      showToast(createdWithoutId.value ? '教程已创建（未返回教程 ID，请关闭后从列表重新进入编辑）' : '教程已创建')
     }
     await load()
   } catch (err: any) {

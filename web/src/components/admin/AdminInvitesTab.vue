@@ -93,7 +93,7 @@
       >
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">
           <strong style="font-size: 12.5px;">最近生成的邀请码（{{ lastCreatedInvites.length }} 个）</strong>
-          <button type="button" class="btn btn-sm" @click="prepareNextInviteBatch">继续生成新一批</button>
+          <button type="button" class="btn btn-sm" :disabled="creating" @click="prepareNextInviteBatch">继续生成新一批</button>
         </div>
         <div style="display: flex; flex-wrap: wrap; gap: 6px;">
           <button
@@ -110,7 +110,8 @@
       </div>
 
       <form @submit.prevent="onCreate">
-        <div class="form-group">
+        <fieldset :disabled="creating" class="panel-form-fieldset">
+          <div class="form-group">
           <label class="form-label">绑定套餐</label>
           <select v-model.number="createForm.plan_id" class="select" required>
             <option v-for="p in plans" :key="p.id" :value="p.id">{{ p.name }}</option>
@@ -140,11 +141,12 @@
           <label class="form-label">备注</label>
           <input v-model="createForm.note" class="input" placeholder="例如：新入职研发同学" />
         </div>
-        <div class="btn-group" style="justify-content: flex-end;">
-          <button class="btn btn-primary" :disabled="creating || isDuplicateCreateBlocked">
-            {{ creating ? '生成中...' : (isDuplicateCreateBlocked ? '已生成（修改参数后可再生成）' : '确认生成') }}
-          </button>
-        </div>
+          <div class="btn-group" style="justify-content: flex-end;">
+            <button class="btn btn-primary" :disabled="creating || isDuplicateCreateBlocked">
+              {{ creating ? '生成中...' : (isDuplicateCreateBlocked ? '已生成（修改参数后可再生成）' : '确认生成') }}
+            </button>
+          </div>
+        </fieldset>
       </form>
     </PanelModal>
 
@@ -181,7 +183,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGet, apiGetCached, apiPost, peekApiCache } from '../../api/client'
 import { authState, showToast } from '../../stores/auth'
@@ -233,17 +235,25 @@ function serializeCreateForm(): string {
   return serializeBaseline({ ...createForm })
 }
 
+const currentCreateSnapshot = computed(() => serializeCreateForm())
+
 const isCreateDirty = computed(
-  () => showCreate.value && createCleanSnapshot.value !== '' && serializeCreateForm() !== createCleanSnapshot.value,
+  () => showCreate.value && createCleanSnapshot.value !== '' && currentCreateSnapshot.value !== createCleanSnapshot.value,
 )
 
 const isDuplicateCreateBlocked = computed(() =>
   shouldBlockDuplicateCreate({
     editingId: null,
     lastCreatedSignature: lastCreatedSignature.value,
-    currentSignature: serializeCreateForm(),
+    currentSignature: currentCreateSnapshot.value,
   }),
 )
+
+watch(currentCreateSnapshot, (next, prev) => {
+  if (showCreate.value && prev && next !== prev && next !== createCleanSnapshot.value && createSavedMessage.value) {
+    createSavedMessage.value = ''
+  }
+})
 
 function closeCreateModal() {
   showCreate.value = false
@@ -317,25 +327,30 @@ function openCreate() {
 }
 
 async function onCreate() {
-  const sig = serializeCreateForm()
+  if (creating.value) return
+  const submittedSnapshot = serializeCreateForm()
   if (
     shouldBlockDuplicateCreate({
       editingId: null,
       lastCreatedSignature: lastCreatedSignature.value,
-      currentSignature: sig,
+      currentSignature: submittedSnapshot,
     })
   ) {
     showToast('当前参数已生成邀请码，如需再生成请修改参数或点击「继续生成新一批」', 'info')
     return
   }
+  createSavedMessage.value = ''
+  const payload = { ...createForm }
   creating.value = true
   try {
-    const res = await apiPost<{ invites: InviteCode[] }>('/api/admin/invites', createForm)
-    const createdList = res.invites || []
+    const res = await apiPost<{ invites?: InviteCode[] }>('/api/admin/invites', payload)
+    const createdList = res?.invites || []
     lastCreatedInvites.value = createdList
-    createCleanSnapshot.value = sig
-    lastCreatedSignature.value = sig
-    createSavedMessage.value = `成功生成 ${createdList.length} 个邀请码，可点击下方按钮复制链接或点击右上角 × 关闭`
+    createCleanSnapshot.value = submittedSnapshot
+    lastCreatedSignature.value = submittedSnapshot
+    if (serializeCreateForm() === submittedSnapshot) {
+      createSavedMessage.value = `成功生成 ${createdList.length} 个邀请码，可点击下方按钮复制链接或点击右上角 × 关闭`
+    }
     showToast(`成功生成 ${createdList.length} 个邀请码`)
     await load()
   } catch (err: any) {

@@ -134,6 +134,57 @@ export function shouldPreventSearchEscapeClear(target: EscapeTargetLike | null |
   return target.tagName.toUpperCase() === 'INPUT' && (target.type || '').toLowerCase() === 'search'
 }
 
+/**
+ * Validates whether a backend create response returned a reliable positive integer entity ID.
+ * When false, callers must NOT guess an existing record by port/name and must block further POST/PUT.
+ */
+export function isReliableEntityId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+}
+
+/**
+ * Computes the wrapped focus index for Tab / Shift+Tab inside an active modal or confirm layer.
+ * Returns null when native browser Tab traversal within the container should proceed normally.
+ */
+export function computeFocusTrapTarget(
+  focusableCount: number,
+  currentIndex: number,
+  shiftKey: boolean,
+): number | null {
+  if (focusableCount <= 0) return null
+  if (currentIndex < 0 || currentIndex >= focusableCount) {
+    return shiftKey ? focusableCount - 1 : 0
+  }
+  if (shiftKey && currentIndex === 0) {
+    return focusableCount - 1
+  }
+  if (!shiftKey && currentIndex === focusableCount - 1) {
+    return 0
+  }
+  return null
+}
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'summary',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+export function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return []
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return false
+    if (el.closest('fieldset:disabled')) return false
+    if (el.closest('[inert]')) return false
+    if (el.getClientRects().length === 0) return false
+    return true
+  })
+}
+
 function canonicalize(value: unknown): unknown {
   if (value === null || value === undefined) return value
   if (Array.isArray(value)) {

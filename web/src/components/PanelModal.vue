@@ -21,6 +21,9 @@
         role="dialog"
         aria-modal="true"
         :aria-labelledby="titleId"
+        :aria-hidden="confirmOpen ? 'true' : undefined"
+        :inert="confirmOpen || undefined"
+        tabindex="-1"
       >
         <div class="modal-header">
           <div class="modal-header-main">
@@ -62,7 +65,7 @@
           </div>
         </div>
 
-        <div v-if="savedMessage" class="modal-saved-banner" role="status" aria-live="polite">
+        <div v-if="savedMessage && !dirty" class="modal-saved-banner" role="status" aria-live="polite">
           <svg
             viewBox="0 0 24 24"
             width="14"
@@ -84,7 +87,7 @@
       </div>
     </div>
 
-    <!-- 嵌套确认层：未保存修改点右上角 × 时的二次确认（独立于父层，绝不误关父层） -->
+    <!-- 嵌套确认层：未保存修改点右上角 × 时的二次确认（独立于父层，焦点严格锁定在确认层内，绝不误关父层） -->
     <div
       v-if="visible && confirmOpen"
       class="modal-backdrop modal-backdrop-nested"
@@ -99,10 +102,12 @@
       @touchend.self.stop
     >
       <div
+        ref="confirmDialogRef"
         class="modal-box modal-confirm-box"
         role="alertdialog"
         aria-modal="true"
         :aria-labelledby="confirmTitleId"
+        tabindex="-1"
       >
         <div class="modal-header">
           <h3 :id="confirmTitleId" class="modal-title">{{ confirmTitle }}</h3>
@@ -160,6 +165,8 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
+  computeFocusTrapTarget,
+  getFocusableElements,
   isNativePopupControl,
   nextPanelLayerId,
   panelLayerStack,
@@ -207,17 +214,45 @@ const confirmZIndex = ref(70)
 const confirmOpen = ref(false)
 
 const dialogRef = ref<HTMLElement | null>(null)
+const confirmDialogRef = ref<HTMLElement | null>(null)
 const closeBtnRef = ref<HTMLButtonElement | null>(null)
 const keepEditingBtnRef = ref<HTMLButtonElement | null>(null)
 
 let openerEl: HTMLElement | null = null
-let keydownBound = false
+let listenersBound = false
+
+function getActiveLayerAndContainer(): { activeLayer: string; container: HTMLElement | null } {
+  if (confirmOpen.value) {
+    return { activeLayer: confirmLayerId, container: confirmDialogRef.value }
+  }
+  return { activeLayer: layerId, container: dialogRef.value }
+}
 
 function onWindowKeydown(e: KeyboardEvent) {
-  if (!props.visible || e.key !== 'Escape') return
+  if (!props.visible) return
 
-  const activeLayer = confirmOpen.value ? confirmLayerId : layerId
+  const { activeLayer, container } = getActiveLayerAndContainer()
   if (!panelLayerStack.isTopLayer(activeLayer)) return
+
+  if (e.key === 'Tab') {
+    if (!container) return
+    const focusables = getFocusableElements(container)
+    if (focusables.length === 0) {
+      e.preventDefault()
+      container.focus()
+      return
+    }
+    const activeEl = document.activeElement as HTMLElement | null
+    const currentIdx = activeEl ? focusables.indexOf(activeEl) : -1
+    const targetIdx = computeFocusTrapTarget(focusables.length, currentIdx, e.shiftKey)
+    if (targetIdx !== null) {
+      e.preventDefault()
+      focusables[targetIdx].focus()
+    }
+    return
+  }
+
+  if (e.key !== 'Escape') return
 
   const target = e.target as HTMLElement | null
   // Keep native <select>, date/time pickers, and datalist popups working normally on Escape.
@@ -234,16 +269,41 @@ function onWindowKeydown(e: KeyboardEvent) {
   e.stopPropagation()
 }
 
-function bindKeydown() {
-  if (keydownBound || typeof window === 'undefined') return
-  window.addEventListener('keydown', onWindowKeydown)
-  keydownBound = true
+function onDocumentFocusIn(e: FocusEvent) {
+  if (!props.visible) return
+  const { activeLayer, container } = getActiveLayerAndContainer()
+  if (!container || !panelLayerStack.isTopLayer(activeLayer)) return
+
+  const target = e.target
+  if (target instanceof Node && container.contains(target)) {
+    return
+  }
+
+  // Prevent focus from penetrating to parent modal or background page.
+  if (confirmOpen.value && keepEditingBtnRef.value) {
+    keepEditingBtnRef.value.focus()
+    return
+  }
+  const focusables = getFocusableElements(container)
+  if (focusables.length > 0) {
+    focusables[0].focus()
+  } else {
+    container.focus()
+  }
 }
 
-function unbindKeydown() {
-  if (!keydownBound || typeof window === 'undefined') return
+function bindListeners() {
+  if (listenersBound || typeof window === 'undefined') return
+  window.addEventListener('keydown', onWindowKeydown)
+  document.addEventListener('focusin', onDocumentFocusIn, true)
+  listenersBound = true
+}
+
+function unbindListeners() {
+  if (!listenersBound || typeof window === 'undefined') return
   window.removeEventListener('keydown', onWindowKeydown)
-  keydownBound = false
+  document.removeEventListener('focusin', onDocumentFocusIn, true)
+  listenersBound = false
 }
 
 function openConfirmLayer() {
@@ -304,11 +364,16 @@ watch(
       }
       panelLayerStack.register(layerId)
       panelZIndex.value = panelLayerStack.getZIndex(layerId)
-      bindKeydown()
+      bindListeners()
+      void nextTick(() => {
+        if (dialogRef.value && !dialogRef.value.contains(document.activeElement)) {
+          dialogRef.value.focus()
+        }
+      })
     } else if (!isOpen && wasOpen) {
       closeConfirmLayer(false)
       panelLayerStack.unregister(layerId)
-      unbindKeydown()
+      unbindListeners()
       if (openerEl && openerEl.isConnected) {
         const toRestore = openerEl
         openerEl = null
@@ -326,6 +391,6 @@ watch(
 onBeforeUnmount(() => {
   closeConfirmLayer(false)
   panelLayerStack.unregister(layerId)
-  unbindKeydown()
+  unbindListeners()
 })
 </script>

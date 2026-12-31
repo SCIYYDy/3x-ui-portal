@@ -92,7 +92,8 @@
       @close="closeModal"
     >
       <form @submit.prevent="onSubmit">
-        <div class="grid-2">
+        <fieldset :disabled="submitting || createdWithoutId" class="panel-form-fieldset">
+          <div class="grid-2">
           <div class="form-group">
             <label class="form-label">软件名称</label>
             <input v-model="form.name" class="input" required placeholder="例如：Clash Mi" />
@@ -125,7 +126,7 @@
           <input v-model="form.description" class="input" placeholder="例如：Windows 64 位安装包（内置 Mihomo 内核）" />
         </div>
 
-        <div v-if="mode === 'local' && !editingId" class="form-group">
+        <div v-if="mode === 'local' && !editingId && !createdWithoutId" class="form-group">
           <label class="form-label">选择安装包文件（最大 512MB）</label>
           <input ref="fileInputRef" type="file" class="input" required @change="onFileChange" />
         </div>
@@ -142,29 +143,40 @@
             SHA256: {{ savedDownload.sha256 }}
           </div>
         </div>
-        <div v-else class="form-group">
+        <div v-else-if="mode === 'external'" class="form-group">
           <label class="form-label">外部下载 URL</label>
           <input v-model="form.external_url" type="url" class="input mono" required placeholder="https://example.com/releases/client.exe" />
         </div>
 
         <div class="btn-group" style="justify-content: flex-end;">
-          <button class="btn btn-primary" :disabled="submitting">
-            {{ submitting ? '处理中...' : (editingId ? '保存修改' : (mode === 'local' ? '上传并托管' : '保存外链')) }}
+          <button class="btn btn-primary" :disabled="submitting || createdWithoutId">
+            {{
+              submitting
+                ? '处理中...'
+                : createdWithoutId
+                  ? '已创建（请关闭后重新进入编辑）'
+                  : editingId
+                    ? '保存修改'
+                    : mode === 'local'
+                      ? '上传并托管'
+                      : '保存外链'
+            }}
           </button>
         </div>
+        </fieldset>
       </form>
     </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, apiUpload, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { DownloadItem } from '../../types'
 import { formatBytes, platformLabel } from '../../utils/format'
-import { serializeBaseline } from '../../utils/panelCloseGuard'
+import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
 
 const cachedDownloads = peekApiCache<{ downloads: DownloadItem[] }>('/api/admin/downloads')
 const items = ref<DownloadItem[]>(cachedDownloads?.downloads || [])
@@ -173,6 +185,7 @@ const keyword = ref('')
 const showModal = ref(false)
 const mode = ref<'local' | 'external'>('local')
 const editingId = ref<number | null>(null)
+const createdWithoutId = ref(false)
 const savedDownload = ref<DownloadItem | null>(null)
 const submitting = ref(false)
 const selectedFile = ref<File | null>(null)
@@ -207,21 +220,34 @@ const form = reactive({
   sort_order: 10,
 })
 
-function serializeDownloadForm(): string {
-  const f = selectedFile.value
+function serializeDownloadState(state: typeof form, fileSig: string): string {
   return serializeBaseline({
-    ...form,
-    file_sig: f ? `${f.name}:${f.size}:${f.lastModified}` : '',
+    ...state,
+    file_sig: fileSig,
   })
 }
 
+function serializeDownloadForm(): string {
+  const f = selectedFile.value
+  return serializeDownloadState(form, f ? `${f.name}:${f.size}:${f.lastModified}` : '')
+}
+
+const currentDownloadSnapshot = computed(() => serializeDownloadForm())
+
 const isFormDirty = computed(
-  () => showModal.value && cleanSnapshot.value !== '' && serializeDownloadForm() !== cleanSnapshot.value,
+  () => showModal.value && cleanSnapshot.value !== '' && currentDownloadSnapshot.value !== cleanSnapshot.value,
 )
+
+watch(currentDownloadSnapshot, (next, prev) => {
+  if (showModal.value && prev && next !== prev && next !== cleanSnapshot.value && savedMessage.value) {
+    savedMessage.value = ''
+  }
+})
 
 function closeModal() {
   showModal.value = false
   editingId.value = null
+  createdWithoutId.value = false
   savedDownload.value = null
   selectedFile.value = null
   savedMessage.value = ''
@@ -245,6 +271,7 @@ async function load(force = false) {
 function openModal(m: 'local' | 'external') {
   mode.value = m
   editingId.value = null
+  createdWithoutId.value = false
   savedDownload.value = null
   savedMessage.value = ''
   form.name = ''
@@ -264,72 +291,115 @@ function onFileChange(e: Event) {
 }
 
 async function onSubmit() {
+  if (submitting.value) return
+  if (!editingId.value && createdWithoutId.value) {
+    showToast('安装包已创建但未返回可靠 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
+    return
+  }
+  savedMessage.value = ''
+  const submittedForm = { ...form }
+  const submittedFile = selectedFile.value
+
+  if (!editingId.value && mode.value === 'local' && !submittedFile) {
+    showToast('请选择文件', 'error')
+    return
+  }
+
   submitting.value = true
   try {
     if (editingId.value) {
-      const res = await apiPut<{ download: DownloadItem }>(`/api/admin/downloads/${editingId.value}`, {
-        name: form.name,
-        platform: form.platform,
-        version: form.version,
-        description: form.description,
-        external_url: mode.value === 'external' ? form.external_url : '',
-        sort_order: form.sort_order,
+      const submittedSnapshot = serializeDownloadState(submittedForm, '')
+      const res = await apiPut<{ download?: DownloadItem }>(`/api/admin/downloads/${editingId.value}`, {
+        name: submittedForm.name,
+        platform: submittedForm.platform,
+        version: submittedForm.version,
+        description: submittedForm.description,
+        external_url: mode.value === 'external' ? submittedForm.external_url : '',
+        sort_order: submittedForm.sort_order,
       })
       if (res?.download) {
         savedDownload.value = res.download
       }
-      cleanSnapshot.value = serializeDownloadForm()
-      savedMessage.value = `安装包 #${editingId.value} 信息已更新，可继续编辑或点击右上角 × 关闭`
+      cleanSnapshot.value = submittedSnapshot
+      if (serializeDownloadForm() === submittedSnapshot) {
+        savedMessage.value = `安装包 #${editingId.value} 信息已更新，可继续编辑或点击右上角 × 关闭`
+      }
       showToast('安装包信息已更新')
     } else if (mode.value === 'local') {
-      if (!selectedFile.value) {
-        showToast('请选择文件', 'error')
-        return
-      }
       const fd = new FormData()
-      fd.append('name', form.name)
-      fd.append('platform', form.platform)
-      fd.append('version', form.version)
-      fd.append('description', form.description)
-      fd.append('sort_order', String(form.sort_order))
-      fd.append('file', selectedFile.value)
-      const res = await apiUpload<{ download: DownloadItem }>('/api/admin/downloads', fd)
-      if (res?.download) {
+      fd.append('name', submittedForm.name)
+      fd.append('platform', submittedForm.platform)
+      fd.append('version', submittedForm.version)
+      fd.append('description', submittedForm.description)
+      fd.append('sort_order', String(submittedForm.sort_order))
+      fd.append('file', submittedFile!)
+      const res = await apiUpload<{ download?: DownloadItem }>('/api/admin/downloads', fd)
+      const committedForm = {
+        ...submittedForm,
+        name: res?.download?.name ?? submittedForm.name,
+        platform: res?.download?.platform ?? submittedForm.platform,
+        version: res?.download?.version ?? submittedForm.version,
+        description: res?.download?.description ?? submittedForm.description,
+        sort_order: res?.download?.sort_order ?? submittedForm.sort_order,
+      }
+      if (isReliableEntityId(res?.download?.id)) {
         editingId.value = res.download.id
         savedDownload.value = res.download
-        form.name = res.download.name
-        form.platform = res.download.platform
-        form.version = res.download.version
-        form.description = res.download.description
-        form.sort_order = res.download.sort_order
+      } else {
+        createdWithoutId.value = true
       }
-      selectedFile.value = null
-      if (fileInputRef.value) fileInputRef.value.value = ''
-      cleanSnapshot.value = serializeDownloadForm()
-      savedMessage.value = editingId.value
-        ? `安装包已上传托管（#${editingId.value}），继续修改并保存将更新此记录`
-        : '安装包上传并托管成功，可点击右上角 × 关闭'
-      showToast('安装包上传并托管成功')
+      // Only sync fields that were untouched during flight; preserve any newer edits.
+      if (form.name === submittedForm.name) form.name = committedForm.name
+      if (form.platform === submittedForm.platform) form.platform = committedForm.platform
+      if (form.version === submittedForm.version) form.version = committedForm.version
+      if (form.description === submittedForm.description) form.description = committedForm.description
+      if (form.sort_order === submittedForm.sort_order) form.sort_order = committedForm.sort_order
+      if (selectedFile.value === submittedFile) {
+        selectedFile.value = null
+        if (fileInputRef.value) fileInputRef.value.value = ''
+      }
+      const committedSnapshot = serializeDownloadState(committedForm, '')
+      cleanSnapshot.value = committedSnapshot
+      if (serializeDownloadForm() === committedSnapshot) {
+        savedMessage.value = editingId.value
+          ? `安装包已上传托管（#${editingId.value}），继续修改并保存将更新此记录`
+          : '安装包已上传托管，但服务端未返回记录 ID；为防重复上传，请点击右上角 × 关闭后查看列表'
+      }
+      showToast(createdWithoutId.value ? '安装包已上传（未返回记录 ID，请关闭后查看列表）' : '安装包上传并托管成功')
     } else {
-      const res = await apiPost<{ download: DownloadItem }>('/api/admin/downloads', {
-        ...form,
+      const res = await apiPost<{ download?: DownloadItem }>('/api/admin/downloads', {
+        ...submittedForm,
         storage_mode: 'external',
       })
-      if (res?.download) {
+      const committedForm = {
+        ...submittedForm,
+        name: res?.download?.name ?? submittedForm.name,
+        platform: res?.download?.platform ?? submittedForm.platform,
+        version: res?.download?.version ?? submittedForm.version,
+        description: res?.download?.description ?? submittedForm.description,
+        external_url: res?.download?.external_url ?? submittedForm.external_url,
+        sort_order: res?.download?.sort_order ?? submittedForm.sort_order,
+      }
+      if (isReliableEntityId(res?.download?.id)) {
         editingId.value = res.download.id
         savedDownload.value = res.download
-        form.name = res.download.name
-        form.platform = res.download.platform
-        form.version = res.download.version
-        form.description = res.download.description
-        form.external_url = res.download.external_url
-        form.sort_order = res.download.sort_order
+      } else {
+        createdWithoutId.value = true
       }
-      cleanSnapshot.value = serializeDownloadForm()
-      savedMessage.value = editingId.value
-        ? `外部下载链接已添加（#${editingId.value}），继续修改并保存将更新此记录`
-        : '外部下载链接已添加，可点击右上角 × 关闭'
-      showToast('外部下载链接已添加')
+      if (form.name === submittedForm.name) form.name = committedForm.name
+      if (form.platform === submittedForm.platform) form.platform = committedForm.platform
+      if (form.version === submittedForm.version) form.version = committedForm.version
+      if (form.description === submittedForm.description) form.description = committedForm.description
+      if (form.external_url === submittedForm.external_url) form.external_url = committedForm.external_url
+      if (form.sort_order === submittedForm.sort_order) form.sort_order = committedForm.sort_order
+      const committedSnapshot = serializeDownloadState(committedForm, '')
+      cleanSnapshot.value = committedSnapshot
+      if (serializeDownloadForm() === committedSnapshot) {
+        savedMessage.value = editingId.value
+          ? `外部下载链接已添加（#${editingId.value}），继续修改并保存将更新此记录`
+          : '外部下载链接已添加，但服务端未返回记录 ID；为防重复创建，请点击右上角 × 关闭后查看列表'
+      }
+      showToast(createdWithoutId.value ? '外部下载链接已添加（未返回记录 ID，请关闭后查看列表）' : '外部下载链接已添加')
     }
     await load()
   } catch (err: any) {

@@ -131,6 +131,7 @@
       @close="closeEditModal"
     >
       <form @submit.prevent="onSaveEdit">
+        <fieldset :disabled="saving" class="panel-form-fieldset">
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">状态</label>
@@ -226,7 +227,8 @@
           <div class="btn-group" style="justify-content: flex-end;">
             <button class="btn btn-primary" :disabled="saving">{{ saving ? '同步中...' : '保存并同步 3x-ui' }}</button>
           </div>
-        </form>
+        </fieldset>
+      </form>
     </PanelModal>
 
     <!-- 设备管理弹窗 -->
@@ -345,22 +347,24 @@
       @close="closePwModal"
     >
       <form @submit.prevent="onSavePw">
-        <div class="form-group">
-          <label class="form-label">新密码（至少 6 位）</label>
-          <input v-model="pwModal.password" type="password" minlength="6" required class="input" />
-        </div>
-        <div class="btn-group" style="justify-content: flex-end;">
-          <button class="btn btn-primary" :disabled="pwModal.saving || pwModal.password.length === 0">
-            {{ pwModal.saving ? '重置中...' : '确认重置' }}
-          </button>
-        </div>
+        <fieldset :disabled="pwModal.saving" class="panel-form-fieldset">
+          <div class="form-group">
+            <label class="form-label">新密码（至少 6 位）</label>
+            <input v-model="pwModal.password" type="password" minlength="6" required class="input" />
+          </div>
+          <div class="btn-group" style="justify-content: flex-end;">
+            <button class="btn btn-primary" :disabled="pwModal.saving || pwModal.password.length === 0">
+              {{ pwModal.saving ? '重置中...' : '确认重置' }}
+            </button>
+          </div>
+        </fieldset>
       </form>
     </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGet, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
@@ -404,9 +408,17 @@ function serializeEditForm(): string {
   return serializeBaseline({ ...editForm })
 }
 
+const currentEditSnapshot = computed(() => serializeEditForm())
+
 const isEditDirty = computed(
-  () => editModal.visible && editCleanSnapshot.value !== '' && serializeEditForm() !== editCleanSnapshot.value,
+  () => editModal.visible && editCleanSnapshot.value !== '' && currentEditSnapshot.value !== editCleanSnapshot.value,
 )
+
+watch(currentEditSnapshot, (next, prev) => {
+  if (editModal.visible && prev && next !== prev && next !== editCleanSnapshot.value && editModal.savedMessage) {
+    editModal.savedMessage = ''
+  }
+})
 
 function closeEditModal() {
   editModal.visible = false
@@ -455,6 +467,15 @@ function closePwModal() {
   pwModal.password = ''
   pwModal.savedMessage = ''
 }
+
+watch(
+  () => pwModal.password,
+  (next) => {
+    if (pwModal.visible && next.length > 0 && pwModal.savedMessage) {
+      pwModal.savedMessage = ''
+    }
+  },
+)
 
 const userStats = computed(() => {
   let active = 0
@@ -588,6 +609,9 @@ function onPlanChange() {
 }
 
 async function onSaveEdit() {
+  if (saving.value) return
+  editModal.savedMessage = ''
+
   const limitGB = Number(editForm.traffic_limit_gb)
   const devLimit = Number(editForm.device_limit)
   const extendDays = Number(editForm.extend_days || 0)
@@ -604,70 +628,84 @@ async function onSaveEdit() {
     return
   }
 
+  const submittedForm = { ...editForm }
+  const payload: Record<string, any> = {}
+  const switchingPlan = isPlanSwitching.value
+
+  if (submittedForm.status !== editOriginal.status) {
+    payload.status = submittedForm.status
+  }
+
+  if (switchingPlan) {
+    payload.plan_id = submittedForm.plan_id
+    payload.apply_plan_defaults = true
+    if (!submittedForm.clear_expiry && !(extendDays > 0)) {
+      payload.apply_plan_expiry = submittedForm.apply_plan_expiry
+    }
+    if (manualOverrides.traffic_limit_gb) {
+      payload.traffic_limit_gb = limitGB
+    }
+    if (manualOverrides.device_limit) {
+      payload.device_limit = devLimit
+    }
+  } else {
+    if (manualOverrides.traffic_limit_gb || limitGB !== editOriginal.traffic_limit_gb) {
+      payload.traffic_limit_gb = limitGB
+    }
+    if (manualOverrides.device_limit || devLimit !== editOriginal.device_limit) {
+      payload.device_limit = devLimit
+    }
+  }
+
+  if (submittedForm.clear_expiry) {
+    payload.clear_expiry = true
+  } else if (extendDays > 0) {
+    payload.extend_days = extendDays
+  }
+
   saving.value = true
   try {
-    const payload: Record<string, any> = {}
-    const switchingPlan = isPlanSwitching.value
-
-    if (editForm.status !== editOriginal.status) {
-      payload.status = editForm.status
-    }
-
-    if (switchingPlan) {
-      payload.plan_id = editForm.plan_id
-      payload.apply_plan_defaults = true
-      if (!editForm.clear_expiry && !(extendDays > 0)) {
-        payload.apply_plan_expiry = editForm.apply_plan_expiry
-      }
-      if (manualOverrides.traffic_limit_gb) {
-        payload.traffic_limit_gb = limitGB
-      }
-      if (manualOverrides.device_limit) {
-        payload.device_limit = devLimit
-      }
-    } else {
-      if (manualOverrides.traffic_limit_gb || limitGB !== editOriginal.traffic_limit_gb) {
-        payload.traffic_limit_gb = limitGB
-      }
-      if (manualOverrides.device_limit || devLimit !== editOriginal.device_limit) {
-        payload.device_limit = devLimit
-      }
-    }
-
-    if (editForm.clear_expiry) {
-      payload.clear_expiry = true
-    } else if (extendDays > 0) {
-      payload.extend_days = extendDays
-    }
-
     const res = await apiPut<{ user?: User }>(`/api/admin/users/${editModal.userId}`, payload)
-    if (res?.user) {
-      const savedUser = res.user
-      const savedLimitGB =
-        savedUser.traffic_limit_bytes > 0 ? Number((savedUser.traffic_limit_bytes / 1024 ** 3).toFixed(2)) : 0
-      editOriginal.status = savedUser.status
-      editOriginal.plan_id = savedUser.plan_id || 0
-      editOriginal.traffic_limit_gb = savedLimitGB
-      editOriginal.device_limit = savedUser.device_limit
-      editOriginal.expires_at = savedUser.expires_at || null
+    const committedStatus = res?.user ? res.user.status : submittedForm.status
+    const committedPlanId = res?.user ? res.user.plan_id || 0 : submittedForm.plan_id
+    const committedLimitGB = res?.user
+      ? res.user.traffic_limit_bytes > 0
+        ? Number((res.user.traffic_limit_bytes / 1024 ** 3).toFixed(2))
+        : 0
+      : limitGB
+    const committedDeviceLimit = res?.user ? res.user.device_limit : devLimit
+    const committedExpiresAt = res?.user ? res.user.expires_at || null : editOriginal.expires_at
 
-      editForm.status = savedUser.status
-      editForm.plan_id = savedUser.plan_id || 0
-      editForm.traffic_limit_gb = savedLimitGB
-      editForm.device_limit = savedUser.device_limit
-    } else {
-      editOriginal.status = editForm.status
-      editOriginal.plan_id = editForm.plan_id
-      editOriginal.traffic_limit_gb = limitGB
-      editOriginal.device_limit = devLimit
-    }
-    editForm.extend_days = 0
-    editForm.clear_expiry = false
-    editForm.apply_plan_expiry = false
+    editOriginal.status = committedStatus
+    editOriginal.plan_id = committedPlanId
+    editOriginal.traffic_limit_gb = committedLimitGB
+    editOriginal.device_limit = committedDeviceLimit
+    editOriginal.expires_at = committedExpiresAt
+
+    // Only apply post-save resets/normalization to fields untouched during flight; preserve any newer edits.
+    if (editForm.status === submittedForm.status) editForm.status = committedStatus
+    if (editForm.plan_id === submittedForm.plan_id) editForm.plan_id = committedPlanId
+    if (editForm.traffic_limit_gb === submittedForm.traffic_limit_gb) editForm.traffic_limit_gb = committedLimitGB
+    if (editForm.device_limit === submittedForm.device_limit) editForm.device_limit = committedDeviceLimit
+    if (editForm.extend_days === submittedForm.extend_days) editForm.extend_days = 0
+    if (editForm.clear_expiry === submittedForm.clear_expiry) editForm.clear_expiry = false
+    if (editForm.apply_plan_expiry === submittedForm.apply_plan_expiry) editForm.apply_plan_expiry = false
     manualOverrides.traffic_limit_gb = false
     manualOverrides.device_limit = false
-    editCleanSnapshot.value = serializeEditForm()
-    editModal.savedMessage = `成员「${editModal.username}」配置已保存并同步 3x-ui（到期：${formatShortDate(editOriginal.expires_at)}）`
+
+    const committedBaseline = serializeBaseline({
+      status: committedStatus,
+      plan_id: committedPlanId,
+      traffic_limit_gb: committedLimitGB,
+      device_limit: committedDeviceLimit,
+      extend_days: 0,
+      clear_expiry: false,
+      apply_plan_expiry: false,
+    })
+    editCleanSnapshot.value = committedBaseline
+    if (serializeEditForm() === committedBaseline) {
+      editModal.savedMessage = `成员「${editModal.username}」配置已保存并同步 3x-ui（到期：${formatShortDate(editOriginal.expires_at)}）`
+    }
     showToast('成员信息已更新并同步 3x-ui')
     await load()
   } catch (err: any) {
@@ -770,12 +808,16 @@ function openResetPw(u: User) {
 }
 
 async function onSavePw() {
-  if (!pwModal.password) return
+  if (pwModal.saving || !pwModal.password) return
+  pwModal.savedMessage = ''
+  const submittedPassword = pwModal.password
   pwModal.saving = true
   try {
-    await apiPost(`/api/admin/users/${pwModal.userId}/reset-password`, { new_password: pwModal.password })
-    pwModal.password = ''
-    pwModal.savedMessage = `成员「${pwModal.username}」的登录密码已重置，可点击右上角 × 关闭`
+    await apiPost(`/api/admin/users/${pwModal.userId}/reset-password`, { new_password: submittedPassword })
+    if (pwModal.password === submittedPassword) {
+      pwModal.password = ''
+      pwModal.savedMessage = `成员「${pwModal.username}」的登录密码已重置，可点击右上角 × 关闭`
+    }
     showToast('密码已重置')
   } catch (err: any) {
     showToast(err?.message || '重置密码失败', 'error')

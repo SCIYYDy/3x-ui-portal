@@ -552,7 +552,7 @@ function openUnbindModal(dev: UserDevice) {
 }
 
 async function onConfirmUnbind() {
-  if (!unbindTarget.value) return
+  if (unbinding.value || !unbindTarget.value) return
   unbinding.value = true
   try {
     await apiDelete(`/api/member/devices/${unbindTarget.value.id}`)
@@ -567,6 +567,7 @@ async function onConfirmUnbind() {
 }
 
 async function onConfirmResetSub() {
+  if (resetting.value) return
   resetting.value = true
   try {
     await apiPost('/api/member/reset-sub')

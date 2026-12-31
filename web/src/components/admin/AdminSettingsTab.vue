@@ -1066,12 +1066,26 @@ function serializeAddRuleset(): string {
   })
 }
 
+const currentAddRulesetSnapshot = computed(() => serializeAddRuleset())
+
 const isAddRulesetDirty = computed(
   () =>
     addRulesetModal.visible &&
     addRulesetCleanSnapshot.value !== '' &&
-    serializeAddRuleset() !== addRulesetCleanSnapshot.value,
+    currentAddRulesetSnapshot.value !== addRulesetCleanSnapshot.value,
 )
+
+watch(currentAddRulesetSnapshot, (next, prev) => {
+  if (
+    addRulesetModal.visible &&
+    prev &&
+    next !== prev &&
+    next !== addRulesetCleanSnapshot.value &&
+    addRulesetModal.savedMessage
+  ) {
+    addRulesetModal.savedMessage = ''
+  }
+})
 
 function closeAddRulesetModal() {
   addRulesetModal.visible = false
@@ -1350,6 +1364,7 @@ function openAddRulesetModal() {
 }
 
 function confirmAddRuleset() {
+  addRulesetModal.savedMessage = ''
   const name = addRulesetModal.name.trim().toLowerCase()
   if (!RULESET_NAME_RE.test(name)) {
     showToast('规则集标识名仅支持小写字母、数字、-、_，首字符为字母或数字，最长 32 位', 'error')

@@ -1483,6 +1483,17 @@ a:hover {
   line-height: 1.6;
 }
 
+.modal-box:focus {
+  outline: none;
+}
+
+.panel-form-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
 /* =========================================================
    Markdown Rendered Body
    ========================================================= */

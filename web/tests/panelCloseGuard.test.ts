@@ -5,7 +5,9 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   PanelLayerStack,
+  computeFocusTrapTarget,
   isNativePopupControl,
+  isReliableEntityId,
   serializeBaseline,
   shouldBlockDuplicateCreate,
   shouldPreventSearchEscapeClear,
@@ -217,4 +219,72 @@ test('Portal-wide static audit: all modals use PanelModal and no backdrop or bot
   const css = fs.readFileSync(path.join(WEB_SRC_DIR, 'styles/main.css'), 'utf8')
   const toastZ = Number(css.match(/\.toast-stack\s*\{[\s\S]*?z-index:\s*(\d+)/)?.[1] || 0)
   assert.ok(toastZ >= 200, `expected .toast-stack z-index >= 200, got ${toastZ}`)
+})
+
+test('isReliableEntityId only accepts positive safe integers and rejects missing/invalid create IDs', () => {
+  assert.equal(isReliableEntityId(1), true)
+  assert.equal(isReliableEntityId(42), true)
+  assert.equal(isReliableEntityId(0), false)
+  assert.equal(isReliableEntityId(-5), false)
+  assert.equal(isReliableEntityId(1.5), false)
+  assert.equal(isReliableEntityId(NaN), false)
+  assert.equal(isReliableEntityId(Infinity), false)
+  assert.equal(isReliableEntityId(null), false)
+  assert.equal(isReliableEntityId(undefined), false)
+  assert.equal(isReliableEntityId('3'), false)
+})
+
+test('computeFocusTrapTarget keeps Tab and Shift+Tab strictly inside the active top layer', () => {
+  // 3 focusables: [closeX(0), keepEditing(1), confirmDiscard(2)]
+  assert.equal(computeFocusTrapTarget(3, 2, false), 0) // Tab at last -> wrap to first
+  assert.equal(computeFocusTrapTarget(3, 0, true), 2) // Shift+Tab at first -> wrap to last
+  assert.equal(computeFocusTrapTarget(3, 1, false), null) // middle -> native forward
+  assert.equal(computeFocusTrapTarget(3, 1, true), null) // middle -> native backward
+  assert.equal(computeFocusTrapTarget(3, -1, false), 0) // outside -> pull into first
+  assert.equal(computeFocusTrapTarget(3, -1, true), 2) // outside + Shift -> pull into last
+  assert.equal(computeFocusTrapTarget(0, -1, false), null) // empty container
+})
+
+test('Portal-wide review guard audit: in-flight locks, no port guessing, unapplied batch dirty, stale banner hide, and focus trap', () => {
+  const panelModal = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/PanelModal.vue'), 'utf8')
+  assert.ok(panelModal.includes('savedMessage && !dirty'), 'PanelModal must hide saved banner when form is dirty')
+  assert.ok(panelModal.includes(':inert="confirmOpen || undefined"'), 'PanelModal must mark parent modal inert when confirm layer opens')
+  assert.ok(panelModal.includes('computeFocusTrapTarget'), 'PanelModal must trap Tab focus inside active layer')
+  assert.ok(panelModal.includes('focusin'), 'PanelModal must contain focusin inside active layer')
+
+  // Inbounds must never guess newly created record by port
+  const inbounds = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminInboundsTab.vue'), 'utf8')
+  assert.equal(inbounds.includes('item.port === payload.port'), false, 'AdminInboundsTab must not guess created inbound by port')
+  assert.ok(inbounds.includes('isReliableEntityId('), 'AdminInboundsTab must validate reliable create ID')
+  assert.ok(inbounds.includes('if (saving.value) return'), 'AdminInboundsTab must enforce in-flight submit mutex')
+  assert.ok(inbounds.includes('<fieldset :disabled='), 'AdminInboundsTab must lock form controls during submit')
+
+  // Plans must keep unapplied batch hosts text independent of main save clean baseline
+  const plans = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminPlansTab.vue'), 'utf8')
+  assert.ok(plans.includes('hasUnappliedBatchInput'), 'AdminPlansTab must track unapplied batch input separately')
+  assert.ok(plans.includes('isReliableEntityId('), 'AdminPlansTab must validate reliable create ID')
+  assert.ok(plans.includes('createdWithoutId'), 'AdminPlansTab must guard against create success without ID')
+  assert.ok(plans.includes('if (saving.value) return'), 'AdminPlansTab must enforce in-flight submit mutex')
+  assert.ok(plans.includes('<fieldset :disabled='), 'AdminPlansTab must lock form controls during submit')
+
+  // Tutorials, Downloads, Users, Invites all enforce in-flight lock + mutex + no-ID guard where applicable
+  for (const rel of [
+    'components/admin/AdminTutorialsTab.vue',
+    'components/admin/AdminDownloadsTab.vue',
+  ]) {
+    const content = fs.readFileSync(path.join(WEB_SRC_DIR, rel), 'utf8')
+    assert.ok(content.includes('isReliableEntityId('), `${rel} must validate reliable create ID`)
+    assert.ok(content.includes('createdWithoutId'), `${rel} must guard against create success without ID`)
+    assert.ok(content.includes('<fieldset :disabled='), `${rel} must lock form controls during submit`)
+  }
+
+  const users = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminUsersTab.vue'), 'utf8')
+  assert.ok(users.includes('if (saving.value) return'), 'AdminUsersTab edit must enforce in-flight mutex')
+  assert.ok(users.includes('if (pwModal.saving || !pwModal.password) return'), 'AdminUsersTab pw reset must enforce in-flight mutex')
+  assert.ok(users.includes('<fieldset :disabled="saving"'), 'AdminUsersTab edit must lock form during submit')
+  assert.ok(users.includes('<fieldset :disabled="pwModal.saving"'), 'AdminUsersTab pw reset must lock form during submit')
+
+  const invites = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminInvitesTab.vue'), 'utf8')
+  assert.ok(invites.includes('if (creating.value) return'), 'AdminInvitesTab must enforce in-flight mutex')
+  assert.ok(invites.includes('<fieldset :disabled="creating"'), 'AdminInvitesTab must lock form during submit')
 })

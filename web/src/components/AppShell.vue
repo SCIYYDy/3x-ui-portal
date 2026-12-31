@@ -16,6 +16,7 @@
 
     <!-- 左侧固定侧边栏（严格对齐 3X-UI v3.12.0） -->
     <aside
+      ref="drawerAsideRef"
       class="app-sider"
       :class="{
         'is-collapsed': uiState.siderCollapsed,
@@ -420,12 +421,19 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { authState, logout, showToast } from '../stores/auth'
 import { toggleSiderCollapsed, toggleTheme, uiState } from '../stores/ui'
-import { isNativePopupControl, nextPanelLayerId, panelLayerStack } from '../utils/panelCloseGuard'
+import {
+  computeFocusTrapTarget,
+  getFocusableElements,
+  isNativePopupControl,
+  nextPanelLayerId,
+  panelLayerStack,
+} from '../utils/panelCloseGuard'
 
 const route = useRoute()
 const router = useRouter()
 const mobileDrawerOpen = ref(false)
 const drawerLayerId = nextPanelLayerId('drawer')
+const drawerAsideRef = ref<HTMLElement | null>(null)
 const drawerCloseBtnRef = ref<HTMLButtonElement | null>(null)
 const drawerOpenBtnRef = ref<HTMLButtonElement | null>(null)
 let drawerKeydownBound = false
@@ -439,8 +447,25 @@ const displayBrandName = computed(() => {
 })
 
 function onDrawerWindowKeydown(e: KeyboardEvent) {
-  if (!mobileDrawerOpen.value || e.key !== 'Escape') return
+  if (!mobileDrawerOpen.value) return
   if (!panelLayerStack.isTopLayer(drawerLayerId)) return
+
+  if (e.key === 'Tab') {
+    const container = drawerAsideRef.value
+    if (!container) return
+    const focusables = getFocusableElements(container)
+    if (focusables.length === 0) return
+    const activeEl = document.activeElement as HTMLElement | null
+    const currentIdx = activeEl ? focusables.indexOf(activeEl) : -1
+    const targetIdx = computeFocusTrapTarget(focusables.length, currentIdx, e.shiftKey)
+    if (targetIdx !== null) {
+      e.preventDefault()
+      focusables[targetIdx].focus()
+    }
+    return
+  }
+
+  if (e.key !== 'Escape') return
   if (isNativePopupControl(e.target as HTMLElement | null)) return
   // Esc never closes the mobile navigation drawer
   e.stopPropagation()
