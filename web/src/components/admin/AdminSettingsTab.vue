@@ -1,77 +1,279 @@
 <template>
   <div>
-    <!-- 顶部状态操作条 -->
+    <!-- 顶部标签导航栏（复用 .tabs / .tab-btn，样式对齐运维概览） -->
+    <div class="settings-tabs-bar">
+      <div class="tabs settings-tabs" role="tablist" aria-label="系统设置分组">
+        <button
+          v-for="(tab, idx) in SETTINGS_TABS"
+          :id="`settings-tab-${tab.key}`"
+          :key="tab.key"
+          :ref="(el) => setTabBtnRef(tab.key, el)"
+          type="button"
+          role="tab"
+          class="tab-btn"
+          :class="{ active: activeTab === tab.key }"
+          :aria-selected="activeTab === tab.key"
+          :aria-controls="`settings-panel-${tab.key}`"
+          :tabindex="activeTab === tab.key ? 0 : -1"
+          :data-settings-tab="tab.key"
+          @click="selectTab(tab.key)"
+          @keydown="onTabKeydown($event, idx)"
+        >
+          <span>{{ tab.label }}</span>
+          <span
+            v-if="tabErrorCounts[tab.key] > 0"
+            class="settings-tab-error-badge"
+            :title="`有 ${tabErrorCounts[tab.key]} 项校验错误`"
+          >
+            {{ tabErrorCounts[tab.key] }}
+          </span>
+          <span
+            v-else-if="dirtyTabSet.has(tab.key)"
+            class="settings-tab-dirty-dot"
+            title="有未保存更改"
+            aria-label="有未保存更改"
+          />
+        </button>
+      </div>
+    </div>
+
+    <!-- 顶部状态与保存条 -->
     <div class="status-bar-card">
       <div class="status-bar-left">
-        <strong style="font-size: 14px;">3x-ui 后端连接与站点设置</strong>
-        <span class="status-bar-meta">兼容 3x-ui v3.x（Bearer Token / Session）与 v2.x，支持带子路径面板地址</span>
-        <span v-if="isDirty" class="badge badge-warning">有未保存更改</span>
+        <strong style="font-size: 14px;">系统设置</strong>
+        <span class="status-bar-meta">保存将统一提交各标签页修改；图标上传与规则集操作即时生效</span>
+        <span v-if="isDirty" class="badge badge-warning">未保存：{{ dirtyTabLabels }}</span>
+        <span v-if="totalErrorCount > 0" class="badge badge-danger">{{ totalErrorCount }} 项待修正</span>
+        <span v-if="activeBackgroundTaskText" class="badge badge-info">{{ activeBackgroundTaskText }}</span>
       </div>
       <div class="status-bar-actions">
-        <button class="btn btn-sm" :disabled="testing" @click="onTest">
-          {{ testing ? '测试中...' : '测试连通并拉取入站' }}
-        </button>
-        <button class="btn btn-primary btn-sm" :disabled="saving" @click="onSave">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="onSave">
           {{ saving ? '保存中...' : '保存设置' }}
         </button>
       </div>
     </div>
 
+    <!-- 常驻隐藏文件选择器：切换标签时不卸载，确保上传流程与状态不中断 -->
+    <input
+      ref="siteLogoInputRef"
+      type="file"
+      accept=".png,.ico,.webp,.jpg,.jpeg,image/png,image/x-icon,image/vnd.microsoft.icon,image/webp,image/jpeg"
+      style="display: none;"
+      @change="onSiteLogoSelected"
+    />
+    <input
+      ref="uploadInputRef"
+      type="file"
+      accept=".txt,.yaml,.yml"
+      style="display: none;"
+      @change="onUploadFileSelected"
+    />
+
     <div v-if="loading" class="card" style="color: var(--text-muted);">加载设置中...</div>
     <template v-else>
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">3x-ui 连接与安全策略</h3>
-          </div>
-          <div class="form-group">
-            <label class="form-label">3x-ui Base URL（支持子路径）</label>
-            <input v-model="form.xui.base_url" class="input mono" placeholder="http://127.0.0.1:2053/panel-path" />
-          </div>
-          <div class="grid-2" style="gap: 10px;">
-            <div class="form-group">
-              <label class="form-label">认证方式</label>
-              <select v-model="form.xui.auth_mode" class="select">
-                <option value="session">Session Cookie（用户名+密码）</option>
-                <option value="bearer">Bearer Token（3x-ui v3.x）</option>
-              </select>
+      <!-- 分组 1：基础设置（3x-ui 连接 + 门户与订阅外观） -->
+      <section
+        id="settings-panel-basic"
+        role="tabpanel"
+        aria-labelledby="settings-tab-basic"
+        :hidden="activeTab !== 'basic'"
+        v-show="activeTab === 'basic'"
+      >
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">3x-ui 连接</h3>
+              <button type="button" class="btn btn-sm" :disabled="testing" @click="onTest">
+                {{ testing ? '测试中...' : '测试连通并拉取入站' }}
+              </button>
             </div>
             <div class="form-group">
-              <label class="form-label">API 版本适配</label>
-              <select v-model="form.xui.api_version" class="select">
-                <option value="auto">自动识别（推荐）</option>
-                <option value="v3">强制 v3.x</option>
-                <option value="v2">强制 v2.x</option>
-              </select>
+              <label class="form-label" for="setting-field-xui-base_url">3x-ui Base URL（支持子路径）</label>
+              <input
+                id="setting-field-xui-base_url"
+                v-model="form.xui.base_url"
+                class="input mono"
+                placeholder="http://127.0.0.1:2053/panel-path"
+              />
+              <div class="form-hint">兼容 3x-ui v3.x（Bearer Token / Session）与 v2.x，支持带子路径面板地址。</div>
             </div>
-          </div>
-
-          <template v-if="form.xui.auth_mode === 'bearer'">
-            <div class="form-group">
-              <label class="form-label">API Token {{ apiTokenSet ? '（已配置，留空保持不变）' : '' }}</label>
-              <input v-model="form.xui.api_token" type="password" class="input mono" placeholder="输入新的 Bearer Token" />
-            </div>
-          </template>
-          <template v-else>
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group">
-                <label class="form-label">面板用户名</label>
-                <input v-model="form.xui.username" class="input" placeholder="admin" />
+                <label class="form-label">认证方式</label>
+                <select v-model="form.xui.auth_mode" class="select">
+                  <option value="session">Session Cookie（用户名+密码）</option>
+                  <option value="bearer">Bearer Token（3x-ui v3.x）</option>
+                </select>
               </div>
               <div class="form-group">
-                <label class="form-label">面板密码 {{ xuiPasswordSet ? '（已配置，留空不变）' : '' }}</label>
-                <input v-model="form.xui.password" type="password" class="input" placeholder="输入面板密码" />
+                <label class="form-label">API 版本适配</label>
+                <select v-model="form.xui.api_version" class="select">
+                  <option value="auto">自动识别（推荐）</option>
+                  <option value="v3">强制 v3.x</option>
+                  <option value="v2">强制 v2.x</option>
+                </select>
               </div>
             </div>
-          </template>
 
-          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;">
-            <input v-model="form.xui.insecure_skip_verify" type="checkbox" />
-            跳过 3x-ui 自签 HTTPS 证书校验（insecure_skip_verify）
-          </label>
+            <template v-if="form.xui.auth_mode === 'bearer'">
+              <div class="form-group">
+                <label class="form-label">API Token {{ apiTokenSet ? '（已配置，留空保持不变）' : '' }}</label>
+                <input v-model="form.xui.api_token" type="password" class="input mono" placeholder="输入新的 Bearer Token" />
+              </div>
+            </template>
+            <template v-else>
+              <div class="grid-2" style="gap: 10px;">
+                <div class="form-group">
+                  <label class="form-label">面板用户名</label>
+                  <input v-model="form.xui.username" class="input" placeholder="admin" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">面板密码 {{ xuiPasswordSet ? '（已配置，留空不变）' : '' }}</label>
+                  <input v-model="form.xui.password" type="password" class="input" placeholder="输入面板密码" />
+                </div>
+              </div>
+            </template>
 
-          <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-subtle);">
-            <h4 style="margin: 0 0 10px; font-size: 14px;">HWID 设备管控与节点探活</h4>
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;">
+              <input v-model="form.xui.insecure_skip_verify" type="checkbox" />
+              跳过 3x-ui 自签 HTTPS 证书校验（insecure_skip_verify）
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">门户与订阅外观</h3>
+            </div>
+            <div class="grid-2" style="gap: 10px;">
+              <div class="form-group">
+                <label class="form-label" for="setting-field-site_name">站点名称</label>
+                <input id="setting-field-site_name" v-model="form.site_name" class="input" placeholder="Portal" />
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="setting-field-sub_title">订阅 Profile 标题</label>
+                <input id="setting-field-sub_title" v-model="form.sub_title" class="input" placeholder="团队节点订阅" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="form-label">浏览器标签页图标（Tab Logo）</label>
+              <div class="site-logo-panel">
+                <div class="site-logo-preview-group">
+                  <div class="site-logo-thumb" :class="{ 'is-empty': !siteLogoUrl }">
+                    <img v-if="siteLogoUrl" :src="siteLogoUrl" alt="Tab Logo 预览" class="site-logo-thumb-img" />
+                    <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9" />
+                      <path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+                    </svg>
+                  </div>
+                  <div class="site-logo-tab-mock" title="浏览器标签页效果预览">
+                    <img v-if="siteLogoUrl" :src="siteLogoUrl" alt="" class="site-logo-tab-icon" />
+                    <span v-else class="site-logo-tab-dot" />
+                    <span class="site-logo-tab-title">{{ form.site_name || 'Portal' }}</span>
+                  </div>
+                  <span v-if="!siteLogoUrl" class="site-logo-status-text">使用默认图标</span>
+                </div>
+                <div class="site-logo-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="siteLogoUploading || siteLogoDeleting"
+                    @click="triggerSiteLogoUpload"
+                  >
+                    {{ siteLogoUploading ? '上传中...' : '上传图标' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="!siteLogoUrl || siteLogoUploading || siteLogoDeleting"
+                    @click="onDeleteSiteLogo"
+                  >
+                    {{ siteLogoDeleting ? '恢复中...' : '恢复默认' }}
+                  </button>
+                </div>
+              </div>
+              <div class="form-hint">支持 PNG / ICO / WebP / JPG（最大 2 MB，推荐 64×64 或 128×128 正方形），上传后立即生效并持久保存在数据目录。</div>
+            </div>
+            <div class="grid-2" style="gap: 10px;">
+              <div class="form-group">
+                <label class="form-label">Clash 订阅文件名（不含 .yaml）</label>
+                <input v-model="form.clash_profile_name" class="input mono" placeholder="portal-clash" />
+                <div class="form-hint">留空按站点名清洗生成，响应头无多余引号，兼容 Clash Verge。</div>
+              </div>
+              <div class="form-group">
+                <label class="form-label">订阅客户端更新周期（小时）</label>
+                <input v-model.number="form.sub_update_interval" type="number" min="1" class="input mono" />
+              </div>
+            </div>
+            <div class="grid-2" style="gap: 10px;">
+              <div class="form-group">
+                <label class="form-label">门户对外访问域名（生成订阅与规则集链接用）</label>
+                <input v-model="form.public_base_url" class="input mono" placeholder="https://portal.example.com" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">默认对外节点域名（可选兜底）</label>
+                <input v-model="form.default_public_host" class="input mono" placeholder="node.example.com" />
+              </div>
+            </div>
+            <div class="form-group" style="margin-bottom: 0;">
+              <label class="form-label">站点公告</label>
+              <textarea v-model="form.announcement" class="textarea" style="min-height: 96px;" />
+            </div>
+          </div>
+        </div>
+
+        <div v-if="testInbounds.length > 0" class="card" style="margin-top: 12px;">
+          <div class="card-header">
+            <h3 class="card-title">已拉取到的 3x-ui 入站列表（共 {{ testInbounds.length }} 个）</h3>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>备注</th>
+                  <th>协议</th>
+                  <th>监听地址:端口</th>
+                  <th>传输 / 安全</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="inb in testInbounds" :key="inb.id">
+                  <td class="mono">{{ inb.id }}</td>
+                  <td><strong>{{ inb.remark }}</strong></td>
+                  <td><span class="badge badge-purple">{{ inb.protocol }}</span></td>
+                  <td class="mono">{{ inb.listen || '0.0.0.0' }}:{{ inb.port }}</td>
+                  <td>
+                    <div style="display: flex; align-items: center; gap: 4px;">
+                      <span class="badge badge-success">{{ inb.network.toUpperCase() }}</span>
+                      <span v-if="inb.security && inb.security !== 'none'" class="badge badge-info">{{ inb.security.toUpperCase() }}</span>
+                    </div>
+                  </td>
+                  <td>
+                    <span class="badge" :class="inb.enable ? 'badge-success' : 'badge-muted'">
+                      {{ inb.enable ? '启用' : '停用' }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 分组 2：设备监控（HWID 设备管控与节点探活 + 网卡流量监控设置） -->
+      <section
+        id="settings-panel-monitor"
+        role="tabpanel"
+        aria-labelledby="settings-tab-monitor"
+        :hidden="activeTab !== 'monitor'"
+        v-show="activeTab === 'monitor'"
+      >
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">HWID 设备管控与节点探活</h3>
+            </div>
             <div class="form-group">
               <label class="form-label">HWID 设备校验模式</label>
               <select v-model="form.hwid_enforce_mode" class="select">
@@ -86,8 +288,9 @@
             </div>
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group" style="margin-bottom: 0;">
-                <label class="form-label">成员每 7 天自助解绑上限</label>
+                <label class="form-label" for="setting-field-self_unbind_weekly_limit">成员每 7 天自助解绑上限</label>
                 <input
+                  id="setting-field-self_unbind_weekly_limit"
                   v-model.number="form.self_unbind_weekly_limit"
                   type="number"
                   min="0"
@@ -98,8 +301,9 @@
                 <div v-else class="form-hint">默认 2 次；设为 0 仅管理员可操作。</div>
               </div>
               <div class="form-group" style="margin-bottom: 0;">
-                <label class="form-label">单机节点探活间隔（秒）</label>
+                <label class="form-label" for="setting-field-probe_interval_seconds">单机节点探活间隔（秒）</label>
                 <input
+                  id="setting-field-probe_interval_seconds"
                   v-model.number="form.probe_interval_seconds"
                   type="number"
                   min="10"
@@ -112,12 +316,15 @@
             </div>
           </div>
 
-          <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-subtle);">
-            <h4 style="margin: 0 0 10px; font-size: 14px;">网卡流量监控设置</h4>
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">网卡流量监控设置</h3>
+            </div>
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group">
-                <label class="form-label">采样周期（秒）</label>
+                <label class="form-label" for="setting-field-traffic_sample_interval_seconds">采样周期（秒）</label>
                 <input
+                  id="setting-field-traffic_sample_interval_seconds"
                   v-model.number="form.traffic_sample_interval_seconds"
                   type="number"
                   min="30"
@@ -128,8 +335,9 @@
                 <div v-else class="form-hint">默认 300 秒（5 分钟，最低 30 秒）。</div>
               </div>
               <div class="form-group">
-                <label class="form-label">网卡双向折算系数（1.0–4.0）</label>
+                <label class="form-label" for="setting-field-traffic_nic_factor">网卡双向折算系数（1.0–4.0）</label>
                 <input
+                  id="setting-field-traffic_nic_factor"
                   v-model.number="form.traffic_nic_factor"
                   type="number"
                   min="1"
@@ -144,8 +352,9 @@
             </div>
             <div class="grid-2" style="gap: 10px;">
               <div class="form-group" style="margin-bottom: 0;">
-                <label class="form-label">非节点异常告警占比（%）</label>
+                <label class="form-label" for="setting-field-traffic_alert_ratio_percent">非节点异常告警占比（%）</label>
                 <input
+                  id="setting-field-traffic_alert_ratio_percent"
                   v-model.number="form.traffic_alert_ratio_percent"
                   type="number"
                   min="1"
@@ -157,8 +366,9 @@
                 <div v-else class="form-hint">默认 30%，超过占比且达阈值时触发警告徽章。</div>
               </div>
               <div class="form-group" style="margin-bottom: 0;">
-                <label class="form-label">非节点告警最低流量阈值（MB）</label>
+                <label class="form-label" for="setting-field-traffic_alert_min_mb">非节点告警最低流量阈值（MB）</label>
                 <input
+                  id="setting-field-traffic_alert_min_mb"
                   v-model.number="form.traffic_alert_min_mb"
                   type="number"
                   min="0"
@@ -171,595 +381,489 @@
             </div>
           </div>
         </div>
+      </section>
 
+      <!-- 分组 3：Clash 参数（自动测速与传输优化） -->
+      <section
+        id="settings-panel-clash"
+        role="tabpanel"
+        aria-labelledby="settings-tab-clash"
+        :hidden="activeTab !== 'clash'"
+        v-show="activeTab === 'clash'"
+      >
         <div class="card">
           <div class="card-header">
-            <h3 class="card-title">门户与订阅外观</h3>
+            <h3 class="card-title">Clash 订阅参数与自动测速（auto）策略组</h3>
+            <span class="status-bar-meta">DNS 默认采用国内 DoH + UDP Bootstrap，已移除不可达海外 fallback</span>
           </div>
-          <div class="grid-2" style="gap: 10px;">
+          <div class="grid-4" style="gap: 10px;">
             <div class="form-group">
-              <label class="form-label">站点名称</label>
-              <input v-model="form.site_name" class="input" placeholder="Portal" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">订阅 Profile 标题</label>
-              <input v-model="form.sub_title" class="input" placeholder="团队节点订阅" />
-            </div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">浏览器标签页图标（Tab Logo）</label>
-            <div class="site-logo-panel">
-              <div class="site-logo-preview-group">
-                <div class="site-logo-thumb" :class="{ 'is-empty': !siteLogoUrl }">
-                  <img v-if="siteLogoUrl" :src="siteLogoUrl" alt="Tab Logo 预览" class="site-logo-thumb-img" />
-                  <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="9" />
-                    <path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
-                  </svg>
-                </div>
-                <div class="site-logo-tab-mock" title="浏览器标签页效果预览">
-                  <img v-if="siteLogoUrl" :src="siteLogoUrl" alt="" class="site-logo-tab-icon" />
-                  <span v-else class="site-logo-tab-dot" />
-                  <span class="site-logo-tab-title">{{ form.site_name || 'Portal' }}</span>
-                </div>
-                <span v-if="!siteLogoUrl" class="site-logo-status-text">使用默认图标</span>
-              </div>
-              <div class="site-logo-actions">
-                <input
-                  ref="siteLogoInputRef"
-                  type="file"
-                  accept=".png,.ico,.webp,.jpg,.jpeg,image/png,image/x-icon,image/vnd.microsoft.icon,image/webp,image/jpeg"
-                  style="display: none;"
-                  @change="onSiteLogoSelected"
-                />
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="siteLogoUploading || siteLogoDeleting"
-                  @click="triggerSiteLogoUpload"
-                >
-                  {{ siteLogoUploading ? '上传中...' : '上传图标' }}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="!siteLogoUrl || siteLogoUploading || siteLogoDeleting"
-                  @click="onDeleteSiteLogo"
-                >
-                  {{ siteLogoDeleting ? '恢复中...' : '恢复默认' }}
-                </button>
-              </div>
-            </div>
-            <div class="form-hint">支持 PNG / ICO / WebP / JPG（最大 2 MB，推荐 64×64 或 128×128 正方形），上传后立即生效并持久保存在数据目录。</div>
-          </div>
-          <div class="grid-2" style="gap: 10px;">
-            <div class="form-group">
-              <label class="form-label">Clash 订阅文件名（不含 .yaml）</label>
-              <input v-model="form.clash_profile_name" class="input mono" placeholder="portal-clash" />
-              <div class="form-hint">留空按站点名清洗生成，响应头无多余引号，兼容 Clash Verge。</div>
+              <label class="form-label" for="setting-field-clash_auto_group_name">auto 策略组名称</label>
+              <input id="setting-field-clash_auto_group_name" v-model="form.clash_auto_group_name" class="input mono" placeholder="auto" />
+              <div class="form-hint">修改后「分流规则」中的目标策略组下拉与校验会实时同步。</div>
             </div>
             <div class="form-group">
-              <label class="form-label">订阅客户端更新周期（小时）</label>
-              <input v-model.number="form.sub_update_interval" type="number" min="1" class="input mono" />
-            </div>
-          </div>
-          <div class="grid-2" style="gap: 10px;">
-            <div class="form-group">
-              <label class="form-label">门户对外访问域名（生成订阅与规则集链接用）</label>
-              <input v-model="form.public_base_url" class="input mono" placeholder="https://portal.example.com" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">默认对外节点域名（可选兜底）</label>
-              <input v-model="form.default_public_host" class="input mono" placeholder="node.example.com" />
-            </div>
-          </div>
-          <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label">站点公告</label>
-            <textarea v-model="form.announcement" class="textarea" style="min-height: 112px;" />
-            <div class="form-hint">Clash 自定义分流规则与自托管规则集已统一收拢至下方「Clash 分流规则」卡片，按真实匹配优先级管理。</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Clash 自动测速与传输优化 -->
-      <div class="card" style="margin-top: 12px;">
-        <div class="card-header">
-          <h3 class="card-title">Clash 订阅参数与自动测速（auto）策略组</h3>
-          <span class="status-bar-meta">DNS 默认采用国内 DoH + UDP Bootstrap，已移除不可达海外 fallback</span>
-        </div>
-        <div class="grid-4" style="gap: 10px;">
-          <div class="form-group">
-            <label class="form-label">auto 策略组名称</label>
-            <input v-model="form.clash_auto_group_name" class="input mono" placeholder="auto" />
-            <div class="form-hint">修改后下方规则目标下拉与校验会实时同步。</div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">测速间隔（秒，60–3600）</label>
-            <input
-              v-model.number="form.clash_auto_interval"
-              type="number"
-              min="60"
-              max="3600"
-              class="input mono"
-              :class="{ 'is-invalid': Boolean(fieldErrors.clash_auto_interval) }"
-            />
-            <div v-if="fieldErrors.clash_auto_interval" class="form-error">{{ fieldErrors.clash_auto_interval }}</div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">容差阈值（ms，0–500）</label>
-            <input
-              v-model.number="form.clash_auto_tolerance"
-              type="number"
-              min="0"
-              max="500"
-              class="input mono"
-              :class="{ 'is-invalid': Boolean(fieldErrors.clash_auto_tolerance) }"
-            />
-            <div v-if="fieldErrors.clash_auto_tolerance" class="form-error">{{ fieldErrors.clash_auto_tolerance }}</div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">单次超时（ms，500–10000）</label>
-            <input
-              v-model.number="form.clash_auto_timeout"
-              type="number"
-              min="500"
-              max="10000"
-              class="input mono"
-              :class="{ 'is-invalid': Boolean(fieldErrors.clash_auto_timeout) }"
-            />
-            <div v-if="fieldErrors.clash_auto_timeout" class="form-error">{{ fieldErrors.clash_auto_timeout }}</div>
-          </div>
-        </div>
-        <div class="grid-2" style="gap: 10px;">
-          <div class="form-group">
-            <label class="form-label">auto 测速 URL</label>
-            <input v-model="form.clash_auto_url" class="input mono" placeholder="https://www.gstatic.com/generate_204" />
-          </div>
-          <div class="form-group">
-            <label class="form-label">默认 gRPC User-Agent（过 Cloudflare 边缘防 403）</label>
-            <input v-model="form.clash_grpc_user_agent" class="input mono" placeholder="留空自动使用 Chrome 桌面端 UA" />
-          </div>
-        </div>
-        <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: center;">
-          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;">
-            <input v-model="form.clash_auto_lazy" type="checkbox" />
-            启用惰性测速（lazy: true，有流量时才触发测速）
-          </label>
-          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;">
-            <input v-model="form.clash_ws_early_data" type="checkbox" />
-            启用 WS 0-RTT Early Data（max-early-data: 2048）
-          </label>
-        </div>
-      </div>
-
-      <!-- 统一卡片：Clash 分流规则（按真实生效优先级从上到下排布） -->
-      <div class="card" style="margin-top: 12px;">
-        <div class="card-header" style="flex-wrap: wrap; gap: 8px;">
-          <div>
-            <h3 class="card-title">Clash 分流规则</h3>
-            <div class="form-hint" style="margin: 2px 0 0; line-height: 1.55;">
-              按实际生效优先级从上到下排布。默认托管规则集上游为
-              <a
-                href="https://github.com/Loyalsoldier/clash-rules"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="inline-link"
-              >Loyalsoldier/clash-rules</a>，由本门户拉取缓存并通过 <span class="mono">/clash-rules/*.txt</span> 免登录只读托管，客户端无需直连 GitHub。
-            </div>
-          </div>
-          <div class="btn-group">
-            <button type="button" class="btn btn-sm" :disabled="rulesetsLoading" @click="loadRulesets(true)">
-              {{ rulesetsLoading ? '刷新中...' : '刷新状态' }}
-            </button>
-            <button type="button" class="btn btn-sm" @click="restoreDefaultFiveRulesets">恢复默认 5 套</button>
-            <button type="button" class="btn btn-primary btn-sm" :disabled="syncingAll" @click="onSyncAllRulesets">
-              {{ syncingAll ? '同步中...' : '立即全量同步' }}
-            </button>
-          </div>
-        </div>
-
-        <!-- 顶部控制栏 -->
-        <div class="grid-3" style="gap: 10px; margin-bottom: 14px;">
-          <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label">规则模式</label>
-            <select v-model="form.clash_ruleset_mode" class="select">
-              <option value="managed">托管规则集 + 前置自定义规则（推荐）</option>
-              <option value="manual">纯手动规则模式（仅使用下方自定义规则）</option>
-            </select>
-          </div>
-          <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label">自动同步周期（小时，0 仅手动）</label>
-            <input
-              v-model.number="form.clash_ruleset_sync_hours"
-              type="number"
-              min="0"
-              max="720"
-              class="input mono"
-              :class="{ 'is-invalid': Boolean(fieldErrors.clash_ruleset_sync_hours) }"
-            />
-            <div v-if="fieldErrors.clash_ruleset_sync_hours" class="form-error">{{ fieldErrors.clash_ruleset_sync_hours }}</div>
-          </div>
-          <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label">统一镜像前缀快捷应用（可选）</label>
-            <div style="display: flex; gap: 6px;">
-              <input v-model="mirrorPrefix" class="input mono" placeholder="https://mirror.example.com/" />
-              <button type="button" class="btn btn-sm" style="white-space: nowrap;" @click="applyMirrorPrefix">应用</button>
-              <button type="button" class="btn btn-sm" style="white-space: nowrap;" @click="resetDefaultRulesetURLs">重置</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- 区块 ①：前置自定义规则 -->
-        <div class="rules-section">
-          <div class="rules-section-header">
-            <div>
-              <h4 class="rules-section-title">
-                <span class="rules-step-badge">1</span>
-                <span>
-                  {{
-                    form.clash_ruleset_mode === 'managed'
-                      ? '前置自定义规则（高优先级，排在托管规则集之前生效）'
-                      : '手动分流规则（纯手动模式下全权接管，留空使用内置国内直连规则）'
-                  }}
-                </span>
-              </h4>
-              <div class="form-hint" style="margin: 3px 0 0 28px;">
-                支持上方单行快捷插入或直接批量粘贴；保存时服务端严格按 Mihomo 语法校验、自动去除完全重复规则并干跑 YAML。
-              </div>
-            </div>
-          </div>
-
-          <!-- 单行快捷插入表单 -->
-          <div class="rules-quick-bar">
-            <select v-model="quickRule.type" class="select mono rules-quick-type" aria-label="规则类型">
-              <option v-for="rt in QUICK_INSERT_RULE_TYPES" :key="rt" :value="rt">{{ rt }}</option>
-            </select>
-
-            <input
-              v-model="quickRule.value"
-              class="input mono rules-quick-value"
-              :list="quickRule.type === 'RULE-SET' ? 'enabled-rulesets-datalist' : undefined"
-              :placeholder="ruleValuePlaceholder(quickRule.type)"
-              @keydown.enter.prevent="insertQuickRule"
-            />
-            <datalist id="enabled-rulesets-datalist">
-              <option v-for="rs in enabledRulesetOptions" :key="rs.name" :value="rs.name" />
-            </datalist>
-
-            <select v-model="quickRule.target" class="select rules-quick-target" aria-label="目标策略组">
-              <optgroup v-if="proxyGroupTargets.length > 0" label="订阅策略组（动态）">
-                <option v-for="t in proxyGroupTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
-              </optgroup>
-              <optgroup v-if="actionTargets.length > 0" label="Mihomo 内置动作">
-                <option v-for="t in actionTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
-              </optgroup>
-            </select>
-
-            <label
-              class="rules-no-resolve"
-              :class="{ 'is-disabled': !quickRuleAllowsNoResolve }"
-              :title="quickRuleAllowsNoResolve ? '避免本地 DNS 泄漏（适用于 IP / GEOIP / RULE-SET）' : '当前规则类型不支持 no-resolve'"
-            >
+              <label class="form-label" for="setting-field-clash_auto_interval">测速间隔（秒，60–3600）</label>
               <input
-                v-model="quickRule.noResolve"
-                type="checkbox"
-                :disabled="!quickRuleAllowsNoResolve"
+                id="setting-field-clash_auto_interval"
+                v-model.number="form.clash_auto_interval"
+                type="number"
+                min="60"
+                max="3600"
+                class="input mono"
+                :class="{ 'is-invalid': Boolean(fieldErrors.clash_auto_interval) }"
               />
-              <span class="mono">no-resolve</span>
-            </label>
-
-            <button type="button" class="btn btn-primary btn-sm" @click="insertQuickRule">+ 插入规则</button>
-          </div>
-
-          <!-- 原生等宽文本框 -->
-          <textarea
-            v-model="form.clash_rules_template"
-            class="textarea mono"
-            style="min-height: 150px; font-size: 12.5px; line-height: 1.55;"
-            :placeholder="
-              form.clash_ruleset_mode === 'managed'
-                ? `# 示例（支持 # 注释与空行）\nDOMAIN-SUFFIX,corp.example.com,DIRECT\nDOMAIN-SUFFIX,custom.example.org,${selectGroupName}`
-                : `DOMAIN-SUFFIX,example.com,DIRECT\nGEOIP,CN,DIRECT\nMATCH,${fallbackGroupName}`
-            "
-          />
-
-          <!-- 实时解析与校验反馈 -->
-          <div class="rules-feedback-bar">
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-              <span class="badge badge-info">有效规则 {{ rulesAnalysis.validCount }} 条</span>
-              <span v-if="combinedRuleErrors.length > 0" class="badge badge-danger">
-                语法 / 冲突错误 {{ combinedRuleErrors.length }} 处
-              </span>
-              <span v-else class="badge badge-success">语法校验通过</span>
-              <span v-if="rulesAnalysis.duplicates.length > 0" class="badge badge-warning">
-                发现 {{ rulesAnalysis.duplicates.length }} 条重复（保存时自动去重）
-              </span>
+              <div v-if="fieldErrors.clash_auto_interval" class="form-error">{{ fieldErrors.clash_auto_interval }}</div>
             </div>
-
-            <button
-              v-if="rulesAnalysis.hasProxyTypo"
-              type="button"
-              class="btn btn-outline-primary btn-sm"
-              @click="onReplaceProxyTypo"
-            >
-              一键将 PROXY 替换为 {{ selectGroupName }}
-            </button>
+            <div class="form-group">
+              <label class="form-label" for="setting-field-clash_auto_tolerance">容差阈值（ms，0–500）</label>
+              <input
+                id="setting-field-clash_auto_tolerance"
+                v-model.number="form.clash_auto_tolerance"
+                type="number"
+                min="0"
+                max="500"
+                class="input mono"
+                :class="{ 'is-invalid': Boolean(fieldErrors.clash_auto_tolerance) }"
+              />
+              <div v-if="fieldErrors.clash_auto_tolerance" class="form-error">{{ fieldErrors.clash_auto_tolerance }}</div>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="setting-field-clash_auto_timeout">单次超时（ms，500–10000）</label>
+              <input
+                id="setting-field-clash_auto_timeout"
+                v-model.number="form.clash_auto_timeout"
+                type="number"
+                min="500"
+                max="10000"
+                class="input mono"
+                :class="{ 'is-invalid': Boolean(fieldErrors.clash_auto_timeout) }"
+              />
+              <div v-if="fieldErrors.clash_auto_timeout" class="form-error">{{ fieldErrors.clash_auto_timeout }}</div>
+            </div>
           </div>
-
-          <div v-if="rulesAnalysis.matchTruncationLine !== null" class="rules-feedback-list is-warning">
-            <strong>MATCH 截断提醒：</strong>
-            第 {{ rulesAnalysis.matchTruncationLine }} 行包含 <code>MATCH</code> 兜底规则，其后的
-            {{ form.clash_ruleset_mode === 'managed' ? '自定义规则与下方自托管规则集' : '后续自定义规则' }}
-            将不会被匹配到；如非刻意全量接管，请移除或将其置于末尾。
+          <div class="grid-2" style="gap: 10px;">
+            <div class="form-group">
+              <label class="form-label" for="setting-field-clash_auto_url">auto 测速 URL</label>
+              <input
+                id="setting-field-clash_auto_url"
+                v-model="form.clash_auto_url"
+                class="input mono"
+                :class="{ 'is-invalid': Boolean(fieldErrors.clash_auto_url) }"
+                placeholder="https://www.gstatic.com/generate_204"
+              />
+              <div v-if="fieldErrors.clash_auto_url" class="form-error">{{ fieldErrors.clash_auto_url }}</div>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="setting-field-clash_grpc_user_agent">默认 gRPC User-Agent（过 Cloudflare 边缘防 403）</label>
+              <input id="setting-field-clash_grpc_user_agent" v-model="form.clash_grpc_user_agent" class="input mono" placeholder="留空自动使用 Chrome 桌面端 UA" />
+            </div>
           </div>
-
-          <div v-if="combinedRuleErrors.length > 0" class="rules-feedback-list is-error">
-            <strong>请修正以下错误后再保存：</strong>
-            <ul>
-              <li v-for="(err, idx) in combinedRuleErrors" :key="`${err.line}-${idx}`">
-                {{ err.message }}
-              </li>
-            </ul>
-          </div>
-
-          <div v-if="rulesAnalysis.duplicates.length > 0" class="rules-feedback-list is-warning">
-            <strong>检测到完全重复规则（保存时将自动去重，保留首次出现优先级）：</strong>
-            <ul>
-              <li v-for="dup in rulesAnalysis.duplicates" :key="`${dup.line}-${dup.firstLine}`">
-                第 {{ dup.line }} 行与第 {{ dup.firstLine }} 行重复：<span class="mono">{{ dup.rule }}</span>
-              </li>
-            </ul>
+          <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: center;">
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;">
+              <input v-model="form.clash_auto_lazy" type="checkbox" />
+              启用惰性测速（lazy: true，有流量时才触发测速）
+            </label>
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;">
+              <input v-model="form.clash_ws_early_data" type="checkbox" />
+              启用 WS 0-RTT Early Data（max-early-data: 2048）
+            </label>
           </div>
         </div>
+      </section>
 
-        <!-- 区块 ②：自托管规则集（managed 模式下展示与生效） -->
-        <div v-if="form.clash_ruleset_mode === 'managed'" class="rules-section">
-          <div class="rules-section-header">
+      <!-- 分组 4：分流规则（按真实生效优先级从上到下排布） -->
+      <section
+        id="settings-panel-rules"
+        role="tabpanel"
+        aria-labelledby="settings-tab-rules"
+        :hidden="activeTab !== 'rules'"
+        v-show="activeTab === 'rules'"
+      >
+        <div class="card">
+          <div class="card-header" style="flex-wrap: wrap; gap: 8px;">
             <div>
-              <h4 class="rules-section-title">
-                <span class="rules-step-badge">2</span>
-                <span>自托管规则集（<span class="mono">RULE-SET</span>，按表格从上到下顺序生成并匹配）</span>
-              </h4>
-              <div class="form-hint" style="margin: 3px 0 0 28px;">
-                支持自由增删、启停、调整匹配顺序及自定义目标策略组；仅「已启用且已缓存就绪」的规则集写入订阅 YAML。
+              <h3 class="card-title">Clash 分流规则</h3>
+              <div class="form-hint" style="margin: 2px 0 0; line-height: 1.55;">
+                按实际生效优先级从上到下排布。默认托管规则集上游为
+                <a
+                  href="https://github.com/Loyalsoldier/clash-rules"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-link"
+                >Loyalsoldier/clash-rules</a>，由本门户拉取缓存并通过 <span class="mono">/clash-rules/*.txt</span> 免登录只读托管，客户端无需直连 GitHub。
               </div>
             </div>
-            <button type="button" class="btn btn-outline-primary btn-sm" @click="openAddRulesetModal">
-              + 添加托管规则集
-            </button>
+            <div class="btn-group">
+              <button type="button" class="btn btn-sm" :disabled="rulesetsLoading" @click="loadRulesets(true)">
+                {{ rulesetsLoading ? '刷新中...' : '刷新状态' }}
+              </button>
+              <button type="button" class="btn btn-sm" @click="restoreDefaultFiveRulesets">恢复默认 5 套</button>
+              <button type="button" class="btn btn-primary btn-sm" :disabled="syncingAll" @click="onSyncAllRulesets">
+                {{ syncingAll ? '同步中...' : '立即全量同步' }}
+              </button>
+            </div>
           </div>
 
-          <input
-            ref="uploadInputRef"
-            type="file"
-            accept=".txt,.yaml,.yml"
-            style="display: none;"
-            @change="onUploadFileSelected"
-          />
-
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th style="width: 78px;">顺序</th>
-                  <th style="width: 58px;">启用</th>
-                  <th>规则集 / 行为</th>
-                  <th style="min-width: 170px;">匹配目标</th>
-                  <th>来源与状态</th>
-                  <th style="min-width: 240px;">上游拉取地址</th>
-                  <th>规则数 / 上次同步</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="(rs, idx) in form.clash_rulesets" :key="rs.name">
-                  <td>
-                    <div class="rules-order-cell">
-                      <button
-                        type="button"
-                        class="rules-order-btn"
-                        title="上移"
-                        :disabled="idx === 0"
-                        @click="moveRuleset(idx, -1)"
-                      >
-                        ↑
-                      </button>
-                      <button
-                        type="button"
-                        class="rules-order-btn"
-                        title="下移"
-                        :disabled="idx === form.clash_rulesets.length - 1"
-                        @click="moveRuleset(idx, 1)"
-                      >
-                        ↓
-                      </button>
-                    </div>
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      role="switch"
-                      class="ant-switch"
-                      :class="{ 'is-checked': rs.enabled }"
-                      :aria-checked="rs.enabled"
-                      :title="rs.enabled ? '点击停用该规则集' : '点击启用该规则集'"
-                      @click="rs.enabled = !rs.enabled"
-                    >
-                      <span class="ant-switch-handle" />
-                    </button>
-                  </td>
-                  <td>
-                    <strong class="mono">{{ rs.name }}</strong>
-                    <div style="margin-top: 4px;">
-                      <select
-                        v-model="form.clash_rulesets[idx].behavior"
-                        class="select mono"
-                        style="height: 26px; font-size: 11.5px; padding: 0 6px; width: 102px;"
-                      >
-                        <option value="domain">domain</option>
-                        <option value="ipcidr">ipcidr</option>
-                        <option value="classical">classical</option>
-                      </select>
-                    </div>
-                  </td>
-                  <td>
-                    <select
-                      v-model="form.clash_rulesets[idx].target"
-                      class="select"
-                      style="height: 30px; font-size: 12.5px;"
-                    >
-                      <option
-                        v-if="rs.target && !effectiveRuleTargets.some((t) => t.value === rs.target)"
-                        :value="rs.target"
-                      >
-                        {{ rs.target }}（当前无效，请重选）
-                      </option>
-                      <optgroup v-if="proxyGroupTargets.length > 0" label="订阅策略组">
-                        <option v-for="t in proxyGroupTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
-                      </optgroup>
-                      <optgroup v-if="actionTargets.length > 0" label="内置动作">
-                        <option v-for="t in actionTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
-                      </optgroup>
-                    </select>
-                  </td>
-                  <td>
-                    <div style="display: flex; gap: 4px; flex-wrap: wrap;">
-                      <span class="badge" :class="rs.source === 'uploaded' ? 'badge-purple' : 'badge-muted'">
-                        {{ rs.source === 'uploaded' ? '本地上传' : '地址同步' }}
-                      </span>
-                      <span class="badge" :class="rulesetStatusOf(rs.name)?.ready ? 'badge-success' : 'badge-warning'">
-                        {{ rulesetStatusOf(rs.name)?.ready ? '已就绪' : '未缓存' }}
-                      </span>
-                    </div>
-                    <div v-if="rulesetStatusOf(rs.name)?.last_error" class="form-error" style="margin-top: 4px; max-width: 210px;">
-                      {{ rulesetStatusOf(rs.name)?.last_error }}
-                    </div>
-                  </td>
-                  <td>
-                    <input
-                      v-model="form.clash_rulesets[idx].upstream_url"
-                      class="input mono"
-                      style="font-size: 12px;"
-                      :placeholder="
-                        rs.source === 'uploaded'
-                          ? '本地上传模式（可选填恢复地址）'
-                          : `https://github.com/Loyalsoldier/clash-rules/releases/latest/download/${rs.name}.txt`
-                      "
-                    />
-                  </td>
-                  <td class="mono" style="white-space: nowrap; font-size: 12px;">
-                    <template v-if="rulesetStatusOf(rs.name)?.ready">
-                      <div>{{ rulesetStatusOf(rs.name)?.rule_count || 0 }} 条 · {{ formatBytes(rulesetStatusOf(rs.name)?.size_bytes || 0) }}</div>
-                    </template>
-                    <div v-else style="color: var(--text-muted);">未缓存</div>
-                    <div class="form-hint" style="margin: 2px 0 0; font-size: 11px;">
-                      {{ rulesetStatusOf(rs.name)?.last_sync_at ? formatTimeShort(rulesetStatusOf(rs.name)?.last_sync_at) : '尚未同步' }}
-                    </div>
-                  </td>
-                  <td style="white-space: nowrap;">
-                    <div class="btn-group">
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        :disabled="syncingName === rs.name || rs.source === 'uploaded'"
-                        @click="onSyncOneRuleset(rs.name)"
-                      >
-                        {{ syncingName === rs.name ? '同步中...' : '同步' }}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        :disabled="uploadingName === rs.name"
-                        @click="triggerUpload(rs.name)"
-                      >
-                        {{ uploadingName === rs.name ? '上传中...' : '上传覆盖' }}
-                      </button>
-                      <button
-                        v-if="rs.source === 'uploaded'"
-                        type="button"
-                        class="btn btn-sm"
-                        :disabled="restoringName === rs.name"
-                        @click="onRestoreRuleset(rs.name)"
-                      >
-                        {{ restoringName === rs.name ? '恢复中...' : '恢复地址同步' }}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-soft-danger btn-sm"
-                        :disabled="deletingName === rs.name"
-                        @click="onDeleteRuleset(rs, idx)"
-                      >
-                        {{ deletingName === rs.name ? '删除中...' : '删除' }}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-                <tr v-if="form.clash_rulesets.length === 0">
-                  <td colspan="8" style="text-align: center; color: var(--text-muted);">
-                    当前暂无托管规则集，可点击右上角「+ 添加托管规则集」或「恢复默认 5 套」。
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <!-- 顶部控制栏 -->
+          <div class="grid-3" style="gap: 10px; margin-bottom: 14px;">
+            <div class="form-group" style="margin-bottom: 0;">
+              <label class="form-label">规则模式</label>
+              <select v-model="form.clash_ruleset_mode" class="select">
+                <option value="managed">托管规则集 + 前置自定义规则（推荐）</option>
+                <option value="manual">纯手动规则模式（仅使用下方自定义规则）</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin-bottom: 0;">
+              <label class="form-label" for="setting-field-clash_ruleset_sync_hours">自动同步周期（小时，0 仅手动）</label>
+              <input
+                id="setting-field-clash_ruleset_sync_hours"
+                v-model.number="form.clash_ruleset_sync_hours"
+                type="number"
+                min="0"
+                max="720"
+                class="input mono"
+                :class="{ 'is-invalid': Boolean(fieldErrors.clash_ruleset_sync_hours) }"
+              />
+              <div v-if="fieldErrors.clash_ruleset_sync_hours" class="form-error">{{ fieldErrors.clash_ruleset_sync_hours }}</div>
+            </div>
+            <div class="form-group" style="margin-bottom: 0;">
+              <label class="form-label">统一镜像前缀快捷应用（可选）</label>
+              <div style="display: flex; gap: 6px;">
+                <input v-model="mirrorPrefix" class="input mono" placeholder="https://mirror.example.com/" />
+                <button type="button" class="btn btn-sm" style="white-space: nowrap;" @click="applyMirrorPrefix">应用</button>
+                <button type="button" class="btn btn-sm" style="white-space: nowrap;" @click="resetDefaultRulesetURLs">重置</button>
+              </div>
+            </div>
           </div>
-        </div>
 
-        <!-- 区块 ③：内置兜底规则（只读展示） -->
-        <div v-if="form.clash_ruleset_mode === 'managed'" class="rules-section">
-          <div class="rules-section-header" style="margin-bottom: 8px;">
-            <h4 class="rules-section-title">
-              <span class="rules-step-badge">3</span>
-              <span>内置兜底规则（只读，在所有托管规则集之后生效）</span>
-            </h4>
-          </div>
-          <div class="rules-fallback-chain mono">
-            <span class="rules-fallback-item">GEOIP,LAN,DIRECT</span>
-            <span class="rules-fallback-arrow">→</span>
-            <span class="rules-fallback-item">GEOIP,CN,DIRECT</span>
-            <span class="rules-fallback-arrow">→</span>
-            <span class="rules-fallback-item">MATCH,{{ fallbackGroupName }}</span>
-          </div>
-        </div>
-      </div>
-
-      <div v-if="testInbounds.length > 0" class="card" style="margin-top: 12px;">
-        <div class="card-header">
-          <h3 class="card-title">已拉取到的 3x-ui 入站列表（共 {{ testInbounds.length }} 个）</h3>
-        </div>
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>备注</th>
-                <th>协议</th>
-                <th>监听地址:端口</th>
-                <th>传输 / 安全</th>
-                <th>状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="inb in testInbounds" :key="inb.id">
-                <td class="mono">{{ inb.id }}</td>
-                <td><strong>{{ inb.remark }}</strong></td>
-                <td><span class="badge badge-purple">{{ inb.protocol }}</span></td>
-                <td class="mono">{{ inb.listen || '0.0.0.0' }}:{{ inb.port }}</td>
-                <td>
-                  <div style="display: flex; align-items: center; gap: 4px;">
-                    <span class="badge badge-success">{{ inb.network.toUpperCase() }}</span>
-                    <span v-if="inb.security && inb.security !== 'none'" class="badge badge-info">{{ inb.security.toUpperCase() }}</span>
-                  </div>
-                </td>
-                <td>
-                  <span class="badge" :class="inb.enable ? 'badge-success' : 'badge-muted'">
-                    {{ inb.enable ? '启用' : '停用' }}
+          <!-- 区块 ①：前置自定义规则 -->
+          <div class="rules-section">
+            <div class="rules-section-header">
+              <div>
+                <h4 class="rules-section-title">
+                  <span class="rules-step-badge">1</span>
+                  <span>
+                    {{
+                      form.clash_ruleset_mode === 'managed'
+                        ? '前置自定义规则（高优先级，排在托管规则集之前生效）'
+                        : '手动分流规则（纯手动模式下全权接管，留空使用内置国内直连规则）'
+                    }}
                   </span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+                </h4>
+                <div class="form-hint" style="margin: 3px 0 0 28px;">
+                  支持上方单行快捷插入或直接批量粘贴；保存时服务端严格按 Mihomo 语法校验、自动去除完全重复规则并干跑 YAML。
+                </div>
+              </div>
+            </div>
+
+            <!-- 单行快捷插入表单 -->
+            <div class="rules-quick-bar">
+              <select v-model="quickRule.type" class="select mono rules-quick-type" aria-label="规则类型">
+                <option v-for="rt in QUICK_INSERT_RULE_TYPES" :key="rt" :value="rt">{{ rt }}</option>
+              </select>
+
+              <input
+                v-model="quickRule.value"
+                class="input mono rules-quick-value"
+                :list="quickRule.type === 'RULE-SET' ? 'enabled-rulesets-datalist' : undefined"
+                :placeholder="ruleValuePlaceholder(quickRule.type)"
+                @keydown.enter.prevent="insertQuickRule"
+              />
+              <datalist id="enabled-rulesets-datalist">
+                <option v-for="rs in enabledRulesetOptions" :key="rs.name" :value="rs.name" />
+              </datalist>
+
+              <select v-model="quickRule.target" class="select rules-quick-target" aria-label="目标策略组">
+                <optgroup v-if="proxyGroupTargets.length > 0" label="订阅策略组（动态）">
+                  <option v-for="t in proxyGroupTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                </optgroup>
+                <optgroup v-if="actionTargets.length > 0" label="Mihomo 内置动作">
+                  <option v-for="t in actionTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                </optgroup>
+              </select>
+
+              <label
+                class="rules-no-resolve"
+                :class="{ 'is-disabled': !quickRuleAllowsNoResolve }"
+                :title="quickRuleAllowsNoResolve ? '避免本地 DNS 泄漏（适用于 IP / GEOIP / RULE-SET）' : '当前规则类型不支持 no-resolve'"
+              >
+                <input
+                  v-model="quickRule.noResolve"
+                  type="checkbox"
+                  :disabled="!quickRuleAllowsNoResolve"
+                />
+                <span class="mono">no-resolve</span>
+              </label>
+
+              <button type="button" class="btn btn-primary btn-sm" @click="insertQuickRule">+ 插入规则</button>
+            </div>
+
+            <!-- 原生等宽文本框 -->
+            <textarea
+              id="setting-field-clash_rules_template"
+              v-model="form.clash_rules_template"
+              class="textarea mono"
+              :class="{ 'is-invalid': combinedRuleErrors.length > 0 }"
+              style="min-height: 150px; font-size: 12.5px; line-height: 1.55;"
+              :placeholder="
+                form.clash_ruleset_mode === 'managed'
+                  ? `# 示例（支持 # 注释与空行）\nDOMAIN-SUFFIX,corp.example.com,DIRECT\nDOMAIN-SUFFIX,custom.example.org,${selectGroupName}`
+                  : `DOMAIN-SUFFIX,example.com,DIRECT\nGEOIP,CN,DIRECT\nMATCH,${fallbackGroupName}`
+              "
+            />
+
+            <!-- 实时解析与校验反馈 -->
+            <div class="rules-feedback-bar">
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <span class="badge badge-info">有效规则 {{ rulesAnalysis.validCount }} 条</span>
+                <span v-if="combinedRuleErrors.length > 0" class="badge badge-danger">
+                  语法 / 冲突错误 {{ combinedRuleErrors.length }} 处
+                </span>
+                <span v-else class="badge badge-success">语法校验通过</span>
+                <span v-if="rulesAnalysis.duplicates.length > 0" class="badge badge-warning">
+                  发现 {{ rulesAnalysis.duplicates.length }} 条重复（保存时自动去重）
+                </span>
+              </div>
+
+              <button
+                v-if="rulesAnalysis.hasProxyTypo"
+                type="button"
+                class="btn btn-outline-primary btn-sm"
+                @click="onReplaceProxyTypo"
+              >
+                一键将 PROXY 替换为 {{ selectGroupName }}
+              </button>
+            </div>
+
+            <div v-if="rulesAnalysis.matchTruncationLine !== null" class="rules-feedback-list is-warning">
+              <strong>MATCH 截断提醒：</strong>
+              第 {{ rulesAnalysis.matchTruncationLine }} 行包含 <code>MATCH</code> 兜底规则，其后的
+              {{ form.clash_ruleset_mode === 'managed' ? '自定义规则与下方自托管规则集' : '后续自定义规则' }}
+              将不会被匹配到；如非刻意全量接管，请移除或将其置于末尾。
+            </div>
+
+            <div v-if="combinedRuleErrors.length > 0" class="rules-feedback-list is-error">
+              <strong>请修正以下错误后再保存：</strong>
+              <ul>
+                <li v-for="(err, idx) in combinedRuleErrors" :key="`${err.line}-${idx}`">
+                  {{ err.message }}
+                </li>
+              </ul>
+            </div>
+
+            <div v-if="rulesAnalysis.duplicates.length > 0" class="rules-feedback-list is-warning">
+              <strong>检测到完全重复规则（保存时将自动去重，保留首次出现优先级）：</strong>
+              <ul>
+                <li v-for="dup in rulesAnalysis.duplicates" :key="`${dup.line}-${dup.firstLine}`">
+                  第 {{ dup.line }} 行与第 {{ dup.firstLine }} 行重复：<span class="mono">{{ dup.rule }}</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- 区块 ②：自托管规则集（managed 模式下展示与生效） -->
+          <div v-if="form.clash_ruleset_mode === 'managed'" class="rules-section">
+            <div class="rules-section-header">
+              <div>
+                <h4 class="rules-section-title">
+                  <span class="rules-step-badge">2</span>
+                  <span>自托管规则集（<span class="mono">RULE-SET</span>，按表格从上到下顺序生成并匹配）</span>
+                </h4>
+                <div class="form-hint" style="margin: 3px 0 0 28px;">
+                  支持自由增删、启停、调整匹配顺序及自定义目标策略组；仅「已启用且已缓存就绪」的规则集写入订阅 YAML。
+                </div>
+              </div>
+              <button type="button" class="btn btn-outline-primary btn-sm" @click="openAddRulesetModal">
+                + 添加托管规则集
+              </button>
+            </div>
+
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th style="width: 78px;">顺序</th>
+                    <th style="width: 58px;">启用</th>
+                    <th>规则集 / 行为</th>
+                    <th style="min-width: 170px;">匹配目标</th>
+                    <th>来源与状态</th>
+                    <th style="min-width: 240px;">上游拉取地址</th>
+                    <th>规则数 / 上次同步</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(rs, idx) in form.clash_rulesets" :key="rs.name">
+                    <td>
+                      <div class="rules-order-cell">
+                        <button
+                          type="button"
+                          class="rules-order-btn"
+                          title="上移"
+                          :disabled="idx === 0"
+                          @click="moveRuleset(idx, -1)"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          class="rules-order-btn"
+                          title="下移"
+                          :disabled="idx === form.clash_rulesets.length - 1"
+                          @click="moveRuleset(idx, 1)"
+                        >
+                          ↓
+                        </button>
+                      </div>
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        role="switch"
+                        class="ant-switch"
+                        :class="{ 'is-checked': rs.enabled }"
+                        :aria-checked="rs.enabled"
+                        :title="rs.enabled ? '点击停用该规则集' : '点击启用该规则集'"
+                        @click="rs.enabled = !rs.enabled"
+                      >
+                        <span class="ant-switch-handle" />
+                      </button>
+                    </td>
+                    <td>
+                      <strong class="mono">{{ rs.name }}</strong>
+                      <div style="margin-top: 4px;">
+                        <select
+                          v-model="form.clash_rulesets[idx].behavior"
+                          class="select mono"
+                          style="height: 26px; font-size: 11.5px; padding: 0 6px; width: 102px;"
+                        >
+                          <option value="domain">domain</option>
+                          <option value="ipcidr">ipcidr</option>
+                          <option value="classical">classical</option>
+                        </select>
+                      </div>
+                    </td>
+                    <td>
+                      <select
+                        v-model="form.clash_rulesets[idx].target"
+                        class="select"
+                        style="height: 30px; font-size: 12.5px;"
+                      >
+                        <option
+                          v-if="rs.target && !effectiveRuleTargets.some((t) => t.value === rs.target)"
+                          :value="rs.target"
+                        >
+                          {{ rs.target }}（当前无效，请重选）
+                        </option>
+                        <optgroup v-if="proxyGroupTargets.length > 0" label="订阅策略组">
+                          <option v-for="t in proxyGroupTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                        </optgroup>
+                        <optgroup v-if="actionTargets.length > 0" label="内置动作">
+                          <option v-for="t in actionTargets" :key="t.value" :value="t.value">{{ t.label }}</option>
+                        </optgroup>
+                      </select>
+                    </td>
+                    <td>
+                      <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+                        <span class="badge" :class="rs.source === 'uploaded' ? 'badge-purple' : 'badge-muted'">
+                          {{ rs.source === 'uploaded' ? '本地上传' : '地址同步' }}
+                        </span>
+                        <span class="badge" :class="rulesetStatusOf(rs.name)?.ready ? 'badge-success' : 'badge-warning'">
+                          {{ rulesetStatusOf(rs.name)?.ready ? '已就绪' : '未缓存' }}
+                        </span>
+                      </div>
+                      <div v-if="rulesetStatusOf(rs.name)?.last_error" class="form-error" style="margin-top: 4px; max-width: 210px;">
+                        {{ rulesetStatusOf(rs.name)?.last_error }}
+                      </div>
+                    </td>
+                    <td>
+                      <input
+                        v-model="form.clash_rulesets[idx].upstream_url"
+                        class="input mono"
+                        style="font-size: 12px;"
+                        :placeholder="
+                          rs.source === 'uploaded'
+                            ? '本地上传模式（可选填恢复地址）'
+                            : `https://github.com/Loyalsoldier/clash-rules/releases/latest/download/${rs.name}.txt`
+                        "
+                      />
+                    </td>
+                    <td class="mono" style="white-space: nowrap; font-size: 12px;">
+                      <template v-if="rulesetStatusOf(rs.name)?.ready">
+                        <div>{{ rulesetStatusOf(rs.name)?.rule_count || 0 }} 条 · {{ formatBytes(rulesetStatusOf(rs.name)?.size_bytes || 0) }}</div>
+                      </template>
+                      <div v-else style="color: var(--text-muted);">未缓存</div>
+                      <div class="form-hint" style="margin: 2px 0 0; font-size: 11px;">
+                        {{ rulesetStatusOf(rs.name)?.last_sync_at ? formatTimeShort(rulesetStatusOf(rs.name)?.last_sync_at) : '尚未同步' }}
+                      </div>
+                    </td>
+                    <td style="white-space: nowrap;">
+                      <div class="btn-group">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          :disabled="syncingName === rs.name || rs.source === 'uploaded'"
+                          @click="onSyncOneRuleset(rs.name)"
+                        >
+                          {{ syncingName === rs.name ? '同步中...' : '同步' }}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          :disabled="uploadingName === rs.name"
+                          @click="triggerUpload(rs.name)"
+                        >
+                          {{ uploadingName === rs.name ? '上传中...' : '上传覆盖' }}
+                        </button>
+                        <button
+                          v-if="rs.source === 'uploaded'"
+                          type="button"
+                          class="btn btn-sm"
+                          :disabled="restoringName === rs.name"
+                          @click="onRestoreRuleset(rs.name)"
+                        >
+                          {{ restoringName === rs.name ? '恢复中...' : '恢复地址同步' }}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-soft-danger btn-sm"
+                          :disabled="deletingName === rs.name"
+                          @click="onDeleteRuleset(rs, idx)"
+                        >
+                          {{ deletingName === rs.name ? '删除中...' : '删除' }}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr v-if="form.clash_rulesets.length === 0">
+                    <td colspan="8" style="text-align: center; color: var(--text-muted);">
+                      当前暂无托管规则集，可点击右上角「+ 添加托管规则集」或「恢复默认 5 套」。
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 区块 ③：内置兜底规则（只读展示） -->
+          <div v-if="form.clash_ruleset_mode === 'managed'" class="rules-section">
+            <div class="rules-section-header" style="margin-bottom: 8px;">
+              <h4 class="rules-section-title">
+                <span class="rules-step-badge">3</span>
+                <span>内置兜底规则（只读，在所有托管规则集之后生效）</span>
+              </h4>
+            </div>
+            <div class="rules-fallback-chain mono">
+              <span class="rules-fallback-item">GEOIP,LAN,DIRECT</span>
+              <span class="rules-fallback-arrow">→</span>
+              <span class="rules-fallback-item">GEOIP,CN,DIRECT</span>
+              <span class="rules-fallback-arrow">→</span>
+              <span class="rules-fallback-item">MATCH,{{ fallbackGroupName }}</span>
+            </div>
+          </div>
         </div>
-      </div>
+      </section>
     </template>
 
     <!-- 添加托管规则集弹窗 -->
@@ -844,7 +948,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import PanelModal from '../PanelModal.vue'
 import {
   apiDelete,
@@ -882,6 +987,87 @@ import {
 import { formatBytes, formatTimeShort } from '../../utils/format'
 import { applySiteFavicon } from '../../utils/favicon'
 import { serializeBaseline } from '../../utils/panelCloseGuard'
+import {
+  DEFAULT_SETTINGS_TAB,
+  SETTINGS_TABS,
+  type SettingsTabKey,
+  computeDirtySettingsTabs,
+  computeSettingsTabErrorCounts,
+  createSettingsTabSnapshots,
+  getNextTabKeyForKeyboard,
+  getSettingsTabLabel,
+  inferServerSettingsErrorLocation,
+  locateFirstSettingsValidationError,
+  parseSettingsTab,
+} from '../../utils/settingsTabs'
+
+const route = useRoute()
+const router = useRouter()
+
+const activeTab = ref<SettingsTabKey>(parseSettingsTab(route.query.tab))
+const tabBtnRefs = reactive<Partial<Record<SettingsTabKey, HTMLButtonElement | null>>>({})
+
+function setTabBtnRef(key: SettingsTabKey, el: Element | ComponentPublicInstance | null) {
+  tabBtnRefs[key] = el instanceof HTMLButtonElement ? el : null
+}
+
+function selectTab(key: SettingsTabKey, options: { focus?: boolean } = {}) {
+  const changed = activeTab.value !== key
+  activeTab.value = key
+
+  const nextQueryTab = key === DEFAULT_SETTINGS_TAB ? undefined : key
+  const currentQueryTab = Array.isArray(route.query.tab) ? route.query.tab[0] : route.query.tab
+  if (currentQueryTab !== nextQueryTab) {
+    const nextQuery = { ...route.query }
+    if (nextQueryTab === undefined) {
+      delete nextQuery.tab
+    } else {
+      nextQuery.tab = nextQueryTab
+    }
+    void router.replace({ query: nextQuery })
+  }
+
+  if (changed || options.focus) {
+    void nextTick(() => {
+      const btn = tabBtnRefs[key]
+      if (!btn) return
+      if (options.focus) {
+        btn.focus()
+      }
+      if (typeof btn.scrollIntoView === 'function') {
+        btn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+      }
+    })
+  }
+}
+
+function onTabKeydown(event: KeyboardEvent, currentIndex: number) {
+  const nextKey = getNextTabKeyForKeyboard(currentIndex, event.key)
+  if (!nextKey) return
+  event.preventDefault()
+  selectTab(nextKey, { focus: true })
+}
+
+watch(
+  () => route.query.tab,
+  (nextQueryTab) => {
+    const parsed = parseSettingsTab(nextQueryTab)
+    if (parsed !== activeTab.value) {
+      activeTab.value = parsed
+    }
+  },
+)
+
+function focusSettingsField(field?: string) {
+  if (!field || typeof document === 'undefined') return
+  const normalized = field.replace(/\./g, '-')
+  const el = document.getElementById(`setting-field-${normalized}`) as HTMLElement | null
+  if (!el) return
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+  el.focus({ preventScroll: true })
+}
 
 const DEFAULT_RULESET_PREFIX = 'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/'
 const DEFAULT_CANONICAL_NAMES = new Set(['private', 'direct', 'proxy', 'cncidr', 'lancidr'])
@@ -909,6 +1095,7 @@ const testInbounds = ref<XUIInboundSummary[]>([])
 const serverRuleTargets = ref<ClashRuleTargetOption[]>([])
 const savedAutoGroupName = ref('auto')
 const serverRuleErrors = ref<ClashRuleValidationError[]>([])
+const serverFieldErrors = reactive<Record<string, string>>({})
 
 const rulesetsLoading = ref(false)
 const rulesetStatuses = ref<ClashRulesetStatus[]>(cachedRulesets?.rulesets || [])
@@ -927,6 +1114,7 @@ const siteLogoInputRef = ref<HTMLInputElement | null>(null)
 
 let unmounted = false
 const cleanSnapshot = ref('')
+const cleanTabSnapshots = ref<Partial<Record<SettingsTabKey, string>>>({})
 
 const form = reactive<SiteSettings>({
   site_name: '',
@@ -976,7 +1164,28 @@ function serializeForm(): string {
   })
 }
 
+function markFormClean() {
+  cleanSnapshot.value = serializeForm()
+  cleanTabSnapshots.value = createSettingsTabSnapshots(form)
+}
+
 const isDirty = computed(() => cleanSnapshot.value !== '' && serializeForm() !== cleanSnapshot.value)
+const dirtyTabs = computed<SettingsTabKey[]>(() =>
+  cleanSnapshot.value ? computeDirtySettingsTabs(form, cleanTabSnapshots.value) : [],
+)
+const dirtyTabSet = computed(() => new Set<SettingsTabKey>(dirtyTabs.value))
+const dirtyTabLabels = computed(() => dirtyTabs.value.map((k) => getSettingsTabLabel(k)).join('、'))
+
+const activeBackgroundTaskText = computed(() => {
+  if (siteLogoUploading.value) return '正在上传图标...'
+  if (siteLogoDeleting.value) return '正在恢复默认图标...'
+  if (uploadingName.value) return `正在上传规则集 ${uploadingName.value}...`
+  if (syncingAll.value) return '正在全量同步规则集...'
+  if (syncingName.value) return `正在同步规则集 ${syncingName.value}...`
+  if (restoringName.value) return `正在恢复规则集 ${restoringName.value}...`
+  if (deletingName.value) return `正在删除规则集 ${deletingName.value}...`
+  return ''
+})
 
 const effectiveRuleTargets = computed(() =>
   computeEffectiveRuleTargets(serverRuleTargets.value, savedAutoGroupName.value, form.clash_auto_group_name),
@@ -1022,6 +1231,15 @@ watch(
   () => {
     if (serverRuleErrors.value.length > 0) {
       serverRuleErrors.value = []
+    }
+  },
+)
+
+watch(
+  () => form.clash_auto_url,
+  () => {
+    if (serverFieldErrors.clash_auto_url) {
+      delete serverFieldErrors.clash_auto_url
     }
   },
 )
@@ -1118,7 +1336,10 @@ function applySettingsResponse(res: AdminSettingsResponse) {
   authState.siteLogoUrl = nextLogoUrl
   applySiteFavicon(nextLogoUrl)
   serverRuleErrors.value = []
-  cleanSnapshot.value = serializeForm()
+  for (const k of Object.keys(serverFieldErrors)) {
+    delete serverFieldErrors[k]
+  }
+  markFormClean()
 }
 
 if (cachedSettings) {
@@ -1134,7 +1355,7 @@ function applyRulesetsStatus(res: AdminRulesetsResponse, syncSourceIntoForm: boo
         cfgItem.source = st.source
       }
     }
-    cleanSnapshot.value = serializeForm()
+    markFormClean()
   }
 }
 
@@ -1311,8 +1532,19 @@ const fieldErrors = computed(() => {
     errs.clash_ruleset_sync_hours = '自动同步周期必须在 0 至 720 小时之间'
   }
 
+  for (const [k, msg] of Object.entries(serverFieldErrors)) {
+    if (msg && !errs[k]) {
+      errs[k] = msg
+    }
+  }
+
   return errs
 })
+
+const tabErrorCounts = computed(() => computeSettingsTabErrorCounts(fieldErrors.value, combinedRuleErrors.value))
+const totalErrorCount = computed(() =>
+  Object.values(tabErrorCounts.value).reduce((sum, count) => sum + count, 0),
+)
 
 function insertQuickRule() {
   const val = quickRule.value.trim()
@@ -1429,13 +1661,15 @@ function restoreDefaultFiveRulesets() {
 }
 
 async function persistSettingsSilently(): Promise<AdminSettingsResponse | null> {
-  const firstError = Object.values(fieldErrors.value)[0]
-  if (firstError) {
-    showToast(firstError, 'error')
-    return null
-  }
-  if (rulesAnalysis.value.errors.length > 0) {
-    showToast(rulesAnalysis.value.errors[0].message, 'error')
+  const located = locateFirstSettingsValidationError(
+    fieldErrors.value,
+    rulesAnalysis.value.errors,
+    activeTab.value,
+  )
+  if (located) {
+    selectTab(located.tab)
+    showToast(`【${getSettingsTabLabel(located.tab)}】${located.message}`, 'error')
+    void nextTick(() => focusSettingsField(located.field))
     return null
   }
   try {
@@ -1447,8 +1681,22 @@ async function persistSettingsSilently(): Promise<AdminSettingsResponse | null> 
     document.title = nextSiteName
     return res
   } catch (err: any) {
-    if (Array.isArray(err?.data?.rule_errors)) {
-      serverRuleErrors.value = err.data.rule_errors
+    const ruleErrs: ClashRuleValidationError[] | null = Array.isArray(err?.data?.rule_errors)
+      ? err.data.rule_errors
+      : null
+    if (ruleErrs) {
+      serverRuleErrors.value = ruleErrs
+    }
+    const loc = inferServerSettingsErrorLocation(err?.message || '', ruleErrs)
+    if (loc) {
+      if (loc.field === 'clash_auto_url') {
+        serverFieldErrors.clash_auto_url = err?.message || 'auto 测速 URL 格式无效，仅支持 http 或 https 协议'
+      }
+      selectTab(loc.tab)
+      void nextTick(() => focusSettingsField(loc.field))
+      if (err && typeof err === 'object') {
+        err.__settingsErrorTab = loc.tab
+      }
     }
     throw err
   }
@@ -1467,7 +1715,9 @@ async function onSave() {
     }
     await loadRulesets(true)
   } catch (err: any) {
-    showToast(err?.message || '保存失败', 'error')
+    const errTab = err?.__settingsErrorTab as SettingsTabKey | undefined
+    const prefix = errTab ? `【${getSettingsTabLabel(errTab)}】` : ''
+    showToast(`${prefix}${err?.message || '保存失败'}`, 'error')
   } finally {
     saving.value = false
   }
@@ -1581,7 +1831,7 @@ async function onUploadFileSelected(ev: Event) {
     const cfgItem = form.clash_rulesets.find((c) => c.name === name)
     if (cfgItem) cfgItem.source = 'uploaded'
     if (wasClean) {
-      cleanSnapshot.value = serializeForm()
+      markFormClean()
     }
     showToast(`规则集 ${name} 已上传覆盖（不再被定时同步覆盖）`)
   } catch (err: any) {
@@ -1606,7 +1856,7 @@ async function onRestoreRuleset(name: string) {
     const cfgItem = form.clash_rulesets.find((c) => c.name === name)
     if (cfgItem) cfgItem.source = 'url'
     if (wasClean) {
-      cleanSnapshot.value = serializeForm()
+      markFormClean()
     }
     if (res.sync_error) {
       showToast(`已切回地址同步，但立即拉取失败：${res.sync_error}`, 'error')
@@ -1641,7 +1891,7 @@ async function onDeleteRuleset(rs: ClashRulesetConfig, idx: number) {
       rulesetStatuses.value = rulesetStatuses.value.filter((s) => s.name !== rs.name)
     }
     if (wasClean) {
-      cleanSnapshot.value = serializeForm()
+      markFormClean()
     }
     showToast(`已删除规则集「${rs.name}」并清理缓存`)
   } catch (err: any) {
