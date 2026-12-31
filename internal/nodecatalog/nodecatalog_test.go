@@ -1,0 +1,662 @@
+package nodecatalog_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
+	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
+	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func makeHTTPResp(status int, body string, headers map[string]string) *http.Response {
+	h := make(http.Header)
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     h,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func openCatalogTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "catalog_test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func sampleInbounds() []xui.Inbound {
+	return []xui.Inbound{
+		{
+			ID:             1,
+			Remark:         "gRPC-CF",
+			Enable:         true,
+			Listen:         "127.0.0.1",
+			Port:           10001,
+			Protocol:       "vless",
+			StreamSettings: `{"network":"grpc","security":"none","grpcSettings":{"serviceName":"grpc-svc"}}`,
+		},
+		{
+			ID:             2,
+			Remark:         "WS-CF",
+			Enable:         true,
+			Listen:         "127.0.0.1",
+			Port:           10002,
+			Protocol:       "vless",
+			StreamSettings: `{"network":"ws","security":"none","wsSettings":{"path":"/ws-path","host":"ws.example.com"}}`,
+		},
+		{
+			ID:             3,
+			Remark:         "XHTTP-CF",
+			Enable:         true,
+			Listen:         "127.0.0.1",
+			Port:           10003,
+			Protocol:       "vless",
+			StreamSettings: `{"network":"xhttp","security":"none","xhttpSettings":{"path":"/xhttp-path","host":"xhttp.example.com","mode":"auto"}}`,
+		},
+		{
+			ID:             4,
+			Remark:         "REALITY-Direct",
+			Enable:         true,
+			Listen:         "0.0.0.0",
+			Port:           8443,
+			Protocol:       "vless",
+			StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"dest":"www.example.com:443","serverNames":["www.example.com","cdn.example.com"],"shortIds":["abcd"],"settings":{"publicKey":"PUBKEY_SIM_123","fingerprint":"chrome","spiderX":"/"}}}`,
+		},
+		{
+			ID:             5,
+			Remark:         "SS-Direct",
+			Enable:         true,
+			Listen:         "0.0.0.0",
+			Port:           18388,
+			Protocol:       "shadowsocks",
+			Settings:       `{"method":"2022-blake3-aes-128-gcm","password":"serverpw","clients":[]}`,
+			StreamSettings: `{"network":"tcp","security":"none"}`,
+		},
+	}
+}
+
+func TestAddressAndSourceURLValidation(t *testing.T) {
+	validCF := map[string]string{
+		"198.51.100.1":    "198.51.100.1",
+		" [2001:db8::1] ": "2001:db8::1",
+		"CF.Example.COM":  "cf.example.com",
+		"203.0.113.42":    "203.0.113.42",
+	}
+	for in, want := range validCF {
+		got, err := nodecatalog.ValidateCFAddress(in)
+		if err != nil || got != want {
+			t.Fatalf("ValidateCFAddress(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
+	}
+
+	invalidCF := []string{
+		"",
+		"   ",
+		"104.16.0.0/13",
+		"2400:cb00::/32",
+		"127.0.0.1",
+		"0.0.0.0",
+		"::",
+		"::1",
+		"10.0.0.5",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"100.64.0.1",
+		"198.18.0.1",
+		"localhost",
+		"api.localhost",
+		"svc.local",
+		"panel.internal",
+		"3x-ui",
+		"198.51.100.1:443",
+		"https://cf.example.com",
+		"cf.example.com/path",
+		"1.2.3.999",
+	}
+	for _, bad := range invalidCF {
+		if got, err := nodecatalog.ValidateCFAddress(bad); err == nil {
+			t.Fatalf("expected ValidateCFAddress(%q) to fail, got %q", bad, got)
+		}
+	}
+
+	// Domain host must reject IP literals
+	if _, err := nodecatalog.ValidateDomainHost("198.51.100.1", "CF 业务域名"); err == nil {
+		t.Fatalf("expected ValidateDomainHost to reject IPv4")
+	}
+	if _, err := nodecatalog.ValidateDomainHost("2001:db8::1", "CF 业务域名"); err == nil {
+		t.Fatalf("expected ValidateDomainHost to reject IPv6")
+	}
+
+	// Source URL validation
+	if err := nodecatalog.ValidateCFPoolSourceURL("https://trusted.example.com/cf-ips.txt"); err != nil {
+		t.Fatalf("valid https source rejected: %v", err)
+	}
+	badURLs := []struct {
+		url  string
+		want error
+	}{
+		{"http://trusted.example.com/cf-ips.txt", nodecatalog.ErrSourceHTTPSRequired},
+		{"https://user:secret@trusted.example.com/cf-ips.txt", nodecatalog.ErrSourceCredsForbidden},
+		{"https://www.cloudflare.com/ips-v4", nodecatalog.ErrCloudflareRangeBlocked},
+		{"https://www.cloudflare.com/ips-v6", nodecatalog.ErrCloudflareRangeBlocked},
+		{"https://cloudflare.com/ips-v4/", nodecatalog.ErrCloudflareRangeBlocked},
+		{"https://api.cloudflare.com/client/v4/ips", nodecatalog.ErrCloudflareRangeBlocked},
+		{"https://127.0.0.1/ips.txt", rulesets.ErrSSRFBlocked},
+		{"https://10.0.0.1/ips.txt", rulesets.ErrSSRFBlocked},
+		{"https://169.254.169.254/latest", rulesets.ErrSSRFBlocked},
+		{"https://localhost/ips.txt", rulesets.ErrSSRFBlocked},
+		{"https://meta.internal/ips.txt", rulesets.ErrSSRFBlocked},
+	}
+	for _, tc := range badURLs {
+		err := nodecatalog.ValidateCFPoolSourceURL(tc.url)
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("ValidateCFPoolSourceURL(%q) err=%v, want %v", tc.url, err, tc.want)
+		}
+	}
+}
+
+func TestParseRemoteCFAddressesStrictAddressOnly(t *testing.T) {
+	// Valid text with comments, inline remarks (must be discarded), CSV metrics, and duplicates.
+	raw := "# comment\n198.51.100.1#US-Remark-Ignored\n198.51.100.2,35ms,0%\n198.51.100.1\ncf-edge.example.com # inline\n[2001:db8::9]\n"
+	got, err := nodecatalog.ParseRemoteCFAddresses([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseRemoteCFAddresses valid payload failed: %v", err)
+	}
+	want := []string{"198.51.100.1", "198.51.100.2", "cf-edge.example.com", "2001:db8::9"}
+	if len(got) != len(want) {
+		t.Fatalf("len=%d got=%v want=%v", len(got), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("idx %d got=%q want=%q", i, got[i], want[i])
+		}
+	}
+
+	// Non-compliant payloads must be rejected cleanly.
+	cases := []struct {
+		name string
+		body []byte
+		want error
+	}{
+		{"empty", []byte("  \n# only comments\n"), nodecatalog.ErrEmptySourceResult},
+		{"html", []byte("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"), nodecatalog.ErrInvalidSourceContent},
+		{"json", []byte(`{"ips":["198.51.100.1"]}`), nodecatalog.ErrInvalidSourceContent},
+		{"binary", []byte("198.51.100.1\x00evil"), nodecatalog.ErrInvalidSourceContent},
+		{"cidr", []byte("104.16.0.0/13\n172.64.0.0/13\n"), nodecatalog.ErrCloudflareRangeBlocked},
+		{"private_ip", []byte("198.51.100.1\n10.0.0.1\n"), nodecatalog.ErrInvalidSourceContent},
+		{"garbage_line", []byte("198.51.100.1\nnot a valid line\n"), nodecatalog.ErrInvalidSourceContent},
+		{"oversized", make([]byte, nodecatalog.MaxCFPoolFetchBytes+1), nodecatalog.ErrResponseTooLarge},
+	}
+	for _, tc := range cases {
+		if _, err := nodecatalog.ParseRemoteCFAddresses(tc.body); !errors.Is(err, tc.want) {
+			t.Fatalf("case %s: err=%v, want %v", tc.name, err, tc.want)
+		}
+	}
+
+	// Over 64 addresses rejected as suspected non-preferred bulk list.
+	var many strings.Builder
+	for i := 1; i <= model.MaxCFPoolAddresses+1; i++ {
+		many.WriteString("198.51.100.")
+		many.WriteString(string(rune('0' + (i / 100))))
+		many.WriteString("\n")
+	}
+	// Construct 65 distinct valid public IPs across RFC 5737 198.51.100.x
+	many.Reset()
+	for i := 1; i <= model.MaxCFPoolAddresses+1; i++ {
+		many.WriteString("node")
+		many.WriteString(time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC).Format("0405"))
+		many.WriteString(".example.com\n")
+	}
+	if _, err := nodecatalog.ParseRemoteCFAddresses([]byte(many.String())); !errors.Is(err, nodecatalog.ErrInvalidSourceContent) {
+		t.Fatalf("expected >64 addresses rejected, got %v", err)
+	}
+}
+
+func TestSafeCFPoolHTTPClientBlocksSSRFRedirectsAndLeaks(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Default safe client blocks dialing a real local httptest TLS server (loopback SSRF).
+	localTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("198.51.100.1\n"))
+	}))
+	defer localTS.Close()
+
+	safeCli := nodecatalog.NewSafeCFPoolHTTPClient(3 * time.Second)
+	if _, err := safeCli.Get(localTS.URL); !errors.Is(err, rulesets.ErrSSRFBlocked) {
+		t.Fatalf("expected safe client to block loopback TLS server with ErrSSRFBlocked, got %v", err)
+	}
+
+	// 2. Redirect security & secret-query anti-leakage via mock RoundTripper.
+	st := openCatalogTestStore(t)
+	mgr := nodecatalog.New(st, nil)
+	mgr.SetMinRefreshInterval(0)
+
+	secretToken := "TOP_SECRET_QUERY_TOKEN_998877"
+	srcURL := "https://trusted.example.com/cf-list.txt?token=" + secretToken
+	if err := st.SaveCFPool(ctx, model.CFPool{
+		ManualAddresses: []string{"198.51.100.1"},
+		RemoteAddresses: []string{"203.0.113.10"},
+		SourceURL:       srcURL,
+		IntervalHours:   6,
+	}); err != nil {
+		t.Fatalf("save pool: %v", err)
+	}
+
+	redirectCases := []struct {
+		name     string
+		location string
+		wantErr  error
+	}{
+		{"downgrade_http", "http://trusted.example.com/other.txt", nodecatalog.ErrSourceHTTPSRequired},
+		{"ssrf_loopback", "https://127.0.0.1/secret.txt", rulesets.ErrSSRFBlocked},
+		{"cf_official_ranges", "https://www.cloudflare.com/ips-v4", nodecatalog.ErrCloudflareRangeBlocked},
+	}
+	for _, tc := range redirectCases {
+		mgr.SetHTTPClient(&http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return makeHTTPResp(http.StatusFound, "", map[string]string{"Location": tc.location}), nil
+			}),
+		})
+		poolView, err := mgr.RefreshCFPool(ctx, true, nil)
+		if !errors.Is(err, tc.wantErr) {
+			t.Fatalf("redirect %s: err=%v, want %v", tc.name, err, tc.wantErr)
+		}
+		if strings.Contains(err.Error(), secretToken) || strings.Contains(poolView.LastError, secretToken) {
+			t.Fatalf("secret query token leaked in error! err=%q last_error=%q", err.Error(), poolView.LastError)
+		}
+		// Existing manual + last good remote addresses must be preserved.
+		if len(poolView.Addresses) != 2 {
+			t.Fatalf("expected preserved 2 addresses after failed redirect, got %v", poolView.Addresses)
+		}
+	}
+
+	// 3. Too many redirects (>3 hops) blocked cleanly.
+	mgr.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return makeHTTPResp(http.StatusFound, "", map[string]string{"Location": "https://trusted.example.com/hop"}), nil
+		}),
+	})
+	if _, err := mgr.RefreshCFPool(ctx, true, nil); !errors.Is(err, nodecatalog.ErrTooManyRedirects) {
+		t.Fatalf("expected ErrTooManyRedirects, got %v", err)
+	}
+}
+
+func TestInboundCapabilityRulesAndExpansion(t *testing.T) {
+	inbs := sampleInbounds()
+	pool := model.CFPool{
+		ManualAddresses: []string{"198.51.100.1", "198.51.100.2", "198.51.100.3"},
+		IntervalHours:   6,
+	}
+
+	// #4 REALITY forbids CF modes and forbids tls_override.
+	for _, badMode := range []string{model.NodeModeCFDomain, model.NodeModeCFPool} {
+		if _, err := nodecatalog.ValidateAndNormalizeEntry(inbs[3], model.NodeCatalogEntry{
+			InboundID: 4, Mode: badMode, Host: "reality.example.com", Port: 443,
+		}); err == nil {
+			t.Fatalf("expected REALITY to reject mode %s", badMode)
+		}
+	}
+	if _, err := nodecatalog.ValidateAndNormalizeEntry(inbs[3], model.NodeCatalogEntry{
+		InboundID: 4, Mode: model.NodeModeDirect, Host: "203.0.113.10", Port: 8443,
+		Overrides: model.NodeCatalogOverrides{TLSOverride: "tls"},
+	}); err == nil {
+		t.Fatalf("expected REALITY direct to reject tls_override=tls")
+	}
+	if _, err := nodecatalog.ValidateAndNormalizeEntry(inbs[3], model.NodeCatalogEntry{
+		InboundID: 4, Mode: model.NodeModeDirect, Host: "203.0.113.10",
+		Overrides: model.NodeCatalogOverrides{SNI: "unauthorized.example.com"},
+	}); err == nil {
+		t.Fatalf("expected REALITY to reject SNI outside serverNames")
+	}
+
+	// #4 REALITY valid direct with port=0 inherits actual port 8443 and keeps TLSOverride empty.
+	realityEntry, err := nodecatalog.ValidateAndNormalizeEntry(inbs[3], model.NodeCatalogEntry{
+		InboundID: 4, Name: "REALITY-Direct", Mode: model.NodeModeDirect, Host: "203.0.113.10", Port: 0,
+		Overrides: model.NodeCatalogOverrides{SNI: "cdn.example.com", Flow: "xtls-rprx-vision"},
+	})
+	if err != nil {
+		t.Fatalf("valid REALITY direct failed: %v", err)
+	}
+	rv := nodecatalog.EvaluateNode(&inbs[3], &realityEntry, model.CFPool{}, 0) // works with empty CF pool!
+	if !rv.Ready || rv.NodeCount != 1 || len(rv.Bindings) != 1 {
+		t.Fatalf("unexpected REALITY NodeView: %+v", rv)
+	}
+	rb := rv.Bindings[0]
+	if rb.PublicHost != "203.0.113.10" || rb.PublicPort != 8443 || rb.TLSOverride != "" || rb.SNI != "cdn.example.com" || rb.Flow != "xtls-rprx-vision" {
+		t.Fatalf("unexpected REALITY binding: %+v", rb)
+	}
+
+	// #5 Shadowsocks forbids CF modes and forbids Flow.
+	if _, err := nodecatalog.ValidateAndNormalizeEntry(inbs[4], model.NodeCatalogEntry{
+		InboundID: 5, Mode: model.NodeModeCFPool, Host: "ss.example.com",
+	}); err == nil {
+		t.Fatalf("expected Shadowsocks to reject cf_pool")
+	}
+	if _, err := nodecatalog.ValidateAndNormalizeEntry(inbs[4], model.NodeCatalogEntry{
+		InboundID: 5, Mode: model.NodeModeDirect, Host: "203.0.113.10",
+		Overrides: model.NodeCatalogOverrides{Flow: "xtls-rprx-vision"},
+	}); err == nil {
+		t.Fatalf("expected Shadowsocks to reject Flow")
+	}
+
+	// #1 gRPC-CF rejects missing serviceName when inbound also has empty serviceName.
+	grpcNoSvc := inbs[0]
+	grpcNoSvc.StreamSettings = `{"network":"grpc","security":"none","grpcSettings":{"serviceName":""}}`
+	if _, err := nodecatalog.ValidateAndNormalizeEntry(grpcNoSvc, model.NodeCatalogEntry{
+		InboundID: 1, Mode: model.NodeModeCFPool, Host: "grpc.example.com",
+	}); err == nil {
+		t.Fatalf("expected gRPC without serviceName to be rejected")
+	}
+
+	// #1 gRPC-CF valid with pool -> 3 bindings, port 443, TLS, business domain SNI, pool IPs only as PublicHost.
+	grpcEntry, err := nodecatalog.ValidateAndNormalizeEntry(inbs[0], model.NodeCatalogEntry{
+		InboundID: 1, Name: "gRPC-CF", Mode: model.NodeModeCFPool, Host: "grpc.example.com",
+	})
+	if err != nil {
+		t.Fatalf("valid gRPC-CF failed: %v", err)
+	}
+	gv := nodecatalog.EvaluateNode(&inbs[0], &grpcEntry, pool, 1)
+	if !gv.Ready || gv.NodeCount != 3 || len(gv.Bindings) != 3 {
+		t.Fatalf("unexpected gRPC NodeView: %+v", gv)
+	}
+	for i, b := range gv.Bindings {
+		if b.PublicHost != pool.ManualAddresses[i] || b.PublicPort != 443 || b.SNI != "grpc.example.com" || b.TLSOverride != "tls" || b.GRPCServiceName != "grpc-svc" {
+			t.Fatalf("unexpected gRPC binding[%d]: %+v", i, b)
+		}
+	}
+
+	// #3 XHTTP-CF supports xhttp_host/xhttp_path aliases and rejects flow/grpc overrides.
+	xhttpEntry, err := nodecatalog.ValidateAndNormalizeEntry(inbs[2], model.NodeCatalogEntry{
+		InboundID: 3, Name: "XHTTP-CF", Mode: model.NodeModeCFDomain, Host: "xhttp.example.com",
+		Overrides: model.NodeCatalogOverrides{XHTTPPath: "/custom-xhttp"},
+	})
+	if err != nil {
+		t.Fatalf("valid XHTTP-CF failed: %v", err)
+	}
+	xv := nodecatalog.EvaluateNode(&inbs[2], &xhttpEntry, model.CFPool{}, 0)
+	if !xv.Ready || xv.NodeCount != 1 || xv.Bindings[0].WSPath != "/custom-xhttp" || xv.Bindings[0].PublicHost != "xhttp.example.com" || xv.Bindings[0].TLSOverride != "tls" {
+		t.Fatalf("unexpected XHTTP NodeView: %+v", xv)
+	}
+
+	// Disabled & deleted inbound views clearly explain why not ready.
+	disabledIn := inbs[0]
+	disabledIn.Enable = false
+	dv := nodecatalog.EvaluateNode(&disabledIn, &grpcEntry, pool, 1)
+	if dv.Enabled || dv.Ready || dv.NodeCount != 0 || len(dv.Bindings) != 0 || dv.Reason == "" {
+		t.Fatalf("unexpected disabled NodeView: %+v", dv)
+	}
+	delV := nodecatalog.EvaluateNode(nil, &grpcEntry, pool, 1)
+	if delV.Enabled || delV.Ready || delV.NodeCount != 0 || len(delV.Bindings) != 0 || !strings.Contains(delV.Reason, "删除") {
+		t.Fatalf("unexpected deleted NodeView: %+v", delV)
+	}
+}
+
+func TestCFPoolManualPreservationFailureRollbackRateLimitAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	st := openCatalogTestStore(t)
+	mgr := nodecatalog.New(st, nil)
+
+	curNow := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	mgr.SetNowFunc(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	})
+	mgr.SetMinRefreshInterval(30 * time.Second)
+
+	// Configure manual address + remote source URL (default auto_refresh=false, interval=6).
+	pv, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		Addresses:     []string{"198.51.100.1", "198.51.100.2"},
+		SourceURL:     "https://trusted.example.com/cf.txt?api_key=MY_SECRET_KEY",
+		AutoRefresh:   false,
+		IntervalHours: 6,
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("UpdateCFPool: %v", err)
+	}
+	if pv.AutoRefresh || pv.IntervalHours != 6 || len(pv.Addresses) != 2 {
+		t.Fatalf("unexpected initial pool view: %+v", pv)
+	}
+
+	var mode atomic.Int32 // 0=ok v1, 1=ok v2, 2=HTTP 500, 3=HTML, 4=CIDR, 5=empty
+	mgr.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch mode.Load() {
+			case 0:
+				return makeHTTPResp(http.StatusOK, "203.0.113.10#EdgeA\n203.0.113.11#EdgeB\n", nil), nil
+			case 1:
+				return makeHTTPResp(http.StatusOK, "203.0.113.20\n", nil), nil
+			case 2:
+				return makeHTTPResp(http.StatusInternalServerError, "upstream boom", nil), nil
+			case 3:
+				return makeHTTPResp(http.StatusOK, "<html><body>blocked</body></html>", nil), nil
+			case 4:
+				return makeHTTPResp(http.StatusOK, "104.16.0.0/13\n", nil), nil
+			default:
+				return makeHTTPResp(http.StatusOK, "# empty\n", nil), nil
+			}
+		}),
+	})
+
+	// 1. First refresh succeeds: manual items preserved + 2 remote items added = 4 total.
+	pv1, err := mgr.RefreshCFPool(ctx, true, nil)
+	if err != nil {
+		t.Fatalf("first refresh failed: %v", err)
+	}
+	if len(pv1.Addresses) != 4 || len(pv1.ManualAddresses) != 2 || len(pv1.SourceAddresses) != 2 || pv1.LastSuccessAt == "" || pv1.LastError != "" {
+		t.Fatalf("unexpected pool after first refresh: %+v", pv1)
+	}
+	firstSuccessAt := pv1.LastSuccessAt
+
+	// 2. Immediate second manual refresh hits cooldown rate limit (429).
+	if _, err := mgr.RefreshCFPool(ctx, true, nil); !errors.Is(err, nodecatalog.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on immediate retry, got %v", err)
+	}
+
+	// 3. Advance past cooldown, simulate failures (500, HTML, CIDR, empty):
+	// Manual items AND last good remote items AND last_success_at must ALL be preserved!
+	for _, failMode := range []int32{2, 3, 4, 5} {
+		nowMu.Lock()
+		curNow = curNow.Add(40 * time.Second)
+		nowMu.Unlock()
+		mode.Store(failMode)
+
+		pvFail, failErr := mgr.RefreshCFPool(ctx, true, nil)
+		if failErr == nil {
+			t.Fatalf("expected failure for mode %d", failMode)
+		}
+		if strings.Contains(failErr.Error(), "MY_SECRET_KEY") || strings.Contains(pvFail.LastError, "MY_SECRET_KEY") {
+			t.Fatalf("secret leaked in failure mode %d", failMode)
+		}
+		if len(pvFail.Addresses) != 4 || pvFail.LastSuccessAt != firstSuccessAt || pvFail.LastError == "" {
+			t.Fatalf("failure mode %d clobbered preserved pool state: %+v", failMode, pvFail)
+		}
+	}
+
+	// 4. Contract-only PUT (resubmitting merged addresses while changing interval_hours) does NOT promote remote items into manual.
+	pvSaved, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		Addresses:     pv1.Addresses,
+		SourceURL:     pv1.SourceURL,
+		AutoRefresh:   true,
+		IntervalHours: 12,
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("contract-only PUT failed: %v", err)
+	}
+	if len(pvSaved.ManualAddresses) != 2 || len(pvSaved.SourceAddresses) != 2 {
+		t.Fatalf("expected manual/remote split preserved on contract-only PUT, got manual=%v source=%v", pvSaved.ManualAddresses, pvSaved.SourceAddresses)
+	}
+
+	// 5. Next successful remote refresh rotates old remote items out while keeping manual items intact.
+	nowMu.Lock()
+	curNow = curNow.Add(40 * time.Second)
+	nowMu.Unlock()
+	mode.Store(1)
+	pv2, err := mgr.RefreshCFPool(ctx, true, nil)
+	if err != nil {
+		t.Fatalf("second successful refresh failed: %v", err)
+	}
+	if len(pv2.ManualAddresses) != 2 || len(pv2.SourceAddresses) != 1 || pv2.SourceAddresses[0] != "203.0.113.20" || len(pv2.Addresses) != 3 || pv2.LastError != "" {
+		t.Fatalf("unexpected pool after remote rotation: %+v", pv2)
+	}
+
+	// 6. Concurrent refresh singleflight under -race.
+	mgr.SetMinRefreshInterval(0)
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = mgr.RefreshCFPool(ctx, true, nil)
+		}()
+	}
+	wg.Wait()
+}
+
+func TestLegacyMigrationLosslessExtractionConflictSafetyAndRollback(t *testing.T) {
+	ctx := context.Background()
+	inbs := sampleInbounds()
+	settings := store.DefaultSiteSettings()
+
+	t.Run("unambiguous_two_plans_plus_direct_8443", func(t *testing.T) {
+		st := openCatalogTestStore(t)
+		cf1 := []model.PlanInboundBinding{
+			{InboundID: 1, Remark: "gRPC-CF-01", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+			{InboundID: 1, Remark: "gRPC-CF-02", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+			{InboundID: 1, Remark: "gRPC-CF-03", PublicHost: "198.51.100.3", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+		}
+		cf2 := []model.PlanInboundBinding{
+			{InboundID: 2, Remark: "WS-CF-A", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", WSPath: "/ws-path", TLSOverride: "tls"},
+			{InboundID: 2, Remark: "WS-CF-B", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", WSPath: "/ws-path", TLSOverride: "tls"},
+			{InboundID: 2, Remark: "WS-CF-C", PublicHost: "198.51.100.3", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", WSPath: "/ws-path", TLSOverride: "tls"},
+		}
+		direct4 := model.PlanInboundBinding{
+			InboundID: 4, Remark: "REALITY-Direct", PublicHost: "203.0.113.10", PublicPort: 8443, SNI: "www.example.com", Flow: "xtls-rprx-vision",
+		}
+
+		p1, err := st.CreatePlan(ctx, model.Plan{Name: "Plan-6", InboundBindings: append(append([]model.PlanInboundBinding{}, cf1...), cf2...)})
+		if err != nil {
+			t.Fatalf("create p1: %v", err)
+		}
+		p2, err := st.CreatePlan(ctx, model.Plan{Name: "Plan-7", InboundBindings: append(append(append([]model.PlanInboundBinding{}, cf1...), cf2...), direct4)})
+		if err != nil {
+			t.Fatalf("create p2: %v", err)
+		}
+
+		rep, err := nodecatalog.BootstrapFromLegacy(ctx, st, inbs, settings)
+		if err != nil {
+			t.Fatalf("BootstrapFromLegacy: %v", err)
+		}
+		if !rep.Ran || rep.ExtractedPoolCount != 3 || len(rep.MigratedPlanIDs) != 2 {
+			t.Fatalf("unexpected migration report: %+v", rep)
+		}
+
+		pool, _ := st.GetCFPool(ctx)
+		for _, a := range pool.EffectiveAddresses() {
+			if a == "203.0.113.10" {
+				t.Fatalf("direct address MUST NEVER be extracted into CF pool: %v", pool.EffectiveAddresses())
+			}
+		}
+
+		cat, _ := st.GetNodeCatalog(ctx)
+		if cat.Entries[1].Mode != model.NodeModeCFPool || cat.Entries[2].Mode != model.NodeModeCFPool || cat.Entries[4].Mode != model.NodeModeDirect || cat.Entries[4].Port != 8443 {
+			t.Fatalf("unexpected extracted catalog entries: %+v", cat.Entries)
+		}
+
+		p1After, _ := st.GetPlan(ctx, p1.ID)
+		p2After, _ := st.GetPlan(ctx, p2.ID)
+		if len(p1After.NodeIDs) != 2 || p1After.NodeIDs[0] != 1 || p1After.NodeIDs[1] != 2 {
+			t.Fatalf("expected p1 node_ids=[1,2], got %v", p1After.NodeIDs)
+		}
+		if len(p2After.NodeIDs) != 3 || p2After.NodeIDs[2] != 4 {
+			t.Fatalf("expected p2 node_ids=[1,2,4], got %v", p2After.NodeIDs)
+		}
+
+		// Expanded output preserves custom remarks ("WS-CF-A/B/C") and exact order!
+		exp2, err := nodecatalog.ExpandPlanNodes(p2After.NodeIDs, cat, pool, inbs, true)
+		if err != nil || len(exp2) != 7 {
+			t.Fatalf("re-expand p2 failed: len=%d err=%v", len(exp2), err)
+		}
+		if exp2[3].Remark != "WS-CF-A" || exp2[4].Remark != "WS-CF-B" || exp2[5].Remark != "WS-CF-C" || exp2[6].PublicPort != 8443 || exp2[6].TLSOverride != "" {
+			t.Fatalf("remarks or direct port lost during migration: %+v", exp2)
+		}
+
+		// Rollback path restores node_ids=[] while preserving all original bindings.
+		if err := nodecatalog.RollbackLegacyMigration(ctx, st); err != nil {
+			t.Fatalf("RollbackLegacyMigration: %v", err)
+		}
+		p2RolledBack, _ := st.GetPlan(ctx, p2.ID)
+		if len(p2RolledBack.NodeIDs) != 0 || len(p2RolledBack.InboundBindings) != 7 {
+			t.Fatalf("unexpected rollback state: node_ids=%v bindings=%d", p2RolledBack.NodeIDs, len(p2RolledBack.InboundBindings))
+		}
+	})
+
+	t.Run("conflicts_and_interleaved_order_are_never_force_merged", func(t *testing.T) {
+		st := openCatalogTestStore(t)
+
+		// Plan A & Plan B have conflicting CF IP lists for inbound #1.
+		pA, _ := st.CreatePlan(ctx, model.Plan{
+			Name: "Conflict-A",
+			InboundBindings: []model.PlanInboundBinding{
+				{InboundID: 1, Remark: "A-1", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls"},
+				{InboundID: 1, Remark: "A-2", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls"},
+			},
+		})
+		pB, _ := st.CreatePlan(ctx, model.Plan{
+			Name: "Conflict-B",
+			InboundBindings: []model.PlanInboundBinding{
+				{InboundID: 1, Remark: "B-1", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls"},
+				{InboundID: 1, Remark: "B-2", PublicHost: "198.51.100.9", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls"},
+			},
+		})
+		// Plan C has interleaved ordering (#1, #2, #1).
+		pC, _ := st.CreatePlan(ctx, model.Plan{
+			Name: "Interleaved-C",
+			InboundBindings: []model.PlanInboundBinding{
+				{InboundID: 1, Remark: "C-1", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls"},
+				{InboundID: 2, Remark: "C-2", PublicHost: "ws.example.com", PublicPort: 443, SNI: "ws.example.com", TLSOverride: "tls"},
+				{InboundID: 1, Remark: "C-3", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls"},
+			},
+		})
+
+		rep, err := nodecatalog.BootstrapFromLegacy(ctx, st, inbs, settings)
+		if err != nil {
+			t.Fatalf("BootstrapFromLegacy: %v", err)
+		}
+		if len(rep.MigratedPlanIDs) != 0 || rep.ExtractedPoolCount != 0 {
+			t.Fatalf("conflicting plans must not be force-merged, got %+v", rep)
+		}
+		for _, id := range []int64{pA.ID, pB.ID, pC.ID} {
+			got, _ := st.GetPlan(ctx, id)
+			if len(got.NodeIDs) != 0 || len(got.InboundBindings) == 0 {
+				t.Fatalf("plan %d was unexpectedly mutated: %+v", id, got)
+			}
+		}
+	})
+}

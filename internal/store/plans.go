@@ -11,7 +11,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 )
 
-const planSelectCols = `id, name, description, traffic_limit_gb, traffic_rate_x10, valid_days, device_limit, reset_cycle, inbound_bindings_json, created_at, updated_at`
+const planSelectCols = `id, name, description, traffic_limit_gb, traffic_rate_x10, valid_days, device_limit, reset_cycle, node_ids_json, inbound_bindings_json, created_at, updated_at`
 
 func resolvePlanTrafficRateX10(rate float64) (int, error) {
 	if rate == 0 {
@@ -31,6 +31,13 @@ func (s *Store) CreatePlan(ctx context.Context, p model.Plan) (model.Plan, error
 		return model.Plan{}, err
 	}
 	p.TrafficRate = model.TrafficRateFromX10(rateX10)
+	if p.NodeIDs == nil {
+		p.NodeIDs = []int{}
+	}
+	nodeIDsJSON, err := json.Marshal(p.NodeIDs)
+	if err != nil {
+		return model.Plan{}, err
+	}
 	if p.InboundBindings == nil {
 		p.InboundBindings = []model.PlanInboundBinding{}
 	}
@@ -39,9 +46,9 @@ func (s *Store) CreatePlan(ctx context.Context, p model.Plan) (model.Plan, error
 		return model.Plan{}, err
 	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO plans(name, description, traffic_limit_gb, traffic_rate_x10, valid_days, device_limit, reset_cycle, inbound_bindings_json, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, p.Name, p.Description, p.TrafficLimitGB, rateX10, p.ValidDays, p.DeviceLimit, p.ResetCycle, string(bindJSON), formatTime(now), formatTime(now))
+		INSERT INTO plans(name, description, traffic_limit_gb, traffic_rate_x10, valid_days, device_limit, reset_cycle, node_ids_json, inbound_bindings_json, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, p.Name, p.Description, p.TrafficLimitGB, rateX10, p.ValidDays, p.DeviceLimit, p.ResetCycle, string(nodeIDsJSON), string(bindJSON), formatTime(now), formatTime(now))
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return model.Plan{}, ErrConflict
@@ -69,6 +76,13 @@ func (s *Store) UpdatePlan(ctx context.Context, p model.Plan) (model.Plan, error
 		return model.Plan{}, err
 	}
 	p.TrafficRate = model.TrafficRateFromX10(rateX10)
+	if p.NodeIDs == nil {
+		p.NodeIDs = []int{}
+	}
+	nodeIDsJSON, err := json.Marshal(p.NodeIDs)
+	if err != nil {
+		return model.Plan{}, err
+	}
 	if p.InboundBindings == nil {
 		p.InboundBindings = []model.PlanInboundBinding{}
 	}
@@ -78,9 +92,9 @@ func (s *Store) UpdatePlan(ctx context.Context, p model.Plan) (model.Plan, error
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE plans
-		SET name = ?, description = ?, traffic_limit_gb = ?, traffic_rate_x10 = ?, valid_days = ?, device_limit = ?, reset_cycle = ?, inbound_bindings_json = ?, updated_at = ?
+		SET name = ?, description = ?, traffic_limit_gb = ?, traffic_rate_x10 = ?, valid_days = ?, device_limit = ?, reset_cycle = ?, node_ids_json = ?, inbound_bindings_json = ?, updated_at = ?
 		WHERE id = ?
-	`, p.Name, p.Description, p.TrafficLimitGB, rateX10, p.ValidDays, p.DeviceLimit, p.ResetCycle, string(bindJSON), formatTime(now), p.ID)
+	`, p.Name, p.Description, p.TrafficLimitGB, rateX10, p.ValidDays, p.DeviceLimit, p.ResetCycle, string(nodeIDsJSON), string(bindJSON), formatTime(now), p.ID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return model.Plan{}, ErrConflict
@@ -139,10 +153,10 @@ type rowScanner interface {
 func scanPlan(r rowScanner) (model.Plan, error) {
 	var p model.Plan
 	var rateX10 int
-	var bindJSON, createdRaw, updatedRaw string
+	var nodeIDsJSON, bindJSON, createdRaw, updatedRaw string
 	err := r.Scan(
 		&p.ID, &p.Name, &p.Description, &p.TrafficLimitGB, &rateX10, &p.ValidDays,
-		&p.DeviceLimit, &p.ResetCycle, &bindJSON, &createdRaw, &updatedRaw,
+		&p.DeviceLimit, &p.ResetCycle, &nodeIDsJSON, &bindJSON, &createdRaw, &updatedRaw,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Plan{}, ErrNotFound
@@ -151,6 +165,10 @@ func scanPlan(r rowScanner) (model.Plan, error) {
 		return model.Plan{}, err
 	}
 	p.TrafficRate = model.TrafficRateFromX10(rateX10)
+	_ = json.Unmarshal([]byte(nodeIDsJSON), &p.NodeIDs)
+	if p.NodeIDs == nil {
+		p.NodeIDs = []int{}
+	}
 	_ = json.Unmarshal([]byte(bindJSON), &p.InboundBindings)
 	if p.InboundBindings == nil {
 		p.InboundBindings = []model.PlanInboundBinding{}

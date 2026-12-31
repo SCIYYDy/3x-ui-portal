@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS plans (
 	valid_days INTEGER NOT NULL DEFAULT 0,
 	device_limit INTEGER NOT NULL DEFAULT 0,
 	reset_cycle TEXT NOT NULL DEFAULT 'monthly',
+	node_ids_json TEXT NOT NULL DEFAULT '[]',
 	inbound_bindings_json TEXT NOT NULL DEFAULT '[]',
 	created_at DATETIME NOT NULL,
 	updated_at DATETIME NOT NULL
@@ -334,6 +335,9 @@ CREATE TABLE IF NOT EXISTS ip_guard_ip_meta (
 	// Idempotent additive column migrations for existing SQLite databases.
 	if _, err := s.ensureColumn(ctx, "plans", "traffic_rate_x10", "INTEGER NOT NULL DEFAULT 10"); err != nil {
 		return fmt.Errorf("ensure plans.traffic_rate_x10: %w", err)
+	}
+	if _, err := s.ensureColumn(ctx, "plans", "node_ids_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return fmt.Errorf("ensure plans.node_ids_json: %w", err)
 	}
 	if _, err := s.ensureColumn(ctx, "users", "raw_traffic_up_bytes", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("ensure users.raw_traffic_up_bytes: %w", err)

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
@@ -110,6 +111,7 @@ type Prober struct {
 	mu           sync.RWMutex
 	targets      map[string]*targetState
 	inbounds     map[int]xui.Inbound
+	hasProbed    bool
 	adminNodes   []nodeDescriptor
 	lastProbedAt *time.Time
 }
@@ -226,7 +228,12 @@ func (p *Prober) probeLocked(ctx context.Context) ([]AdminNodeStatus, error) {
 		inMap[in.ID] = in
 	}
 
-	descriptors, uniqueTargets := deriveTargets(plans, inbounds, settings)
+	resolvedPlans := make([]model.Plan, len(plans))
+	for i, pl := range plans {
+		pl.InboundBindings = nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, pl, inbounds, true)
+		resolvedPlans[i] = pl
+	}
+	descriptors, uniqueTargets := deriveTargets(resolvedPlans, inbounds, true, settings)
 
 	// Probe deduplicated targets with bounded concurrency.
 	results := p.probeAllTargets(ctx, uniqueTargets)
@@ -234,6 +241,7 @@ func (p *Prober) probeLocked(ctx context.Context) ([]AdminNodeStatus, error) {
 
 	p.mu.Lock()
 	p.inbounds = inMap
+	p.hasProbed = true
 	p.adminNodes = descriptors
 	p.lastProbedAt = &now
 	for key, res := range results {
@@ -396,6 +404,20 @@ func (p *Prober) LastProbedAt() *time.Time {
 	return &cp
 }
 
+// CachedInbounds returns a snapshot of the last fetched 3x-ui inbounds if at least one probe succeeded.
+func (p *Prober) CachedInbounds() ([]xui.Inbound, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.hasProbed {
+		return nil, false
+	}
+	out := make([]xui.Inbound, 0, len(p.inbounds))
+	for _, in := range p.inbounds {
+		out = append(out, in)
+	}
+	return out, true
+}
+
 // AdminStatus returns detailed node status for all plan-bound nodes and enabled 3x-ui inbounds.
 func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 	p.mu.RLock()
@@ -412,7 +434,7 @@ func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 	if len(descs) == 0 && p.store != nil {
 		if settings, err := p.store.GetSiteSettings(ctx); err == nil {
 			if plans, err := p.store.ListPlans(ctx); err == nil {
-				descs, _ = deriveTargets(plans, nil, settings)
+				descs, _ = deriveTargets(plans, nil, false, settings)
 			}
 		}
 	}
@@ -454,7 +476,7 @@ func (p *Prober) MemberStatus(ctx context.Context, planID *int64) []MemberNodeSt
 		return []MemberNodeStatus{}
 	}
 	plan, err := p.store.GetPlan(ctx, *planID)
-	if err != nil || len(plan.InboundBindings) == 0 {
+	if err != nil || (len(plan.InboundBindings) == 0 && len(plan.NodeIDs) == 0) {
 		return []MemberNodeStatus{}
 	}
 	settings, err := p.store.GetSiteSettings(ctx)
@@ -463,9 +485,12 @@ func (p *Prober) MemberStatus(ctx context.Context, planID *int64) []MemberNodeSt
 	}
 
 	p.mu.RLock()
+	hasProbed := p.hasProbed
 	inMap := make(map[int]xui.Inbound, len(p.inbounds))
+	inSlice := make([]xui.Inbound, 0, len(p.inbounds))
 	for k, v := range p.inbounds {
 		inMap[k] = v
+		inSlice = append(inSlice, v)
 	}
 	targetCopy := make(map[string]targetState, len(p.targets))
 	for k, v := range p.targets {
@@ -474,10 +499,14 @@ func (p *Prober) MemberStatus(ctx context.Context, planID *int64) []MemberNodeSt
 	}
 	p.mu.RUnlock()
 
-	out := make([]MemberNodeStatus, 0, len(plan.InboundBindings))
-	for i := range plan.InboundBindings {
-		b := plan.InboundBindings[i]
+	effectiveBindings := nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plan, inSlice, hasProbed)
+	out := make([]MemberNodeStatus, 0, len(effectiveBindings))
+	for i := range effectiveBindings {
+		b := effectiveBindings[i]
 		in, hasInbound := inMap[b.InboundID]
+		if hasProbed && (!hasInbound || !in.Enable) {
+			continue
+		}
 		if hasInbound && !in.Enable {
 			continue
 		}
@@ -608,7 +637,7 @@ func buildDescriptor(in xui.Inbound, hasInbound bool, binding *model.PlanInbound
 	}
 }
 
-func deriveTargets(plans []model.Plan, inbounds []xui.Inbound, settings model.SiteSettings) ([]nodeDescriptor, []ProbeTarget) {
+func deriveTargets(plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool, settings model.SiteSettings) ([]nodeDescriptor, []ProbeTarget) {
 	inMap := make(map[int]xui.Inbound, len(inbounds))
 	for _, in := range inbounds {
 		inMap[in.ID] = in
@@ -647,6 +676,9 @@ func deriveTargets(plans []model.Plan, inbounds []xui.Inbound, settings model.Si
 		for i := range plan.InboundBindings {
 			b := plan.InboundBindings[i]
 			in, hasInbound := inMap[b.InboundID]
+			if inboundsKnown && (!hasInbound || !in.Enable) {
+				continue
+			}
 			if hasInbound && !in.Enable {
 				continue
 			}

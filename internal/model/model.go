@@ -343,6 +343,7 @@ type Plan struct {
 	ValidDays       int                  `json:"valid_days"`             // 0 = permanent
 	DeviceLimit     int                  `json:"device_limit"`           // 0 = unlimited; synced to 3x-ui limitIp
 	ResetCycle      string               `json:"reset_cycle"`            // monthly | every_30d | none
+	NodeIDs         []int                `json:"node_ids"`               // optional catalog inbound IDs; empty = legacy bindings mode
 	InboundBindings []PlanInboundBinding `json:"inbound_bindings"`
 	CreatedAt       time.Time            `json:"created_at"`
 	UpdatedAt       time.Time            `json:"updated_at"`
