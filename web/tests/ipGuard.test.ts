@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  OVERVIEW_TABS,
   anomalyStatusLabel,
   banSourceLabel,
   banStatusLabel,
@@ -9,6 +10,7 @@ import {
   computeLiveRemainingSeconds,
   createEmptyManualBanForm,
   createExpirySyncController,
+  createOverviewTabState,
   createPrefilledBanFormFromAnomaly,
   durationLabel,
   enforcerBadgeInfo,
@@ -19,6 +21,8 @@ import {
   getGuardHeadlineState,
   isBanLocallyExpired,
   isManualBanFormDirty,
+  resolveOverviewTab,
+  selectOverviewTab,
   validateManualBanForm,
 } from '../src/utils/ipGuard.ts'
 import type { IPGuardAnomaly, IPGuardBan, IPGuardBanMutationResponse, IPGuardOverviewResponse } from '../src/types.ts'
@@ -304,4 +308,43 @@ test('simulated clock expiry stops claiming active/enforced, coalesces refresh, 
   assert.equal(histRow.statusLabel, '已到期')
   assert.equal(histRow.showKernelBadge, false)
   assert.equal(expiredBan1.reason, '持续探测关闭端口 #101')
+})
+
+test('admin overview tabs keep concise functional groups, lazy visit tracking, and no all-in-one tab', () => {
+  assert.deepEqual(
+    OVERVIEW_TABS.map((t) => t.key),
+    ['overview', 'traffic', 'ip-guard', 'probe'],
+  )
+  assert.deepEqual(
+    OVERVIEW_TABS.map((t) => t.label),
+    ['概览', '流量监控', 'IP 防护', '节点探测'],
+  )
+  assert.ok(!OVERVIEW_TABS.some((t) => t.label.includes('全部')))
+
+  assert.equal(resolveOverviewTab(undefined), 'overview')
+  assert.equal(resolveOverviewTab(''), 'overview')
+  assert.equal(resolveOverviewTab('unknown'), 'overview')
+  assert.equal(resolveOverviewTab('ip-guard'), 'ip-guard')
+  assert.equal(resolveOverviewTab(['traffic', 'probe']), 'traffic')
+
+  // Default state ONLY marks 'overview' visited so heavy panels (traffic/ip-guard) stay unmounted while hidden
+  let st = createOverviewTabState()
+  assert.equal(st.active, 'overview')
+  assert.deepEqual(st.visited, { overview: true, traffic: false, 'ip-guard': false, probe: false })
+
+  // Visiting traffic mounts traffic lazily while ip-guard stays unmounted
+  st = selectOverviewTab(st, 'traffic')
+  assert.equal(st.active, 'traffic')
+  assert.deepEqual(st.visited, { overview: true, traffic: true, 'ip-guard': false, probe: false })
+
+  // Switching to ip-guard preserves traffic visited flag so state/filters survive switching back
+  st = selectOverviewTab(st, 'ip-guard')
+  assert.equal(st.active, 'ip-guard')
+  assert.deepEqual(st.visited, { overview: true, traffic: true, 'ip-guard': true, probe: false })
+
+  // Switching back to overview keeps previously visited panels alive
+  st = selectOverviewTab(st, 'overview')
+  assert.equal(st.active, 'overview')
+  assert.equal(st.visited.traffic, true)
+  assert.equal(st.visited['ip-guard'], true)
 })

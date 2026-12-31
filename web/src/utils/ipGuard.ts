@@ -13,6 +13,59 @@ export interface ManualBanFormState {
   reason: string
 }
 
+export type OverviewTabKey = 'overview' | 'traffic' | 'ip-guard' | 'probe'
+
+export interface OverviewTabItem {
+  key: OverviewTabKey
+  label: string
+}
+
+export const OVERVIEW_TABS: readonly OverviewTabItem[] = [
+  { key: 'overview', label: '概览' },
+  { key: 'traffic', label: '流量监控' },
+  { key: 'ip-guard', label: 'IP 防护' },
+  { key: 'probe', label: '节点探测' },
+]
+
+export function resolveOverviewTab(raw?: unknown): OverviewTabKey {
+  const val = Array.isArray(raw) ? raw[0] : raw
+  if (typeof val === 'string') {
+    const normalized = val.trim().toLowerCase()
+    if (normalized === 'overview' || normalized === 'traffic' || normalized === 'ip-guard' || normalized === 'probe') {
+      return normalized
+    }
+  }
+  return 'overview'
+}
+
+export interface OverviewTabState {
+  active: OverviewTabKey
+  visited: Record<OverviewTabKey, boolean>
+}
+
+export function createOverviewTabState(initial?: unknown): OverviewTabState {
+  const active = resolveOverviewTab(initial)
+  return {
+    active,
+    visited: {
+      overview: active === 'overview',
+      traffic: active === 'traffic',
+      'ip-guard': active === 'ip-guard',
+      probe: active === 'probe',
+    },
+  }
+}
+
+export function selectOverviewTab(state: OverviewTabState, next: OverviewTabKey): OverviewTabState {
+  return {
+    active: next,
+    visited: {
+      ...state.visited,
+      [next]: true,
+    },
+  }
+}
+
 export const IP_GUARD_DURATION_OPTIONS: Array<{ value: IPGuardDurationKey; label: string }> = [
   { value: '1h', label: '1 小时' },
   { value: '24h', label: '24 小时' },

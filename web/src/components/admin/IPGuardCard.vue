@@ -173,13 +173,13 @@
         </div>
       </div>
 
-      <!-- 内部切换标签：异常记录 / 封禁列表 -->
+      <!-- 内部视图切换（分段胶囊样式，避免与运维概览顶部下划线标签重复堆叠） -->
       <div class="ipg-tabs-bar">
-        <div class="tabs ipg-tabs" role="tablist">
+        <div class="ipg-view-segmented" role="tablist" aria-label="IP 防护视图切换">
           <button
             type="button"
             role="tab"
-            class="tab-btn"
+            class="ipg-seg-btn"
             :class="{ active: activeTab === 'anomalies' }"
             :aria-selected="activeTab === 'anomalies'"
             data-testid="ip-guard-tab-anomalies"
@@ -190,7 +190,7 @@
           <button
             type="button"
             role="tab"
-            class="tab-btn"
+            class="ipg-seg-btn"
             :class="{ active: activeTab === 'bans' }"
             :aria-selected="activeTab === 'bans'"
             data-testid="ip-guard-tab-bans"
@@ -931,6 +931,10 @@ import {
   type ManualBanFormState,
 } from '../../utils/ipGuard'
 
+const props = withDefaults(defineProps<{ active?: boolean }>(), {
+  active: true,
+})
+
 const durationOptions = IP_GUARD_DURATION_OPTIONS
 const cachedOverview = peekApiCache<IPGuardOverviewResponse>('/api/admin/ip-guard/overview')
 
@@ -1320,7 +1324,7 @@ watch(banFilter, () => {
 })
 
 function checkAndTriggerExpirySync() {
-  if (unmounted || !overview.value) return
+  if (unmounted || !props.active || !overview.value) return
   if (submittingBan.value || unbanningID.value !== null || togglingAuto.value || refreshing.value) return
   const decision = expirySyncCtrl.evaluate(allActiveBanCandidates(), nowTickMs.value)
   expirySyncFailed.value = expirySyncCtrl.isFailed()
@@ -1701,12 +1705,38 @@ async function onUnban(ban: IPGuardBan) {
   }
 }
 
-onMounted(() => {
-  void loadOverview()
+function stopTickTimer() {
+  if (tickTimer) {
+    clearInterval(tickTimer)
+    tickTimer = null
+  }
+}
+
+function startTickTimer() {
+  stopTickTimer()
+  if (unmounted || !props.active) return
   tickTimer = setInterval(() => {
     nowTickMs.value = Date.now() + serverClockOffsetMs.value
     checkAndTriggerExpirySync()
   }, 1000)
+}
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive) {
+      nowTickMs.value = Date.now() + serverClockOffsetMs.value
+      startTickTimer()
+      checkAndTriggerExpirySync()
+    } else {
+      stopTickTimer()
+    }
+  },
+)
+
+onMounted(() => {
+  void loadOverview()
+  startTickTimer()
 })
 
 onBeforeUnmount(() => {
@@ -1720,10 +1750,7 @@ onBeforeUnmount(() => {
     expiryAbortCtrl = null
   }
   abortBanSearchRequests()
-  if (tickTimer) {
-    clearInterval(tickTimer)
-    tickTimer = null
-  }
+  stopTickTimer()
 })
 </script>
 
@@ -1850,9 +1877,40 @@ onBeforeUnmount(() => {
   margin-bottom: 10px;
 }
 
-.ipg-tabs {
-  margin-bottom: 0;
-  flex: 1;
+.ipg-view-segmented {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-muted);
+  border-radius: var(--radius-sm);
+  padding: 3px;
+  gap: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.ipg-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 400;
+  font-family: inherit;
+  padding: 5px 12px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s, color 0.15s, box-shadow 0.15s;
+}
+
+.ipg-seg-btn:hover {
+  color: var(--text);
+}
+
+.ipg-seg-btn.active {
+  background: var(--bg-card);
+  color: var(--accent);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .ipg-bans-toolbar {
@@ -2345,8 +2403,22 @@ onBeforeUnmount(() => {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .ipg-bans-toolbar {
+    width: 100%;
+  }
+
+  .ipg-search-wrap {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
   .ipg-search-input {
     width: 100%;
+  }
+
+  .ipg-filter-pills {
+    max-width: 100%;
+    overflow-x: auto;
   }
 }
 </style>
