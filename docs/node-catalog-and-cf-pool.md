@@ -1,138 +1,71 @@
-# 入站对外节点目录、共享 CF 地址池与套餐兼容设计（V1）
+# 入站节点目录与共享 CF 地址池使用与迁移指南
 
-本文档说明 3x-ui-portal 后端新增的可复用对外节点配置（Node Catalog）、单一共享 Cloudflare 优选地址池（CF Pool）以及套餐 `node_ids` 权威展开与旧版配置无损兼容机制。
+本文档面向管理员说明 **入站节点目录**、**共享 Cloudflare 优选地址池（CF 地址池）** 以及 **旧版套餐无损升级迁移** 的使用方式、安全边界与异常恢复步骤。
 
----
-
-## 1. 数据模型与兼容存储
-
-为保证向后兼容与零风险回退，新增配置全部采用增量兼容方式落盘：
-
-- **`plans.node_ids_json`**（`internal/store/store.go`、`internal/store/plans.go`）：
-  - 启动时通过幂等 `ensureColumn` 为已有 `plans` 表新增 `node_ids_json TEXT NOT NULL DEFAULT '[]'`。
-  - 新版套餐同时保存 `node_ids_json`（引用关系）与权威展开后的 `inbound_bindings_json`（标准 `[]PlanInboundBinding`），因此旧版二进制或回退路径仍可直接读取完整入口绑定。
-  - 未迁移旧套餐的 `node_ids_json` 保持 `[]`，继续以原始 `inbound_bindings_json` 工作。
-- **`settings` 表扩展键**（`internal/store/node_catalog.go`）：
-  - `node_catalog_v1`：按 `inbound_id` 索引的可复用节点配置（含单调 `version`、`mode`、`name`、`host`、`port`、`overrides` 及无损迁移保留的 `address_remarks`）。
-  - `cf_pool_v1`：单一共享 CF 地址池（含单调 `version`、`source_version`、`manual_addresses`、`remote_addresses`、`source_url`、`auto_refresh`、`interval_hours`、`last_success_at`、`last_error`）。
-  - `plan_projection_state_v1`：记录已投影到 `plans.inbound_bindings_json` 的最新 `applied_catalog_version` / `applied_pool_version` 与可恢复的 `last_error`。
-  - `migration.node_catalog_bootstrapped_v1`：标记一次性无损提取已完成（或管理员已显式写入配置），防止覆盖后续人工调整。
-  - `migration.node_catalog_legacy_backup_v1`：迁移前首次写入的原始套餐快照，提供无损回退依据。
+> **作用范围声明**：本功能仅保存 Portal 的节点映射、连接地址与订阅展开参数，**不会自动修改 Cloudflare DNS 或 Nginx / Caddy 配置**，也不会重设现有成员的 UUID、订阅链接或已用流量。
 
 ---
 
-## 2. 管理员接口约定（仅管理员权限）
+## 1. 快速上手（两步完成配置）
 
-所有接口均沿用仓库原有 JSON 响应封装（成功直接返回对象，错误返回 `{"error": "..."}`；未登录 `401`，非管理员 `403`）。已有 `/api/admin/xui/inbounds*` 接口完全保持原样。
+### 第一步：在「入站管理」配置对外节点与共享 CF 地址池
 
-### 2.1 `GET /api/admin/node-catalog`
+进入管理后台 **入站管理（`/admin/inbounds`）**，页面包含两个标签页：
 
-返回 3x-ui 入站与节点目录状态及共享 CF 地址池状态：
+1. **入站列表**：管理 `3x-ui` 原始入站，并为每条需要向成员下发的入站点击 **「对接节点」/「节点配置」** 设置对外访问方式：
+   - **直连（`direct`）**：适用于公网直连或 `VLESS + TCP + REALITY` 入站。填写服务器公网 IP 或直连域名与实际开放端口；REALITY 入站仅允许直连模式，且禁止覆盖 TLS，完整保留原生 REALITY 握手参数；即使 CF 地址池为空也能正常使用。
+   - **CF 业务域名（`cf_domain`）**：适用于经前置反代 + Cloudflare 转发的 `WS / gRPC / XHTTP` 入站。填写单个业务域名（默认 443 端口、开启 TLS 并以业务域名作为 SNI）。
+   - **CF 地址池（`cf_pool`）**：适用于需要按共享优选 IP / 域名列表自动展开多个入口的 `WS / gRPC / XHTTP` 入站。仍以入站各自的业务域名进行 TLS/SNI 握手，仅将连接地址展开为地址池中的各项。
+   - **未配置（`unconfigured`）**：暂不纳入套餐节点选择器（若已被套餐引用则需先从套餐取消勾选）。
 
-```json
-{
-  "nodes": [
-    {
-      "inbound_id": 1,
-      "name": "gRPC-CF",
-      "mode": "cf_pool",
-      "host": "grpc.example.com",
-      "port": 443,
-      "enabled": true,
-      "ready": true,
-      "reason": "",
-      "node_count": 3,
-      "bindings": [
-        {
-          "inbound_id": 1,
-          "remark": "gRPC-CF-01",
-          "public_host": "198.51.100.1",
-          "public_port": 443,
-          "sni": "grpc.example.com",
-          "ws_host": "",
-          "ws_path": "",
-          "flow": "",
-          "tls_override": "tls",
-          "grpc_user_agent": "",
-          "grpc_service_name": "grpc-svc"
-        }
-      ],
-      "protocol": "vless",
-      "network": "grpc",
-      "security": "none",
-      "ref_count": 2
-    }
-  ],
-  "pool": {
-    "addresses": ["198.51.100.1", "198.51.100.2", "198.51.100.3"],
-    "source_url": "",
-    "auto_refresh": false,
-    "interval_hours": 6,
-    "last_success_at": "2026-12-31T09:00:00Z",
-    "last_error": "",
-    "ref_count": 2,
-    "manual_addresses": ["198.51.100.1", "198.51.100.2", "198.51.100.3"],
-    "source_addresses": [],
-    "plan_ref_count": 2
-  }
-}
-```
+2. **CF 地址池**：统一维护共享优选连接地址列表，所有选择 `cf_pool` 模式的入站自动复用同一份地址池：
+   - **手动维护**：支持单个添加、批量导入（换行/逗号分隔、自动去重与忽略 `#` 注释）以及整理去重。系统严格校验公网 IPv4 / IPv6 / 域名，拒绝内网/回环地址、CIDR 网段或带协议头/端口的输入，单池上限 64 条。
+   - **可信 HTTPS 来源拉取（可选）**：填写你信任的纯文本 HTTPS 地址列表（每行一个 IP 或域名）后，可点击 **「手动刷新来源」** 或开启定时拉取（默认关闭，默认间隔 6 小时，支持 1–168 小时）。
+   - **手动项与来源项归属分离**：页面每条地址会明确标识 **「手动」** 或 **「来源」**。手动项在来源刷新失败、来源更新或切换来源时都会保留；来源项在下次刷新成功时自动轮换，刷新失败则保留上次可用版本。
+   - **防误清空与草稿保护**：当仍有入站引用地址池时禁止清空保存（返回 `409`）；存在未保存草稿或未导入输入框内容时，点击 **「手动刷新来源」** 会先提示处理草稿，绝不隐式提交覆盖。
 
-- `nodes[].protocol / network / security / overrides / ref_count` 与 `pool.manual_addresses / source_addresses / plan_ref_count` 为非破坏性只读补充字段，方便前端回显与诊断；若最近一次套餐物化投影写失败，还会附带非破坏性只读字段 `pool.projection_pending` 与 `pool.projection_error`（健康时省略）。
-- 对已禁用、3x-ui 中已删除、未配置、CF 池为空、或入站能力不匹配的节点，明确返回 `ready: false`、`node_count: 0`、`bindings: []` 与可操作中文 `reason`。
+### 第二步：在「套餐管理」勾选已配置节点
 
-### 2.2 `PUT /api/admin/node-catalog/{id}`
-
-提交 `{name, mode, host, port, overrides?}` 配置单个入站的对外访问方式：
-
-- `mode = "direct"`：直连模式。`host` 为公网 IP 或域名（拒绝空地址与内网/回环/监听地址）；`port = 0` 自动继承入站实际端口（如 `8443`）；REALITY 入站强制仅允许 `direct`，严禁设置 `tls_override` 覆盖，并校验 `overrides.sni` 位于 `serverNames` 内；`flow` 仅允许 `vless + tcp`。纯直连在 CF 池完全为空时仍可正常使用。
-- `mode = "cf_domain"`：普通 CF 域名模式。仅允许 `ws / grpc / xhttp`（非 REALITY、非 Shadowsocks）；`host` 必须为有效业务域名；默认端口 `443`、默认 `tls_override = "tls"`，SNI 默认为业务域名。
-- `mode = "cf_pool"`：共享 CF 地址池模式。与 `cf_domain` 相同业务域名握手，仅将连接地址 `public_host` 展开替换为池中各优选地址。
-- `mode = "unconfigured"`：取消配置（若仍被套餐 `node_ids` 引用则返回 `409 Conflict`）。
-- XHTTP 覆盖同时兼容 `ws_host/ws_path` 与 `xhttp_host/xhttp_path` 字段名；gRPC 入站自动继承并校验非空 `serviceName`。
-
-### 2.3 `PUT /api/admin/cf-pool`
-
-提交 `{addresses, source_url, auto_refresh, interval_hours}`（可选补充支持 `manual_addresses` / `addresses_text`）：
-
-- 定时拉取默认关闭（`auto_refresh: false`），默认间隔 `6` 小时（允许 `1..168` 小时）。
-- 严格校验每条地址为公网 IPv4/IPv6 或公网域名，自动去重，上限 `64` 条；明确拒绝 CIDR 网段、内网/回环/监听地址、带端口或协议头项。
-- `source_url` 仅允许无凭据的 HTTPS 地址，复用仓库 SSRF 安全校验并拦截 Cloudflare 官方全网段地址（如 `/ips-v4`、`/ips-v6`、`api.cloudflare.com/client/v4/ips`）。
-- 当 `ref_count > 0`（池正被 `cf_pool` 节点引用）时，禁止清空地址池（返回 `409 Conflict`）。
-
-### 2.4 `POST /api/admin/cf-pool/refresh`
-
-手动从 `source_url` 拉取优选地址：
-
-- 复用 `internal/rulesets.NewSafeHTTPClient` 安全出站传输（禁代理绕过、DNS 逐 IP 阻断内网/保留段），并收紧为：仅 HTTPS、最多 3 次重定向且每跳复验安全与非官方全网段、单次超时 10 秒、响应体上限 256 KiB、按 `(source_url, source_version)` 隔离的单飞并发保护、默认 30 秒冷却频控（`429`）。
-- 仅解析地址本身，忽略远端备注和附加列；HTML/JSON/二进制/CIDR/空结果/超限结果均判定不合规，返回非 200 错误，**保留全部手动项与上次可用远端版本**，错误信息不回显敏感查询参数或原始正文。
-- 远端网络请求全程不持有数据库事务或管理器写锁，不阻塞管理员保存配置；响应返回后在短事务内重新读取最新池并仅合并刷新字段（`remote_addresses` / `last_success_at` / `last_error`），保证并发保存的手动项、自动刷新开关和间隔不倒退。
-- 刷新期间若管理员切换或清空 `source_url`，`UpdateCFPool` 立即递增 `source_version` 并清空旧来源的 `last_success_at`、`last_error`、冷却与错误退避；新来源拉取不会复用到旧请求，旧来源的迟到响应或错误均被忽略（若迟到成功返回 `409 Conflict`）且不污染新来源。
+进入 **套餐管理（`/admin/plans`）**：
+- 主表单直接配置套餐名称、流量额度、流量倍率（`1.0–20.0`，最多 1 位小数）、流量重置周期、有效期、设备上限与说明。
+- 节点区仅需勾选已在入站管理配置就绪的节点（每条入站至多一次），提供 **纯直连 / 纯 CF / 混合** 快捷组合，并实时预览展开后的节点总数与明细（例如 2 条 CF 地址池入站 × 3 个池地址 = 6 节点，加 1 条直连 REALITY = 7 节点）。
+- 同一入站展开多个 CF 地址时，在 `3x-ui` 内**只维护 1 份成员客户端并仅计费 1 次**，不会重复建客户端或重复扣流量。
 
 ---
 
-## 3. 套餐兼容、一致性与集成点（对接同步后端 B 与前端 C）
+## 2. 旧版配置无损迁移与回退说明
 
-- `POST /api/admin/plans` / `PUT /api/admin/plans/{id}` 通过 `(s *Server) buildPlanFromRequest(ctx, req, existing)` 统一解析：
-  - 提交非空 `node_ids` 时，服务端权威校验并展开为标准 `inbound_bindings`，同时记录 `node_ids` 引用。
-  - 省略 `node_ids` 或同时携带旧版 `inbound_bindings`（含前端回传 `node_ids: []` 与原 `inbound_bindings`）时，保持旧版编辑保存完全兼容。
-  - 对未迁移旧套餐，若提交空 `node_ids: []` 且省略 `inbound_bindings`，服务端返回 `400` 阻止无提示丢失旧配置。
-  - 另存为新套餐走 `POST /api/admin/plans` 并使用新名称（重名返回 `409`），不影响原套餐。
-- **同步后端 B 集成说明**：`POST /api/admin/plans/{id}/preview` 与 `PUT /api/admin/plans/{id}` 均复用 `s.buildPlanFromRequest(r.Context(), req, &existing)`，即可无缝在已权威展开的 `plan.InboundBindings` 上执行差异与同步逻辑，无需关心 `node_ids` 或 CF 池细节。`buildPlanFromRequest` 与 `ResolvePlanBindingsForInbounds` 严格只读，绝不触发旧配置迁移或数据库写副作用。
-- **物化绑定投影一致性**：
-  - `RefreshReferencingPlans` 先在无锁状态下获取 3x-ui 入站，再在单次原子事务内读取最新节点目录、CF 池、投影状态与套餐列表，仅对绑定确实变化的引用套餐执行带版本条件（`WHERE id=? AND node_ids_json=? AND inbound_bindings_json=? AND updated_at=?`）的 `inbound_bindings_json` 更新，**绝不改写 `node_ids_json`**，不反复改动无关或未变化套餐，并发增删节点或迁离目录的套餐不会倒退。
-  - 投影写失败会原子回滚并显式记录在 `plan_projection_state_v1`（对外暴露 `projection_pending` / `projection_error`），可通过再次调用 `RefreshReferencingPlans` 或后台定时 tick 自动恢复。
-- **并发节点目录编辑**：`UpsertNode` 与删除 3x-ui 入站清理目录项均走原子事务 `MutateNodeCatalog` / `DeleteNodeCatalogEntry`，并发编辑多个入站不会互相覆盖。
-- **动态生效与一致性**：节点目录或 CF 池更新后，自动刷新引用套餐的物化绑定并在订阅（`/sub/{token}`）、成员首页（`/api/member/dashboard`）与节点探测（`internal/probe`）统一通过 `nodecatalog.ResolvePlanBindingsForInbounds` 解析，保证数量、探测与实际下发完全一致，且不重设成员 UUID / 订阅 Token，不破坏每入站 1 份客户端与 1× 计费。
+从早期仅使用 `inbound_bindings` 的版本直接升级时，系统保持 100% 向前兼容：
+
+1. **自动增量升级与一次原子迁移**：
+   - 启动时自动为 `plans` 表幂等补齐 `node_ids_json` 列，无需手工执行 SQL。
+   - 管理员首次访问入站目录或套餐列表时，系统自动对满足无歧义条件的旧套餐执行一次性原子提取：提取共享 CF 池与各入站对外配置，经逐项订阅等价校验通过后写入 `node_ids`，并将原始旧套餐备份至 `settings` 表（`migration.node_catalog_legacy_backup_v1`）。整个过程在单个 SQLite 事务内完成，中途异常会自动完整回滚，下次进入可安全重试。
+   - 直连节点（含 REALITY 与自定义端口）绝不会被误并入 CF 地址池。
+2. **未迁移旧套餐无损保留**：
+   - 含特例覆盖或无法无歧义归并的旧套餐会保持未迁移状态（界面显示 **「历史配置」** 标签与保留摘要），直接修改配额、倍率、重置周期或有效期保存不会丢失原有入口绑定；也阻止以空 `node_ids: []` 意外清空旧配置。
+   - 管理员可在编辑弹窗中按需点击 **「改为新版节点勾选」** 完成切换，保存前支持一键 **「恢复保留历史配置」**。
+3. **订阅与成员无感**：
+   - 升级与迁移前后，成员的 Clash / V2Ray 订阅节点、顺序、参数、已用流量、到期日、UUID 与订阅链接完全保持不变，不触发额外 `3x-ui` 写调用。
+   - 如需回退到纯旧版静态绑定模式，系统已保留原始快照与 `nodecatalog.RollbackLegacyMigration` 原子回滚能力。
 
 ---
 
-## 4. 旧配置原子无损迁移与首载并发保护
+## 3. 常见异常与恢复指引
 
-首次加载 `GET /api/admin/node-catalog` 或 `GET /api/admin/plans` 且尚未完成迁移、存在旧版套餐时，通过 `EnsureBootstrappedWithLoader` 单飞协调触发一次性原子 `BootstrapFromLegacy`：
+| 现象 | 原因说明 | 处理与恢复建议 |
+| --- | --- | --- |
+| **CF 地址池刷新提示「来源已切换」（`409`）** | 上一次远端拉取尚未返回时，管理员在页面切换或清空了 `source_url`。 | 服务端已安全丢弃旧来源的迟到响应，未污染当前池内容；界面已自动同步为最新地址池状态，如需拉取新来源再次点击刷新即可。 |
+| **CF 地址池拉取失败提示** | 远端来源返回非 200、超时、体积超过 256 KiB、返回 HTML/JSON/CIDR/内网地址或触发官方全网段拦截。 | **手动项与上次可用的远端地址均已完整保留**，不影响成员当前订阅；核对来源 URL 与内容格式后重试即可（手动刷新内置 30 秒冷却，触发限流返回 `429`）。 |
+| **提示「套餐节点映射待恢复」（`projection_pending`）** | 保存节点配置或更新地址池时，`3x-ui` 暂不可达、预拉取快照缺少新建入站，或 SQLite 写入受阻导致部分套餐的静态快照未同步写回。 | **成员订阅、首页节点数与探活均按最新目录实时解析，不受影响**；待 `3x-ui` 恢复后，后台维护任务会自动重试收敛，也可点击提示条中的 **「刷新状态」** 核对。 |
+| **节点在套餐中显示「不可选」** | 对应 `3x-ui` 入站被禁用、已删除、未配置对外方式，或引用了空的 CF 地址池。 | 根据节点下方提示前往 **入站管理** 启用入站、补齐对外配置或添加 CF 地址池地址后刷新节点列表。 |
 
-1. 仅从**无歧义、同配置、同顺序**的 CF 多入口提取默认共享池，严禁将直连或 REALITY 地址纳入 CF 池。
-2. 保留原有节点名（通过 `address_remarks`）、端口（如直连 `8443`）、覆盖参数及顺序。
-3. 每个待迁移套餐必须通过 `xui.ParseInboundNode` 逐项**100% 等价回环校验**后才会写入 `node_ids`，否则整套保持未迁移旧态不强制合并。
-4. 备份快照（`migration.node_catalog_legacy_backup_v1`）、共享池、节点目录、各已迁移套餐、投影版本状态与完成标记（`migration.node_catalog_bootstrapped_v1`）全部在**单次原子 SQLite 事务**内提交；中途任何失败都会完整回滚，下次重试可可靠完成，不会因残留目录或池而跳过。
-5. 前端首载并行请求 `GET /api/admin/plans` 与 `GET /api/admin/node-catalog` 时共享单飞引导，双方均在原子迁移提交后读取套餐，避免 `GET /plans` 取到旧 `node_ids: []` 后 UI 保存将其写回旧版。支持 `nodecatalog.RollbackLegacyMigration` 原子无损回退。
+---
+
+## 4. 管理员接口参考
+
+所有接口均需管理员会话，未登录返回 `401`，非管理员返回 `403`：
+
+- `GET /api/admin/node-catalog`：返回所有 `3x-ui` 入站的节点目录状态（`nodes[]`）与共享 CF 地址池状态（`pool`，含 `addresses`、`manual_addresses`、`source_addresses`、`ref_count`、`plan_ref_count` 及故障时出现的 `projection_pending` / `projection_error`）。
+- `PUT /api/admin/node-catalog/{id}`：配置单个入站的对外访问方式（`direct` / `cf_domain` / `cf_pool` / `unconfigured`）及可选协议覆盖参数；取消配置仍被套餐引用的入站返回 `409`。
+- `PUT /api/admin/cf-pool`：保存共享 CF 地址池地址与可选 HTTPS 来源配置；入站仍在引用时清空地址池返回 `409`。
+- `POST /api/admin/cf-pool/refresh`：手动从已保存的可信 HTTPS 来源拉取地址（强制 HTTPS、最多 3 跳安全重定向、禁内网与 Cloudflare 官方全网段、10 秒超时、256 KiB 上限、30 秒冷却）；拉取期间切源返回 `409` 并附带最新 `pool`。

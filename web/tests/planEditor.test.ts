@@ -13,6 +13,7 @@ import {
   detectPlanBindingMode,
   evaluateOriginalPlanSaveGate,
   extractMigratableNodeIdsFromLegacy,
+  extractPlanSyncFailureState,
   formatInboundIdLabels,
   getNodeUnavailableReason,
   isNodeSelectable,
@@ -466,4 +467,79 @@ test('AdminPlansTab static audit: hides legacy manual binding form, enforces pre
   assert.ok(src.includes('apiPost<{ plan?: Plan }>(\'/api/admin/plans\', payload)'), 'save-as-new must POST to /api/admin/plans')
   assert.ok(src.includes('createdId !== sourceEditingId'), 'save-as-new must reject returning the original plan ID')
   assert.ok(src.includes('plan-legacy-preserved-box'), 'must render legacy preservation notice for unmigrated plans')
+  assert.equal(src.includes('（POST）'), false, 'visible UI copy must not expose raw HTTP verb POST')
+  assert.equal(src.includes('btn-exit-save-as-new'), false, 'save-as-new mode must not render duplicate exit buttons')
+  assert.ok(src.includes('btn-footer-exit-save-as-new'), 'save-as-new mode must keep a single clear exit button')
+  assert.ok(src.includes('extractPlanSyncFailureState('), 'must extract sync failure progress and retryability')
+  assert.ok(src.includes('syncFailure.canDirectRetry'), 'direct retry button must be strictly gated on sync.retryable === true')
+  assert.ok(src.includes('plan-checkpoint-error-alert'), 'checkpoint anomaly must render an explicit verification alert')
+})
+
+test('extractPlanSyncFailureState allows direct retry ONLY when sync.retryable === true and flags checkpoint anomalies', () => {
+  // Retryable 502 partial failure
+  const retryable = extractPlanSyncFailureState({
+    status: 502,
+    message: '同步绑定成员失败',
+    data: {
+      error: '同步绑定成员失败（已同步 2/3）',
+      sync: {
+        status: 'partial_failure',
+        retryable: true,
+        affected_users: 3,
+        synced_users: 2,
+        failed_users: 1,
+        pending_users: 0,
+        failures: [{ user_id: 9, username: 'bob', error: '3x-ui 500' }],
+      },
+    },
+  })
+  assert.ok(retryable)
+  assert.equal(retryable.canDirectRetry, true)
+  assert.equal(retryable.isCheckpointAnomaly, false)
+  assert.equal(retryable.syncedUsers, 2)
+  assert.equal(retryable.failedUsers, 1)
+  assert.equal(retryable.failures.length, 1)
+
+  // Non-retryable 500 checkpoint anomaly (retryable: false + checkpoint_error)
+  const cpErr = extractPlanSyncFailureState({
+    status: 500,
+    message: '检查点失败',
+    data: {
+      error: '本地数据库检查点写入异常',
+      sync: {
+        status: 'partial_failure',
+        retryable: false,
+        checkpoint_error: 'disk full',
+        affected_users: 3,
+        synced_users: 1,
+        failed_users: 1,
+        pending_users: 1,
+      },
+    },
+  })
+  assert.ok(cpErr)
+  assert.equal(cpErr.canDirectRetry, false)
+  assert.equal(cpErr.isCheckpointAnomaly, true)
+  assert.equal(cpErr.checkpointError, 'disk full')
+
+  // Omitted retryable must NOT allow direct retry
+  const omitted = extractPlanSyncFailureState({
+    status: 500,
+    message: 'db error',
+    data: {
+      sync: {
+        status: 'failed',
+        affected_users: 2,
+        synced_users: 0,
+        failed_users: 1,
+        pending_users: 1,
+      },
+    },
+  })
+  assert.ok(omitted)
+  assert.equal(omitted.canDirectRetry, false)
+  assert.equal(omitted.isCheckpointAnomaly, true)
+
+  // Plain non-sync error returns null
+  assert.equal(extractPlanSyncFailureState({ status: 400, message: 'bad request' }), null)
 })

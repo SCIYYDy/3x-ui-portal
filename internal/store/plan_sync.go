@@ -164,6 +164,32 @@ func (s *PlanSyncState) RemoveUser(userID int64) bool {
 	return changed
 }
 
+// EffectivePlanForUser returns the plan definition currently active for userID, accounting for
+// any in-progress or partially-failed plan sync checkpoint.
+func (s *PlanSyncState) EffectivePlanForUser(userID int64, plan model.Plan) model.Plan {
+	if s == nil || s.PlanID != plan.ID {
+		return plan
+	}
+	if customPlan, ok := s.UserPlans[userID]; ok {
+		return customPlan
+	}
+	if s.HasSyncedUser(userID) {
+		return s.TargetPlan
+	}
+	return s.BasePlan
+}
+
+// PlanCatalogCommitGuard protects plan commits (CreatePlan / CommitPlanSyncFinal) from
+// overwriting concurrent node catalog or CF pool updates with stale bindings expanded earlier.
+type PlanCatalogCommitGuard struct {
+	ExpectedCatalogVersion int64
+	ExpectedPoolVersion    int64
+	// Reexpand recomputes materialized inbound bindings against the latest catalog and pool
+	// inside the SQLite transaction. Returning complete=false leaves bindings unchanged and
+	// marks plan_projection_state_v1 pending so background recovery refreshes them.
+	Reexpand func(nodeIDs []int, cat model.NodeCatalog, pool model.CFPool) (bindings []model.PlanInboundBinding, complete bool, err error)
+}
+
 // PlanSyncUserCommit describes an atomic per-user completion write during plan synchronization.
 type PlanSyncUserCommit struct {
 	PlanID               int64
@@ -625,9 +651,19 @@ func (s *Store) CommitPlanSyncUserCompletion(ctx context.Context, c PlanSyncUser
 	return tx.Commit()
 }
 
-// CommitPlanSyncFinal atomically publishes the updated plan definition and deletes its
-// plan_sync_state checkpoint in a single SQLite transaction.
+// CommitPlanSyncFinal atomically publishes the updated plan definition (including node_ids_json
+// and inbound_bindings_json) and deletes its plan_sync_state checkpoint in a single SQLite transaction.
 func (s *Store) CommitPlanSyncFinal(ctx context.Context, p model.Plan) (model.Plan, error) {
+	updated, _, err := s.CommitPlanSyncFinalWithCatalogGuard(ctx, p, nil)
+	return updated, err
+}
+
+// CommitPlanSyncFinalWithCatalogGuard atomically publishes the updated plan definition (including
+// node_ids_json and inbound_bindings_json), reconciles against concurrent catalog/CF-pool updates
+// when guard is provided, and deletes the plan_sync_state checkpoint in a single SQLite transaction.
+// It returns needsProjectionRecovery=true when a concurrent catalog/pool update could not be
+// re-expanded in-transaction and was marked pending in plan_projection_state_v1.
+func (s *Store) CommitPlanSyncFinalWithCatalogGuard(ctx context.Context, p model.Plan, guard *PlanCatalogCommitGuard) (model.Plan, bool, error) {
 	now := time.Now().UTC()
 	p.Name = strings.TrimSpace(p.Name)
 	if p.ResetCycle == "" {
@@ -635,47 +671,101 @@ func (s *Store) CommitPlanSyncFinal(ctx context.Context, p model.Plan) (model.Pl
 	}
 	rateX10, err := resolvePlanTrafficRateX10(p.TrafficRate)
 	if err != nil {
-		return model.Plan{}, err
+		return model.Plan{}, false, err
 	}
 	p.TrafficRate = model.TrafficRateFromX10(rateX10)
+	if p.NodeIDs == nil {
+		p.NodeIDs = []int{}
+	}
 	if p.InboundBindings == nil {
 		p.InboundBindings = []model.PlanInboundBinding{}
-	}
-	bindJSON, err := json.Marshal(p.InboundBindings)
-	if err != nil {
-		return model.Plan{}, err
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return model.Plan{}, err
+		return model.Plan{}, false, err
 	}
 	defer func() {
 		_ = tx.Rollback()
 	}()
 
+	needsProjectionRecovery := false
+	var txCat model.NodeCatalog
+	var txPool model.CFPool
+	if len(p.NodeIDs) > 0 && guard != nil {
+		txCat, err = getNodeCatalogTx(ctx, tx)
+		if err != nil {
+			return model.Plan{}, false, err
+		}
+		txPool, err = getCFPoolTx(ctx, tx)
+		if err != nil {
+			return model.Plan{}, false, err
+		}
+		if txCat.Version != guard.ExpectedCatalogVersion || txPool.Version != guard.ExpectedPoolVersion {
+			if guard.Reexpand != nil {
+				freshBindings, complete, rErr := guard.Reexpand(p.NodeIDs, txCat, txPool)
+				if rErr == nil && complete {
+					if freshBindings == nil {
+						freshBindings = []model.PlanInboundBinding{}
+					}
+					p.InboundBindings = freshBindings
+				} else {
+					needsProjectionRecovery = true
+				}
+			} else {
+				needsProjectionRecovery = true
+			}
+		}
+	}
+
+	nodeIDsJSON, err := json.Marshal(p.NodeIDs)
+	if err != nil {
+		return model.Plan{}, false, err
+	}
+	bindJSON, err := json.Marshal(p.InboundBindings)
+	if err != nil {
+		return model.Plan{}, false, err
+	}
+
 	res, err := tx.ExecContext(ctx, `
 		UPDATE plans
-		SET name = ?, description = ?, traffic_limit_gb = ?, traffic_rate_x10 = ?, valid_days = ?, device_limit = ?, reset_cycle = ?, inbound_bindings_json = ?, updated_at = ?
+		SET name = ?, description = ?, traffic_limit_gb = ?, traffic_rate_x10 = ?, valid_days = ?, device_limit = ?, reset_cycle = ?, node_ids_json = ?, inbound_bindings_json = ?, updated_at = ?
 		WHERE id = ?
-	`, p.Name, p.Description, p.TrafficLimitGB, rateX10, p.ValidDays, p.DeviceLimit, p.ResetCycle, string(bindJSON), formatTime(now), p.ID)
+	`, p.Name, p.Description, p.TrafficLimitGB, rateX10, p.ValidDays, p.DeviceLimit, p.ResetCycle, string(nodeIDsJSON), string(bindJSON), formatTime(now), p.ID)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return model.Plan{}, ErrConflict
+			return model.Plan{}, false, ErrConflict
 		}
-		return model.Plan{}, err
+		return model.Plan{}, false, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return model.Plan{}, ErrNotFound
+		return model.Plan{}, false, ErrNotFound
 	}
 	if err := deletePlanSyncStateExec(ctx, tx, p.ID); err != nil {
-		return model.Plan{}, fmt.Errorf("delete plan sync checkpoint: %w", err)
+		return model.Plan{}, false, fmt.Errorf("delete plan sync checkpoint: %w", err)
+	}
+	if needsProjectionRecovery {
+		projState, pErr := getPlanProjectionStateTx(ctx, tx)
+		if pErr != nil {
+			return model.Plan{}, false, pErr
+		}
+		if txCat.Version != guard.ExpectedCatalogVersion && projState.AppliedCatalogVersion >= txCat.Version {
+			projState.AppliedCatalogVersion = guard.ExpectedCatalogVersion
+		}
+		if txPool.Version != guard.ExpectedPoolVersion && projState.AppliedPoolVersion >= txPool.Version {
+			projState.AppliedPoolVersion = guard.ExpectedPoolVersion
+		}
+		projState.LastError = "套餐保存期间节点目录或 CF 地址池发生并发更新，套餐绑定投影待刷新恢复"
+		if err := savePlanProjectionStateTx(ctx, tx, projState, now); err != nil {
+			return model.Plan{}, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return model.Plan{}, err
+		return model.Plan{}, false, err
 	}
-	return s.GetPlan(ctx, p.ID)
+	updated, err := s.GetPlan(ctx, p.ID)
+	return updated, needsProjectionRecovery, err
 }
 
 func removeUserFromPlanSyncStateTx(ctx context.Context, tx *sql.Tx, planID, userID int64) error {

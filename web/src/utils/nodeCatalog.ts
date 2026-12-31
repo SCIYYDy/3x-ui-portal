@@ -273,10 +273,38 @@ export function createEmptyPoolConfig(): CFPoolConfig {
     addresses: [],
     source_url: '',
     auto_refresh: false,
-    interval_hours: 24,
+    interval_hours: 6,
     last_success_at: undefined,
     last_error: undefined,
     ref_count: 0,
+    manual_addresses: [],
+    source_addresses: [],
+    plan_ref_count: 0,
+    projection_pending: false,
+    projection_error: undefined,
+  }
+}
+
+export function normalizeCFPoolConfig(p: Partial<CFPoolConfig> | null | undefined): CFPoolConfig {
+  const cleanList = (arr: unknown): string[] =>
+    Array.isArray(arr) ? arr.map((a) => String(a).trim()).filter(Boolean) : []
+  return {
+    addresses: cleanList(p?.addresses),
+    source_url: p?.source_url || '',
+    auto_refresh: Boolean(p?.auto_refresh),
+    interval_hours:
+      typeof p?.interval_hours === 'number' && Number.isFinite(p.interval_hours) && p.interval_hours >= 1
+        ? Math.round(p.interval_hours)
+        : 6,
+    last_success_at: p?.last_success_at || undefined,
+    last_error: p?.last_error || undefined,
+    ref_count: typeof p?.ref_count === 'number' && Number.isFinite(p.ref_count) ? p.ref_count : 0,
+    manual_addresses: cleanList(p?.manual_addresses),
+    source_addresses: cleanList(p?.source_addresses),
+    plan_ref_count:
+      typeof p?.plan_ref_count === 'number' && Number.isFinite(p.plan_ref_count) ? p.plan_ref_count : 0,
+    projection_pending: Boolean(p?.projection_pending),
+    projection_error: p?.projection_error ? String(p.projection_error).trim() : undefined,
   }
 }
 
@@ -293,24 +321,43 @@ export function normalizeNodeCatalogResponse(raw: Partial<NodeCatalogResponse> |
         reason: n.reason || '',
         node_count: Number(n.node_count) || 0,
         bindings: Array.isArray(n.bindings) ? n.bindings : [],
+        protocol: n.protocol || undefined,
+        network: n.network || undefined,
+        security: n.security || undefined,
+        overrides: n.overrides && typeof n.overrides === 'object' ? { ...n.overrides } : undefined,
+        ref_count: typeof n.ref_count === 'number' && Number.isFinite(n.ref_count) ? n.ref_count : undefined,
       }))
     : []
 
-  const p = raw?.pool
-  const pool: CFPoolConfig = {
-    addresses: Array.isArray(p?.addresses) ? p!.addresses.map((a) => String(a).trim()).filter(Boolean) : [],
-    source_url: p?.source_url || '',
-    auto_refresh: Boolean(p?.auto_refresh),
-    interval_hours:
-      typeof p?.interval_hours === 'number' && Number.isFinite(p.interval_hours) && p.interval_hours >= 1
-        ? Math.round(p.interval_hours)
-        : 24,
-    last_success_at: p?.last_success_at || undefined,
-    last_error: p?.last_error || undefined,
-    ref_count: typeof p?.ref_count === 'number' && Number.isFinite(p.ref_count) ? p.ref_count : 0,
-  }
+  return { nodes, pool: normalizeCFPoolConfig(raw?.pool) }
+}
 
-  return { nodes, pool }
+export type CFPoolAddressOrigin = 'manual' | 'source'
+
+export function classifyCFPoolAddressOrigin(
+  address: string,
+  manualAddresses: string[] | undefined,
+  sourceAddresses: string[] | undefined,
+): CFPoolAddressOrigin {
+  const key = address.trim().toLowerCase()
+  if (!key) return 'manual'
+  if (Array.isArray(manualAddresses) && manualAddresses.some((a) => a.trim().toLowerCase() === key)) {
+    return 'manual'
+  }
+  if (Array.isArray(sourceAddresses) && sourceAddresses.some((a) => a.trim().toLowerCase() === key)) {
+    return 'source'
+  }
+  return 'manual'
+}
+
+export function shouldShowPoolActionErrorBanner(actionError: string, lastError: string): boolean {
+  const action = (actionError || '').trim()
+  if (!action) return false
+  const last = (lastError || '').trim()
+  if (!last) return true
+  if (action === last) return false
+  if (action.includes(last) || last.includes(action)) return false
+  return true
 }
 
 const IPV4_RE =
@@ -457,15 +504,18 @@ export function validateSourceURL(raw: string): string {
   if (!s) return ''
   try {
     const parsed = new URL(s)
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return '可信来源 URL 仅支持 https:// 或 http://'
+    if (parsed.protocol !== 'https:') {
+      return '可信来源 URL 仅支持 https:// 协议'
     }
     if (!parsed.hostname) {
       return '可信来源 URL 缺少有效主机名'
     }
+    if (parsed.username || parsed.password) {
+      return '可信来源 URL 不能包含用户名或密码'
+    }
     return ''
   } catch {
-    return '请输入合法的可信来源 URL（例如 https://example.com/cf-ips.txt）'
+    return '请输入合法的可信来源 HTTPS URL（例如 https://example.com/cf-ips.txt）'
   }
 }
 
@@ -522,12 +572,10 @@ export function buildNodeConfigDraft(
   inbound: XUIInboundSummary,
   catalogItem: NodeCatalogItem | null | undefined,
 ): NodeConfigDraft {
-  const firstBinding = catalogItem?.bindings?.[0]
+  const ov = catalogItem?.overrides
   const network = (inbound.network || 'tcp').toLowerCase()
   const security = (inbound.security || 'none').toLowerCase()
-  const canCF = supportsCFMode(inbound)
-  const initialMode: NodeCatalogMode =
-    catalogItem?.mode || (canCF ? 'unconfigured' : 'unconfigured')
+  const initialMode: NodeCatalogMode = catalogItem?.mode || 'unconfigured'
 
   const defaultPort =
     catalogItem && catalogItem.port > 0
@@ -541,16 +589,16 @@ export function buildNodeConfigDraft(
     mode: initialMode,
     host: catalogItem?.host || '',
     port: defaultPort,
-    sni: firstBinding?.sni || '',
+    sni: ov?.sni || '',
     ws_host:
-      network === 'ws' || network === 'xhttp' ? firstBinding?.ws_host || '' : '',
+      network === 'ws' || network === 'xhttp' ? ov?.ws_host || '' : '',
     ws_path:
-      network === 'ws' || network === 'xhttp' ? firstBinding?.ws_path || '' : '',
-    grpc_service_name: network === 'grpc' ? firstBinding?.grpc_service_name || '' : '',
-    grpc_user_agent: network === 'grpc' ? firstBinding?.grpc_user_agent || '' : '',
-    flow: security === 'reality' || network === 'tcp' ? firstBinding?.flow || '' : '',
+      network === 'ws' || network === 'xhttp' ? ov?.ws_path || '' : '',
+    grpc_service_name: network === 'grpc' ? ov?.grpc_service_name || '' : '',
+    grpc_user_agent: network === 'grpc' ? ov?.grpc_user_agent || '' : '',
+    flow: security === 'reality' || network === 'tcp' ? ov?.flow || '' : '',
     // Never default or force tls_override='tls' for REALITY inbounds
-    tls_override: security === 'reality' ? '' : (firstBinding?.tls_override || ''),
+    tls_override: security === 'reality' ? '' : (ov?.tls_override || ''),
   }
 }
 

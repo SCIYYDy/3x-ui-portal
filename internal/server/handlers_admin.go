@@ -943,12 +943,16 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	preCat, _ := s.store.GetNodeCatalog(r.Context())
+	prePool, _ := s.store.GetCFPool(r.Context())
+
 	p, err := s.buildPlanFromRequest(r.Context(), req, nil)
 	if err != nil {
 		s.writePlanBuildError(w, err)
 		return
 	}
-	created, err := s.store.CreatePlan(r.Context(), p)
+	guard := s.buildCatalogCommitGuard(r.Context(), p.NodeIDs, preCat.Version, prePool.Version, nil)
+	created, needsRecovery, err := s.store.CreatePlanWithCatalogGuard(r.Context(), p, guard)
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "同名套餐已存在")
 		return
@@ -961,6 +965,15 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "创建套餐失败")
 		return
 	}
+	if needsRecovery && s.nodeCatalog != nil {
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_ = s.nodeCatalog.RefreshReferencingPlans(recCtx, nil)
+		cancel()
+		if fresh, gErr := s.store.GetPlan(r.Context(), created.ID); gErr == nil {
+			created = fresh
+		}
+	}
+	s.triggerProbeAsync()
 	writeJSON(w, http.StatusCreated, map[string]any{"plan": created})
 }
 

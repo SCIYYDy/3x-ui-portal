@@ -1093,11 +1093,48 @@ func (m *Manager) RefreshReferencingPlans(ctx context.Context, inbounds []xui.In
 	return m.refreshPlansScoped(ctx, inbounds, refreshScopeAll, 0, 0, 0)
 }
 
+var errIncompleteInboundSnapshot = errors.New("预拉取的 3x-ui 入站快照不完整或已过期，套餐绑定投影待恢复")
+
+func planHasInboundBinding(bindings []model.PlanInboundBinding, inboundID int) bool {
+	for _, b := range bindings {
+		if b.InboundID == inboundID {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) fetchLiveInboundsWithCatalogVer(ctx context.Context) ([]xui.Inbound, int64, bool, error) {
+	settings, err := m.store.GetSiteSettings(ctx)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if strings.TrimSpace(settings.XUI.BaseURL) == "" {
+		return nil, 0, false, nil
+	}
+	preCat, err := m.store.GetNodeCatalog(ctx)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	cli, err := xui.NewClient(settings.XUI)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	fetched, err := cli.ListInbounds(ctx)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	return fetched, preCat.Version, true, nil
+}
+
 func (m *Manager) refreshPlansScoped(ctx context.Context, inbounds []xui.Inbound, scope refreshScope, scopeInboundID int, prevVer, newVer int64) error {
 	if m.store == nil {
 		return nil
 	}
 	seq := m.refreshSeq.Add(1)
+	fromPreFetch := inbounds != nil
+	var fetchStartCatVer int64
+	liveFetches := 0
 
 	// Fast pre-check before any 3x-ui network call: atomically inspect latest catalog, pool,
 	// projection state, and plans. Skip fetching 3x-ui only when either already caught up,
@@ -1145,82 +1182,123 @@ func (m *Manager) refreshPlansScoped(ctx context.Context, inbounds []xui.Inbound
 		}
 
 		// Slow upstream 3x-ui call executes strictly outside any DB transaction or lock.
-		settings, err := m.store.GetSiteSettings(ctx)
+		fetched, catVerBeforeFetch, configured, err := m.fetchLiveInboundsWithCatalogVer(ctx)
 		if err != nil {
 			m.recordProjectionError(ctx, err)
 			return err
 		}
-		if strings.TrimSpace(settings.XUI.BaseURL) == "" {
+		if !configured {
 			cfgErr := errors.New("3x-ui 未配置，无法刷新套餐绑定投影")
 			m.recordProjectionError(ctx, cfgErr)
 			return cfgErr
 		}
-		cli, err := xui.NewClient(settings.XUI)
-		if err != nil {
-			m.recordProjectionError(ctx, err)
-			return err
-		}
-		fetched, err := cli.ListInbounds(ctx)
-		if err != nil {
-			m.recordProjectionError(ctx, err)
-			return err
-		}
 		inbounds = fetched
+		fetchStartCatVer = catVerBeforeFetch
+		fromPreFetch = false
+		liveFetches = 1
 	}
 
 	// Atomically inspect latest catalog, CF pool, and plans inside one SQLite TX and apply ONLY
 	// changed inbound_bindings_json projections via CAS (never modifying plans.node_ids_json).
-	applied := false
-	_, _, err := m.store.ApplyPlanBindingsProjection(ctx, m.now(), func(cat model.NodeCatalog, pool model.CFPool, state model.PlanProjectionState, rows []store.PlanRowSnapshot) ([]store.PlanProjectionUpdate, bool, error) {
-		lastErr := strings.TrimSpace(state.LastError)
-		if lastErr == "" {
-			lastErr = m.getMemoryProjectionError()
-		}
-		alreadyAppliedLatest := state.AppliedCatalogVersion >= cat.Version &&
-			state.AppliedPoolVersion >= pool.Version &&
-			lastErr == ""
-		if alreadyAppliedLatest && (seq < m.lastAppliedSeq.Load() || isStaleScopedRefresh(scope, newVer, state)) {
-			// A strictly newer refresh already projected the latest catalog & pool versions;
-			// skip to avoid re-applying older pre-fetched inbounds.
-			return nil, false, nil
+	// If a pre-fetched inbound snapshot predated a new inbound or catalog change, refuse to
+	// truncate bindings or mark projection complete: re-fetch live inbounds once or mark pending.
+	for {
+		inMap := make(map[int]xui.Inbound, len(inbounds))
+		for _, in := range inbounds {
+			inMap[in.ID] = in
 		}
 
-		fullCheck := !scopeCoversProjectionGap(scope, prevVer, newVer, cat, pool, state, lastErr)
+		applied := false
+		_, _, err := m.store.ApplyPlanBindingsProjection(ctx, m.now(), func(cat model.NodeCatalog, pool model.CFPool, state model.PlanProjectionState, rows []store.PlanRowSnapshot) ([]store.PlanProjectionUpdate, bool, error) {
+			lastErr := strings.TrimSpace(state.LastError)
+			if lastErr == "" {
+				lastErr = m.getMemoryProjectionError()
+			}
+			alreadyAppliedLatest := state.AppliedCatalogVersion >= cat.Version &&
+				state.AppliedPoolVersion >= pool.Version &&
+				lastErr == ""
+			if alreadyAppliedLatest && (seq < m.lastAppliedSeq.Load() || isStaleScopedRefresh(scope, newVer, state)) {
+				// A strictly newer refresh already projected the latest catalog & pool versions;
+				// skip to avoid re-applying older pre-fetched inbounds.
+				return nil, false, nil
+			}
 
-		var updates []store.PlanProjectionUpdate
-		for _, row := range rows {
-			p := row.Plan
-			if len(p.NodeIDs) == 0 {
-				continue
+			fullCheck := !scopeCoversProjectionGap(scope, prevVer, newVer, cat, pool, state, lastErr)
+			expectedCatVer := fetchStartCatVer
+			if fromPreFetch {
+				switch scope {
+				case refreshScopeInbound:
+					expectedCatVer = newVer
+				case refreshScopeCFPool:
+					expectedCatVer = state.AppliedCatalogVersion
+				default:
+					expectedCatVer = cat.Version
+				}
 			}
-			if !fullCheck && !planMatchesScope(p, cat, scope, scopeInboundID) {
-				continue
+
+			var updates []store.PlanProjectionUpdate
+			for _, row := range rows {
+				p := row.Plan
+				if len(p.NodeIDs) == 0 {
+					continue
+				}
+				if !fullCheck && !planMatchesScope(p, cat, scope, scopeInboundID) {
+					continue
+				}
+				for _, nid := range p.NodeIDs {
+					if nid <= 0 {
+						continue
+					}
+					in, present := inMap[nid]
+					if !present {
+						if fromPreFetch || cat.Version > fetchStartCatVer {
+							return nil, false, fmt.Errorf("%w（缺少入站 #%d）", errIncompleteInboundSnapshot, nid)
+						}
+					} else if fromPreFetch && cat.Version > expectedCatVer && !in.Enable && planHasInboundBinding(p.InboundBindings, nid) {
+						return nil, false, fmt.Errorf("%w（入站 #%d 启停状态可能已更新）", errIncompleteInboundSnapshot, nid)
+					}
+				}
+				expanded, expErr := ExpandPlanNodes(p.NodeIDs, cat, pool, inbounds, false)
+				if expErr != nil {
+					return nil, false, fmt.Errorf("展开套餐 #%d（%s）节点绑定失败: %w", p.ID, p.Name, expErr)
+				}
+				if bindingsSliceEqual(p.InboundBindings, expanded) {
+					continue
+				}
+				updates = append(updates, store.PlanProjectionUpdate{
+					PlanID:              p.ID,
+					ExpectedNodeIDsJSON: row.RawNodeIDsJSON,
+					ExpectedBindJSON:    row.RawInboundBindJSON,
+					ExpectedUpdatedAt:   row.RawUpdatedAt,
+					NewBindings:         expanded,
+				})
 			}
-			expanded, expErr := ExpandPlanNodes(p.NodeIDs, cat, pool, inbounds, false)
-			if expErr != nil {
-				return nil, false, fmt.Errorf("展开套餐 #%d（%s）节点绑定失败: %w", p.ID, p.Name, expErr)
+			applied = true
+			return updates, true, nil
+		})
+		if err == nil {
+			if applied {
+				m.setMemoryProjectionError("")
+				m.advanceLastAppliedSeq(seq)
 			}
-			if bindingsSliceEqual(p.InboundBindings, expanded) {
-				continue
-			}
-			updates = append(updates, store.PlanProjectionUpdate{
-				PlanID:              p.ID,
-				ExpectedNodeIDsJSON: row.RawNodeIDsJSON,
-				ExpectedBindJSON:    row.RawInboundBindJSON,
-				ExpectedUpdatedAt:   row.RawUpdatedAt,
-				NewBindings:         expanded,
-			})
+			return nil
 		}
-		applied = true
-		return updates, true, nil
-	})
-	if err != nil {
+		if errors.Is(err, errIncompleteInboundSnapshot) && liveFetches < 2 {
+			fetched, catVerBeforeFetch, configured, fetchErr := m.fetchLiveInboundsWithCatalogVer(ctx)
+			if fetchErr != nil {
+				recErr := fmt.Errorf("%v；重新拉取 3x-ui 入站失败: %w", err, fetchErr)
+				m.recordProjectionError(ctx, recErr)
+				return recErr
+			}
+			if configured {
+				inbounds = fetched
+				fetchStartCatVer = catVerBeforeFetch
+				fromPreFetch = false
+				liveFetches++
+				continue
+			}
+		}
 		m.recordProjectionError(ctx, err)
 		return err
 	}
-	if applied {
-		m.setMemoryProjectionError("")
-		m.advanceLastAppliedSeq(seq)
-	}
-	return nil
 }

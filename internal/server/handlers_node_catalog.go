@@ -134,10 +134,9 @@ func (s *Server) handleAdminUpdateCFPool(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAdminRefreshCFPool(w http.ResponseWriter, r *http.Request) {
-	// Best-effort fetch of live inbounds so referencing plans materialize immediately on success.
-	inbounds, _, _, _ := s.fetchXUIInboundsForCatalog(r.Context())
-
-	poolView, err := s.nodeCatalog.RefreshCFPool(r.Context(), true, inbounds)
+	// Do not pre-fetch 3x-ui inbounds before the remote HTTPS pull so slow remote fetches
+	// never project referencing plans with an outdated pre-fetch inbound snapshot.
+	poolView, err := s.nodeCatalog.RefreshCFPool(r.Context(), true, nil)
 	if err != nil {
 		status := http.StatusBadGateway
 		switch {

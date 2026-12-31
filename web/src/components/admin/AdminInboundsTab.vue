@@ -134,6 +134,20 @@
         <div v-if="catalogError" class="banner banner-warning" style="margin-bottom: 12px;">
           <span>节点目录读取失败：{{ catalogError }}（3x-ui 原始入站列表仍可正常查看与操作）</span>
         </div>
+        <div
+          v-if="catalog.pool.projection_pending"
+          class="banner banner-warning"
+          style="margin-bottom: 12px; justify-content: space-between; align-items: center;"
+          data-testid="inbounds-projection-pending-banner"
+        >
+          <div style="min-width: 0;">
+            <div style="font-weight: 600; color: var(--warning);">套餐节点映射待恢复</div>
+            <div style="font-size: 12.5px; color: var(--text-secondary); margin-top: 2px; overflow-wrap: anywhere;">
+              {{ catalog.pool.projection_error || '最近一次更新未能同步写回全部套餐的节点快照，订阅、成员面板与探测仍按最新目录实时解析不受影响，后台将自动重试恢复。' }}
+            </div>
+          </div>
+          <button type="button" class="btn btn-sm" :disabled="loading" @click="loadAll(true)">刷新状态</button>
+        </div>
 
         <div class="table-wrap inbounds-table-wrap">
           <table class="table inbounds-table">
@@ -346,6 +360,13 @@
         <div class="status-bar-left">
           <strong style="font-size: 14px;">共享 CF 地址池</strong>
           <span class="badge badge-purple mono">{{ poolDraft.addresses.length }} 个地址</span>
+          <span
+            v-if="poolOriginCounts.source > 0 || poolOriginCounts.manual > 0"
+            class="badge badge-muted mono"
+            data-testid="pool-origin-summary"
+          >
+            手动 {{ poolOriginCounts.manual }} · 来源 {{ poolOriginCounts.source }}
+          </span>
           <span class="badge badge-info">
             {{ catalog.pool.ref_count }} 条入站引用
           </span>
@@ -422,6 +443,40 @@
         </div>
       </div>
 
+      <!-- 切源 409 冲突提示 -->
+      <div
+        v-if="poolConflictNotice"
+        class="banner banner-warning"
+        style="margin-bottom: 12px;"
+        data-testid="pool-conflict-banner"
+      >
+        <span class="banner-icon banner-icon-warning" aria-hidden="true">!</span>
+        <div style="min-width: 0; flex: 1;">
+          <div style="font-weight: 600; color: var(--warning);">来源已切换，旧来源刷新结果已忽略</div>
+          <div style="font-size: 12.5px; color: var(--text-secondary); margin-top: 2px; overflow-wrap: anywhere;">
+            {{ poolConflictNotice }}
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm" :disabled="poolMutationLocked" @click="poolConflictNotice = ''">知道了</button>
+      </div>
+
+      <!-- 套餐投影待恢复状态提示 -->
+      <div
+        v-if="catalog.pool.projection_pending"
+        class="banner banner-warning"
+        style="margin-bottom: 12px;"
+        data-testid="pool-projection-pending-banner"
+      >
+        <span class="banner-icon banner-icon-warning" aria-hidden="true">!</span>
+        <div style="min-width: 0; flex: 1;">
+          <div style="font-weight: 600; color: var(--warning);">部分套餐的节点映射投影待恢复</div>
+          <div style="font-size: 12.5px; color: var(--text-secondary); margin-top: 2px; overflow-wrap: anywhere;">
+            {{ catalog.pool.projection_error || '最近一次更新未能写回全部套餐的节点绑定快照；订阅、成员面板和探测仍按当前地址池实时解析不受影响，后台会自动重试恢复。' }}
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm" :disabled="poolMutationLocked" @click="loadCatalog(true, false)">刷新状态</button>
+      </div>
+
       <!-- 失败保留提示 -->
       <div
         v-if="poolLastError"
@@ -439,7 +494,7 @@
       </div>
 
       <div
-        v-if="poolActionError && poolActionError !== poolLastError"
+        v-if="showPoolActionErrorBanner"
         class="banner banner-danger"
         style="margin-bottom: 12px;"
         data-testid="pool-action-error-banner"
@@ -564,9 +619,17 @@
               :key="item.address"
               class="cf-pool-address-row"
               :data-pool-address="item.address"
+              :data-pool-origin="item.origin"
             >
               <span class="cf-pool-index mono">#{{ String(item.index + 1).padStart(2, '0') }}</span>
               <span class="cf-pool-value mono">{{ item.address }}</span>
+              <span
+                class="badge"
+                :class="item.origin === 'source' ? 'badge-purple' : 'badge-info'"
+                :title="item.origin === 'source' ? '来自可信 HTTPS 来源拉取，下次拉取成功将随来源更新' : '手工维护项，来源拉取失败或切换来源时均会保留'"
+              >
+                {{ item.origin === 'source' ? '来源' : '手动' }}
+              </span>
               <span class="badge badge-muted">{{ classifyAddressKind(item.address) }}</span>
               <button
                 type="button"
@@ -604,7 +667,7 @@
                   data-testid="input-pool-source-url"
                 />
                 <div class="form-hint">
-                  留空则仅手工维护。填写你信任的纯文本地址列表（每行一个 IP 或域名）后，可开启定时拉取或手动刷新；拉取失败时服务端会保留原有地址。
+                  留空则仅手工维护。仅支持可信 HTTPS 纯文本列表（每行一个 IP 或域名），自动拦截内网/官方全网段；手动项始终保留，来源拉取失败时保留上次可用结果。
                 </div>
               </div>
 
@@ -1290,6 +1353,7 @@ import PanelModal from '../PanelModal.vue'
 import { ApiError, apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type {
+  CFPoolConfig,
   CFPoolUpdatePayload,
   NodeCatalogItem,
   NodeCatalogMode,
@@ -1304,6 +1368,7 @@ import {
   applyNodeModeTransition,
   buildNodeConfigDraft,
   classifyAddressKind,
+  classifyCFPoolAddressOrigin,
   createEmptyPoolConfig,
   deduplicateCFAddresses,
   evaluateCFPoolRefreshGuard,
@@ -1315,10 +1380,12 @@ import {
   mergeCFAddresses,
   nodeModeBadgeClass,
   nodeModeLabel,
+  normalizeCFPoolConfig,
   normalizeNodeCatalogResponse,
   parseCFAddresses,
   parseInboundsTab,
   previewNodeCountForMode,
+  shouldShowPoolActionErrorBanner,
   supportsCFMode,
   validateAndBuildNodeCatalogPayload,
   validateCFPoolDraft,
@@ -1408,13 +1475,14 @@ const poolSaving = ref(false)
 const poolRefreshing = ref(false)
 const poolActionError = ref('')
 const poolGuardNotice = ref('')
+const poolConflictNotice = ref('')
 
 function serializePoolState(p: CFPoolUpdatePayload): string {
   return serializeBaseline({
     addresses: [...p.addresses],
     source_url: p.source_url,
     auto_refresh: p.auto_refresh,
-    interval_hours: Number(p.interval_hours) || 24,
+    interval_hours: Number(p.interval_hours) || 6,
   })
 }
 
@@ -1437,13 +1505,40 @@ const poolMutationLocked = computed(() => poolSaving.value || poolRefreshing.val
 
 const poolLastError = computed(() => catalog.value.pool.last_error || '')
 
+const showPoolActionErrorBanner = computed(() =>
+  !poolGuardNotice.value &&
+  !poolConflictNotice.value &&
+  shouldShowPoolActionErrorBanner(poolActionError.value, poolLastError.value),
+)
+
 const parsedPoolBatch = computed(() => parseCFAddresses(poolBatchText.value))
 
 const filteredPoolAddresses = computed(() => {
   const kw = poolFilterKeyword.value.trim().toLowerCase()
+  const manualList = catalog.value.pool.manual_addresses
+  const sourceList = catalog.value.pool.source_addresses
   return poolDraft.addresses
-    .map((address, index) => ({ address, index }))
+    .map((address, index) => ({
+      address,
+      index,
+      origin: classifyCFPoolAddressOrigin(address, manualList, sourceList),
+    }))
     .filter((item) => !kw || item.address.toLowerCase().includes(kw))
+})
+
+const poolOriginCounts = computed(() => {
+  const manualList = catalog.value.pool.manual_addresses
+  const sourceList = catalog.value.pool.source_addresses
+  let manual = 0
+  let source = 0
+  for (const addr of poolDraft.addresses) {
+    if (classifyCFPoolAddressOrigin(addr, manualList, sourceList) === 'source') {
+      source++
+    } else {
+      manual++
+    }
+  }
+  return { manual, source }
 })
 
 const poolReferencedNodes = computed(() =>
@@ -1554,6 +1649,7 @@ async function onSavePool(): Promise<boolean> {
   if (poolMutationLocked.value) return false
   poolActionError.value = ''
   poolGuardNotice.value = ''
+  poolConflictNotice.value = ''
 
   const saveGuard = evaluateCFPoolSaveGuard({
     hasUnappliedSingleInput: hasUnappliedSingleInput.value,
@@ -1561,7 +1657,6 @@ async function onSavePool(): Promise<boolean> {
   })
   if (!saveGuard.allowed) {
     poolGuardNotice.value = saveGuard.reason
-    showToast(saveGuard.reason, 'error')
     return false
   }
 
@@ -1572,12 +1667,11 @@ async function onSavePool(): Promise<boolean> {
     addresses: [...poolDraft.addresses],
     source_url: poolDraft.source_url.trim(),
     auto_refresh: poolDraft.auto_refresh,
-    interval_hours: Number(poolDraft.interval_hours) || 24,
+    interval_hours: Number(poolDraft.interval_hours) || 6,
   }
   const check = validateCFPoolDraft(payload, catalog.value.pool.ref_count)
   if (!check.valid) {
     poolActionError.value = check.error
-    showToast(check.error, 'error')
     return false
   }
 
@@ -1585,28 +1679,30 @@ async function onSavePool(): Promise<boolean> {
   catalogLoadSeq++
   poolSaving.value = true
   try {
-    await apiPut('/api/admin/cf-pool', payload)
+    const res = await apiPut<{ pool?: CFPoolConfig }>('/api/admin/cf-pool', payload)
     if (unmounted) return true
-    poolDraft.addresses = [...payload.addresses]
-    poolDraft.source_url = payload.source_url
-    poolDraft.auto_refresh = payload.auto_refresh
-    poolDraft.interval_hours = payload.interval_hours
-    catalog.value.pool = {
-      ...catalog.value.pool,
-      addresses: [...payload.addresses],
-      source_url: payload.source_url,
-      auto_refresh: payload.auto_refresh,
-      interval_hours: payload.interval_hours,
+    if (res?.pool) {
+      catalog.value.pool = normalizeCFPoolConfig(res.pool)
+    } else {
+      catalog.value.pool = {
+        ...catalog.value.pool,
+        addresses: [...payload.addresses],
+        source_url: payload.source_url,
+        auto_refresh: payload.auto_refresh,
+        interval_hours: payload.interval_hours,
+      }
     }
-    poolCleanSnapshot.value = serializePoolState(poolDraft)
+    syncPoolDraftFromServer(true)
     await loadCatalog(true, true)
     showToast('CF 地址池已保存')
     return true
   } catch (err: any) {
     if (!unmounted) {
+      if (err instanceof ApiError && err.data?.pool) {
+        catalog.value.pool = normalizeCFPoolConfig(err.data.pool)
+      }
       const msg = err?.message || '保存 CF 地址池失败'
       poolActionError.value = msg
-      showToast(msg, 'error')
     }
     return false
   } finally {
@@ -1618,6 +1714,7 @@ async function onRefreshPool() {
   if (poolMutationLocked.value) return
   poolActionError.value = ''
   poolGuardNotice.value = ''
+  poolConflictNotice.value = ''
 
   // Never implicitly PUT unconfirmed pool edits or unapplied inputs when clicking Manual Refresh!
   const refreshGuard = evaluateCFPoolRefreshGuard({
@@ -1633,7 +1730,6 @@ async function onRefreshPool() {
     } else {
       poolGuardNotice.value = refreshGuard.reason
     }
-    showToast(refreshGuard.reason, 'error')
     return
   }
 
@@ -1641,20 +1737,39 @@ async function onRefreshPool() {
   catalogLoadSeq++
   poolRefreshing.value = true
   try {
-    await apiPost('/api/admin/cf-pool/refresh')
+    const res = await apiPost<{ pool?: CFPoolConfig }>('/api/admin/cf-pool/refresh')
     if (unmounted) return
+    if (res?.pool) {
+      catalog.value.pool = normalizeCFPoolConfig(res.pool)
+    }
     await loadCatalog(true, true)
     showToast(`手动拉取成功，当前共 ${catalog.value.pool.addresses.length} 个地址`)
   } catch (err: any) {
     if (!unmounted) {
+      if (err instanceof ApiError && err.data?.pool) {
+        catalog.value.pool = normalizeCFPoolConfig(err.data.pool)
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        const msg =
+          err.message ||
+          '刷新过程中管理员已切换或清空来源地址，旧来源结果已安全忽略，已同步最新地址池状态。'
+        poolConflictNotice.value = msg
+        try {
+          await loadCatalog(true, !isPoolDirty.value)
+        } catch {
+          // keep server pool payload already applied above
+        }
+        return
+      }
       const msg = err?.message || '手动拉取 CF 地址池失败（已保留原有地址列表）'
-      poolActionError.value = msg
-      showToast(msg, 'error')
       // Re-fetch catalog silently so backend last_error is reflected without wiping local valid list
       try {
         await loadCatalog(true, false)
       } catch {
         // keep existing state
+      }
+      if (shouldShowPoolActionErrorBanner(msg, catalog.value.pool.last_error || '')) {
+        poolActionError.value = msg
       }
     }
   } finally {
@@ -2362,7 +2477,10 @@ async function onSaveNodeConfig() {
   const submittedSnapshot = serializeNodeDraft()
   nodeConfigModal.saving = true
   try {
-    await apiPut(`/api/admin/node-catalog/${targetId}`, check.payload)
+    const res = await apiPut<{ node?: NodeCatalogItem; pool?: CFPoolConfig }>(`/api/admin/node-catalog/${targetId}`, check.payload)
+    if (res?.pool) {
+      catalog.value.pool = normalizeCFPoolConfig(res.pool)
+    }
     nodeConfigCleanSnapshot.value = submittedSnapshot
     if (serializeNodeDraft() === submittedSnapshot) {
       nodeConfigModal.savedMessage = `入站 #${targetId} 节点配置已保存，可继续微调或点击右上角 × 关闭`

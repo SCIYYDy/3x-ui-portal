@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -234,6 +235,42 @@ func (p *Prober) probeLocked(ctx context.Context) ([]AdminNodeStatus, error) {
 		resolvedPlans[i] = pl
 	}
 	descriptors, uniqueTargets := deriveTargets(resolvedPlans, inbounds, true, settings)
+
+	// Also probe targets from any in-progress/partially-failed plan sync target or intermediate user plans
+	// so synced members see live probe status on newly added targets without polluting admin plan names.
+	if pendingSyncs, psErr := p.store.ListPlanSyncStates(ctx); psErr == nil && len(pendingSyncs) > 0 {
+		var extraPlans []model.Plan
+		for _, st := range pendingSyncs {
+			if st == nil {
+				continue
+			}
+			tp := st.TargetPlan
+			tp.InboundBindings = nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, tp, inbounds, true)
+			extraPlans = append(extraPlans, tp)
+			for _, up := range st.UserPlans {
+				upCopy := up
+				upCopy.InboundBindings = nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, upCopy, inbounds, true)
+				extraPlans = append(extraPlans, upCopy)
+			}
+		}
+		if len(extraPlans) > 0 {
+			_, extraTargets := deriveTargets(extraPlans, inbounds, true, settings)
+			seenKeys := make(map[string]int, len(uniqueTargets))
+			for idx, t := range uniqueTargets {
+				seenKeys[t.Key] = idx
+			}
+			for _, et := range extraTargets {
+				if idx, ok := seenKeys[et.Key]; ok {
+					if !uniqueTargets[idx].UseTLS && et.UseTLS {
+						uniqueTargets[idx] = et
+					}
+					continue
+				}
+				seenKeys[et.Key] = len(uniqueTargets)
+				uniqueTargets = append(uniqueTargets, et)
+			}
+		}
+	}
 
 	// Probe deduplicated targets with bounded concurrency.
 	results := p.probeAllTargets(ctx, uniqueTargets)
@@ -470,13 +507,42 @@ func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 	return out
 }
 
-// MemberStatus returns strictly sanitized node status restricted to the given member's plan.
+// MemberStatus returns strictly sanitized node status restricted to the given plan.
 func (p *Prober) MemberStatus(ctx context.Context, planID *int64) []MemberNodeStatus {
 	if planID == nil || p.store == nil {
 		return []MemberNodeStatus{}
 	}
 	plan, err := p.store.GetPlan(ctx, *planID)
-	if err != nil || (len(plan.InboundBindings) == 0 && len(plan.NodeIDs) == 0) {
+	if err != nil {
+		return []MemberNodeStatus{}
+	}
+	return p.memberStatusForPlan(ctx, plan)
+}
+
+// MemberStatusForUser returns strictly sanitized node status restricted to the member's
+// effective plan, accounting for any in-progress or partially-failed plan sync checkpoint
+// so removed inbounds are never re-expanded and corrupt checkpoints surface explicitly.
+func (p *Prober) MemberStatusForUser(ctx context.Context, u model.User) ([]MemberNodeStatus, error) {
+	if u.PlanID == nil || p.store == nil {
+		return []MemberNodeStatus{}, nil
+	}
+	plan, err := p.store.GetPlan(ctx, *u.PlanID)
+	if errors.Is(err, store.ErrNotFound) {
+		return []MemberNodeStatus{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	pending, err := p.store.GetPlanSyncState(ctx, plan.ID)
+	if err != nil {
+		return nil, err
+	}
+	eff := pending.EffectivePlanForUser(u.ID, plan)
+	return p.memberStatusForPlan(ctx, eff), nil
+}
+
+func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) []MemberNodeStatus {
+	if len(plan.InboundBindings) == 0 && len(plan.NodeIDs) == 0 {
 		return []MemberNodeStatus{}
 	}
 	settings, err := p.store.GetSiteSettings(ctx)

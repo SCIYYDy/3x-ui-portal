@@ -310,7 +310,12 @@ func (s *Server) handleMemberUnbindDevice(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleMemberNodesStatus(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	nodes := s.prober.MemberStatus(r.Context(), u.PlanID)
+	nodes, err := s.prober.MemberStatusForUser(r.Context(), u)
+	if err != nil {
+		s.logger.Error("read member node status failed", "user", u.Username, "error", err)
+		writeError(w, http.StatusInternalServerError, "读取节点探测状态失败")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"nodes":          nodes,
 		"last_probed_at": s.prober.LastProbedAt(),

@@ -139,6 +139,11 @@ export interface NodeCatalogItem {
   reason: string
   node_count: number
   bindings: PlanInboundBinding[]
+  protocol?: string
+  network?: string
+  security?: string
+  overrides?: Partial<PlanInboundBinding>
+  ref_count?: number
 }
 
 export interface CFPoolConfig {
@@ -149,6 +154,11 @@ export interface CFPoolConfig {
   last_success_at?: string
   last_error?: string
   ref_count: number
+  manual_addresses?: string[]
+  source_addresses?: string[]
+  plan_ref_count?: number
+  projection_pending?: boolean
+  projection_error?: string
 }
 
 export interface NodeCatalogResponse {
@@ -177,6 +187,27 @@ export interface PlanPreviewResponse {
   added_inbound_ids: number[]
   removed_inbound_ids: number[]
   warnings: string[]
+}
+
+export interface PlanSyncUserFailure {
+  user_id: number
+  username: string
+  error: string
+}
+
+export interface PlanSyncSummary {
+  status: 'succeeded' | 'partial_failure' | 'failed'
+  retryable?: boolean
+  checkpoint_error?: string
+  affected_users: number
+  synced_users: number
+  failed_users: number
+  pending_users: number
+  over_quota_users?: number
+  added_inbound_ids?: number[]
+  removed_inbound_ids?: number[]
+  warnings?: string[]
+  failures?: PlanSyncUserFailure[]
 }
 
 export interface User {

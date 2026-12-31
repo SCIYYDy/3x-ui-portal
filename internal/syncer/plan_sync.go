@@ -95,7 +95,9 @@ func DiffPlanInbounds(oldBindings, newBindings []model.PlanInboundBinding) PlanI
 	return diff
 }
 
-// RemoveInboundFromPlan returns a shallow copy of p with all bindings for inboundID removed.
+// RemoveInboundFromPlan returns a shallow copy of p with all bindings and node_ids
+// referencing inboundID removed so subscriptions, dashboards, probes, and retries never
+// re-expand an inbound that was already removed from 3x-ui.
 func RemoveInboundFromPlan(p model.Plan, inboundID int) model.Plan {
 	out := p
 	filtered := make([]model.PlanInboundBinding, 0, len(p.InboundBindings))
@@ -106,6 +108,18 @@ func RemoveInboundFromPlan(p model.Plan, inboundID int) model.Plan {
 		filtered = append(filtered, b)
 	}
 	out.InboundBindings = filtered
+	if len(p.NodeIDs) > 0 {
+		filteredNodeIDs := make([]int, 0, len(p.NodeIDs))
+		for _, nid := range p.NodeIDs {
+			if nid == inboundID {
+				continue
+			}
+			filteredNodeIDs = append(filteredNodeIDs, nid)
+		}
+		out.NodeIDs = filteredNodeIDs
+	} else {
+		out.NodeIDs = []int{}
+	}
 	return out
 }
 
@@ -130,16 +144,7 @@ func PlansEqualForSync(a, b model.Plan) bool {
 // EffectivePlanForUser returns the plan definition currently active for u, accounting for
 // any in-progress / partially-failed plan sync checkpoint.
 func EffectivePlanForUser(u model.User, plan model.Plan, pending *store.PlanSyncState) model.Plan {
-	if pending == nil || pending.PlanID != plan.ID {
-		return plan
-	}
-	if customPlan, ok := pending.UserPlans[u.ID]; ok {
-		return customPlan
-	}
-	if pending.HasSyncedUser(u.ID) {
-		return pending.TargetPlan
-	}
-	return pending.BasePlan
+	return pending.EffectivePlanForUser(u.ID, plan)
 }
 
 // PlanSyncSnapshot captures a read-only 3x-ui inbound & traffic stats snapshot for preview or batch plan sync.

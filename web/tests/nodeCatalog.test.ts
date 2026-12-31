@@ -11,6 +11,7 @@ import {
   applyNodeModeTransition,
   buildNodeConfigDraft,
   classifyAddressKind,
+  classifyCFPoolAddressOrigin,
   deduplicateCFAddresses,
   evaluateCFPoolRefreshGuard,
   evaluateCFPoolSaveGuard,
@@ -22,10 +23,12 @@ import {
   parseCFAddresses,
   parseInboundsTab,
   previewNodeCountForMode,
+  shouldShowPoolActionErrorBanner,
   supportsCFMode,
   validateAndBuildNodeCatalogPayload,
   validateCFPoolDraft,
   validateEndpointHost,
+  validateSourceURL,
 } from '../src/utils/nodeCatalog.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -371,4 +374,97 @@ test('AdminInboundsTab static audit: two tabs only, no ISP ranking/fake speed te
   assert.equal(refreshFn.includes('onSavePool('), false, 'onRefreshPool must NEVER implicitly call onSavePool / PUT')
   assert.ok(src.includes('inbounds-summary-strip'), 'must use compact 2x2 mobile summary strip class')
   assert.ok(src.includes('btn-inbound-details-'), 'must provide mobile collapsible details toggle for low-frequency columns')
+  assert.ok(src.includes('classifyCFPoolAddressOrigin('), 'must attribute manual vs source pool addresses')
+  assert.ok(src.includes('err.status === 409'), 'must explicitly handle 409 source-switch conflict on pool refresh')
+  assert.ok(src.includes('pool-projection-pending-banner'), 'must surface projection_pending recovery banner')
+  assert.ok(src.includes('shouldShowPoolActionErrorBanner('), 'must deduplicate overlapping pool error banners')
+})
+
+test('CF pool attribution, HTTPS-only source URL, projection status normalization, error dedup, and node overrides draft', () => {
+  const normalized = normalizeNodeCatalogResponse({
+    nodes: [
+      {
+        inbound_id: 2,
+        name: 'US-WS',
+        mode: 'cf_pool',
+        host: 'ws.example.com',
+        port: 443,
+        enabled: true,
+        ready: true,
+        reason: '',
+        node_count: 2,
+        bindings: [
+          {
+            inbound_id: 2,
+            remark: 'US-WS-01',
+            public_host: '198.51.100.11',
+            public_port: 443,
+            sni: 'ws.example.com',
+            ws_host: 'ws.example.com',
+            ws_path: '/ws',
+            flow: '',
+            tls_override: 'tls',
+            grpc_user_agent: '',
+            grpc_service_name: '',
+          },
+        ],
+      },
+    ],
+    pool: {
+      addresses: ['198.51.100.11', '198.51.100.22'],
+      manual_addresses: ['198.51.100.11'],
+      source_addresses: ['198.51.100.22'],
+      source_url: 'https://trusted.example.com/ips.txt',
+      auto_refresh: false,
+      interval_hours: 6,
+      ref_count: 1,
+      projection_pending: true,
+      projection_error: '3x-ui 暂不可达',
+    },
+  })
+  assert.deepEqual(normalized.pool.manual_addresses, ['198.51.100.11'])
+  assert.deepEqual(normalized.pool.source_addresses, ['198.51.100.22'])
+  assert.equal(normalized.pool.projection_pending, true)
+  assert.equal(normalized.pool.projection_error, '3x-ui 暂不可达')
+
+  assert.equal(
+    classifyCFPoolAddressOrigin('198.51.100.11', normalized.pool.manual_addresses, normalized.pool.source_addresses),
+    'manual',
+  )
+  assert.equal(
+    classifyCFPoolAddressOrigin('198.51.100.22', normalized.pool.manual_addresses, normalized.pool.source_addresses),
+    'source',
+  )
+  assert.equal(
+    classifyCFPoolAddressOrigin('198.51.100.99', normalized.pool.manual_addresses, normalized.pool.source_addresses),
+    'manual',
+  )
+
+  // HTTPS-only source URL validation (reject http:// and embedded credentials)
+  assert.notEqual(validateSourceURL('http://example.com/ips.txt'), '')
+  assert.notEqual(validateSourceURL('https://user:pass@example.com/ips.txt'), '')
+  assert.equal(validateSourceURL('https://example.com/ips.txt'), '')
+
+  // Duplicate pool error banner suppression
+  assert.equal(shouldShowPoolActionErrorBanner('拉取超时', '拉取超时'), false)
+  assert.equal(shouldShowPoolActionErrorBanner('拉取失败：拉取超时', '拉取超时'), false)
+  assert.equal(shouldShowPoolActionErrorBanner('地址格式无效', '上次远端拉取超时'), true)
+
+  // buildNodeConfigDraft should NOT copy auto-derived bindings[0].sni into explicit overrides when overrides is absent
+  const wsInbound = makeInbound({ id: 2, network: 'ws', security: 'none' })
+  const draftNoOverrides = buildNodeConfigDraft(wsInbound, normalized.nodes[0])
+  assert.equal(draftNoOverrides.sni, '')
+  assert.equal(draftNoOverrides.ws_host, '')
+  assert.equal(draftNoOverrides.ws_path, '')
+
+  // Explicit overrides from backend are preserved even if bindings is empty (e.g. disabled inbound)
+  const draftWithOverrides = buildNodeConfigDraft(wsInbound, {
+    ...normalized.nodes[0],
+    enabled: false,
+    ready: false,
+    bindings: [],
+    overrides: { sni: 'custom.example.com', ws_path: '/custom-ws' },
+  })
+  assert.equal(draftWithOverrides.sni, 'custom.example.com')
+  assert.equal(draftWithOverrides.ws_path, '/custom-ws')
 })

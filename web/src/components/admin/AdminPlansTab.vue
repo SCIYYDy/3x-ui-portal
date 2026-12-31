@@ -125,8 +125,85 @@
       test-id="admin-plan-form-modal"
       @close="closeModal"
     >
-      <div v-if="actionError" class="banner banner-danger" style="margin-bottom: 12px;" data-testid="plan-action-error">
+      <div
+        v-if="actionError && !syncFailure"
+        class="banner banner-danger"
+        style="margin-bottom: 12px;"
+        data-testid="plan-action-error"
+      >
         {{ actionError }}
+      </div>
+
+      <!-- 原套餐全员同步失败进度与恢复提示（保留当前草稿，仅 sync.retryable=true 可直接重试） -->
+      <div
+        v-if="syncFailure && editingId && !saveAsNewOpen"
+        class="plan-sync-failure-panel"
+        :class="syncFailure.isCheckpointAnomaly ? 'is-checkpoint-anomaly' : 'is-retryable'"
+        data-testid="plan-sync-failure-panel"
+      >
+        <div class="plan-sync-failure-head">
+          <strong>
+            {{
+              syncFailure.isCheckpointAnomaly
+                ? '同步检查点或数据库异常（已禁止直接重试）'
+                : syncFailure.status === 'partial_failure'
+                  ? '原套餐部分成员同步失败（当前草稿已保留）'
+                  : '原套餐成员同步失败（当前草稿已保留）'
+            }}
+          </strong>
+          <div class="plan-sync-failure-badges">
+            <span class="badge badge-info mono">影响 {{ syncFailure.affectedUsers }} 人</span>
+            <span class="badge badge-success mono">已同步 {{ syncFailure.syncedUsers }}</span>
+            <span v-if="syncFailure.failedUsers > 0" class="badge badge-danger mono">失败 {{ syncFailure.failedUsers }}</span>
+            <span v-if="syncFailure.pendingUsers > 0" class="badge badge-warning mono">未处理 {{ syncFailure.pendingUsers }}</span>
+          </div>
+        </div>
+
+        <div class="plan-sync-failure-msg">{{ syncFailure.message }}</div>
+
+        <div
+          v-if="syncFailure.isCheckpointAnomaly"
+          class="plan-checkpoint-alert"
+          data-testid="plan-checkpoint-error-alert"
+        >
+          <div><strong>请勿盲目直接重试：</strong>请先排查服务端数据库错误日志，并核对 3x-ui 客户端与各成员实际状态；确认异常恢复后，点击下方「重新计算」刷新影响预览再继续操作。</div>
+          <div v-if="syncFailure.checkpointError" class="mono" style="margin-top: 4px; font-size: 12px; overflow-wrap: anywhere;">
+            检查点错误：{{ syncFailure.checkpointError }}
+          </div>
+        </div>
+
+        <ul
+          v-if="syncFailure.failures.length > 0"
+          class="plan-sync-failure-list"
+          data-testid="plan-sync-failure-list"
+        >
+          <li v-for="(f, idx) in syncFailure.failures" :key="`${f.user_id}-${idx}`">
+            <strong>{{ f.username || `成员 #${f.user_id}` }}</strong>：{{ f.error }}
+          </li>
+        </ul>
+
+        <div class="plan-sync-failure-actions">
+          <button
+            v-if="syncFailure.canDirectRetry"
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="isBusy"
+            data-testid="btn-plan-sync-retry"
+            @click="onRetryPlanSync"
+          >
+            {{ saving ? '重试中...' : '直接重试同步' }}
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn btn-sm"
+            :disabled="isBusy || previewState.loading"
+            data-testid="btn-plan-sync-recheck"
+            @click="requestPlanPreviewNow"
+          >
+            核对后重新计算预览
+          </button>
+        </div>
       </div>
 
       <form novalidate @submit.prevent="onFormSubmit">
@@ -515,7 +592,7 @@
           </div>
 
           <!-- =========================================================
-               另存为新套餐面板（互斥模式：仅 POST /api/admin/plans，绝不走 PUT）
+               另存为新套餐面板（互斥模式：仅创建新套餐，绝不更新原套餐）
                ========================================================= -->
           <div v-if="editingId && saveAsNewOpen" class="plan-save-as-box" data-testid="plan-save-as-panel">
             <div class="plan-save-as-head">
@@ -523,18 +600,9 @@
                 <strong>另存为新套餐</strong>
                 <span class="badge badge-info">原套餐已锁定</span>
               </div>
-              <button
-                type="button"
-                class="text-action-btn"
-                :disabled="isBusy"
-                data-testid="btn-exit-save-as-new"
-                @click="closeSaveAsNewPanel"
-              >
-                退出另存
-              </button>
             </div>
             <div class="form-hint" style="margin: 0 0 8px;">
-              当前处于另存模式，原套餐「{{ originalEditingName }}」不会修改或同步；点击下方按钮将新建独立套餐（POST）。如需修改原套餐，请先退出另存。
+              当前处于另存模式，原套餐「{{ originalEditingName }}」及已绑定成员不会受影响；点击下方按钮将创建独立新套餐。如需修改原套餐，请点击下方按钮返回。
             </div>
             <div class="plan-save-as-row">
               <input
@@ -619,6 +687,7 @@ import type {
   Plan,
   PlanInboundBinding,
   PlanPreviewResponse,
+  PlanSyncSummary,
 } from '../../types'
 import { resetCycleLabel } from '../../utils/format'
 import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
@@ -637,6 +706,7 @@ import {
   detectPlanBindingMode,
   evaluateOriginalPlanSaveGate,
   extractMigratableNodeIdsFromLegacy,
+  extractPlanSyncFailureState,
   formatInboundIdLabels,
   getNodeUnavailableReason,
   isNodeSelectable,
@@ -649,6 +719,7 @@ import {
   validateSaveAsNewName,
   type PlanBindingMode,
   type PlanPresetKey,
+  type PlanSyncFailureView,
 } from '../../utils/planEditor'
 
 const router = useRouter()
@@ -689,6 +760,7 @@ const saveAsNewName = ref('')
 const saveAsNewError = ref('')
 const savedMessage = ref('')
 const actionError = ref('')
+const syncFailure = ref<PlanSyncFailureView | null>(null)
 const cleanSnapshot = ref('')
 
 const isBusy = computed(() => saving.value || saveAsNewBusy.value)
@@ -1040,6 +1112,7 @@ function closeModal() {
   saveAsNewError.value = ''
   savedMessage.value = ''
   actionError.value = ''
+  syncFailure.value = null
   cleanSnapshot.value = ''
 }
 
@@ -1065,6 +1138,7 @@ function openCreate() {
   saveAsNewError.value = ''
   savedMessage.value = ''
   actionError.value = ''
+  syncFailure.value = null
 
   draft.name = ''
   draft.description = ''
@@ -1093,6 +1167,7 @@ function openEdit(p: Plan) {
   saveAsNewError.value = ''
   savedMessage.value = ''
   actionError.value = ''
+  syncFailure.value = null
 
   const mode = detectPlanBindingMode(p)
   const normalizedBindings = (p.inbound_bindings || []).map((item) => normalizeBinding(item))
@@ -1221,6 +1296,10 @@ async function requestPlanPreviewNow() {
     previewState.data = validated.data
     previewState.matchedSignature = requestSignature
     previewState.error = ''
+    if (syncFailure.value?.isCheckpointAnomaly) {
+      syncFailure.value = null
+      actionError.value = ''
+    }
   } catch (err: any) {
     if (
       unmounted ||
@@ -1254,6 +1333,11 @@ function onFormSubmit() {
   void onSave()
 }
 
+function onRetryPlanSync() {
+  if (!syncFailure.value?.canDirectRetry) return
+  void onSave()
+}
+
 // --- Save / Save & Sync ---
 async function onSave() {
   if (saveAsNewOpen.value) return
@@ -1265,6 +1349,13 @@ async function onSave() {
 
   savedMessage.value = ''
   actionError.value = ''
+
+  if (syncFailure.value?.isCheckpointAnomaly) {
+    const msg = '检测到同步检查点或数据库异常，禁止直接重试；请先排查数据库并核对成员状态，再点击「重新计算」影响预览'
+    actionError.value = msg
+    showToast(msg, 'error')
+    return
+  }
 
   const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
   if (!check.valid || check.rateValue === undefined) {
@@ -1317,18 +1408,23 @@ async function onSave() {
 
     if (editingId.value) {
       const targetId = editingId.value
-      const res = await apiPut<{ plan?: Plan }>(`/api/admin/plans/${targetId}`, payload)
+      const res = await apiPut<{ plan?: Plan; sync?: PlanSyncSummary }>(`/api/admin/plans/${targetId}`, payload)
       if (unmounted) return
+      syncFailure.value = null
       originalEditingName.value = res?.plan?.name || draft.name.trim()
       if (draft.binding_mode === 'nodes') {
         originalLegacyBindings.value = []
         legacyUnmatchedIds.value = []
       }
       cleanSnapshot.value = submittedMainSnapshot
+      const syncedUsers = res?.sync?.synced_users ?? 0
+      const affectedUsers = res?.sync?.affected_users ?? 0
+      const syncDetail =
+        affectedUsers > 0 ? `（已同步 ${syncedUsers}/${affectedUsers} 名绑定成员）` : ''
       if (serializePlanMainDraft() === submittedMainSnapshot && !hasUnappliedSaveAsNewInput.value) {
-        savedMessage.value = `套餐 #${targetId} 已保存并同步，可继续编辑或点击右上角 × 关闭`
+        savedMessage.value = `套餐 #${targetId} 已保存并同步${syncDetail}，可继续编辑或点击右上角 × 关闭`
       }
-      showToast('套餐已保存并同步')
+      showToast(affectedUsers > 0 ? `套餐已保存并同步 ${syncedUsers}/${affectedUsers} 名成员` : '套餐已保存并同步')
       invalidatePlanPreview(false)
       await loadAll(true)
       if (!unmounted && showModal.value && editingId.value === targetId && !saveAsNewOpen.value) {
@@ -1337,6 +1433,7 @@ async function onSave() {
     } else {
       const res = await apiPost<{ plan?: Plan }>('/api/admin/plans', payload)
       if (unmounted) return
+      syncFailure.value = null
       if (isReliableEntityId(res?.plan?.id)) {
         editingId.value = res.plan.id
         originalEditingName.value = res.plan.name || draft.name.trim()
@@ -1360,19 +1457,28 @@ async function onSave() {
       }
     }
   } catch (err: any) {
-    const msg = err?.message || '保存套餐失败'
+    const failureState = extractPlanSyncFailureState(err)
+    syncFailure.value = failureState
+    const msg = failureState?.message || err?.message || '保存套餐失败'
     actionError.value = msg
-    showToast(msg, 'error')
+    if (failureState?.isCheckpointAnomaly) {
+      // Lock blind re-submit until the admin verifies DB & explicitly recomputes impact preview
+      previewState.matchedSignature = ''
+    }
+    if (!failureState) {
+      showToast(msg, 'error')
+    }
   } finally {
     saving.value = false
   }
 }
 
-// --- Save As New Plan (mutually exclusive mode; POST /api/admin/plans only, never PUT) ---
+// --- Save As New Plan (mutually exclusive mode; creates new plan only, never updates original) ---
 function openSaveAsNewPanel() {
   if (isBusy.value || createdWithoutId.value) return
   actionError.value = ''
   saveAsNewError.value = ''
+  syncFailure.value = null
   // Cancel any in-flight original-plan preview when entering Save-As-New mode
   invalidatePlanPreview(false)
   const base = (draft.name || originalEditingName.value || '套餐').trim()

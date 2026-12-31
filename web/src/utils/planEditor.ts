@@ -5,6 +5,8 @@ import type {
   Plan,
   PlanInboundBinding,
   PlanPreviewResponse,
+  PlanSyncSummary,
+  PlanSyncUserFailure,
 } from '../types'
 import { serializeBaseline } from './panelCloseGuard.ts'
 
@@ -535,4 +537,61 @@ export function evaluateOriginalPlanSaveGate(
     }
   }
   return { allowed: true, reason: '', needsPreviewRefresh: false }
+}
+
+export interface PlanSyncFailureView {
+  status: 'partial_failure' | 'failed'
+  message: string
+  canDirectRetry: boolean
+  isCheckpointAnomaly: boolean
+  checkpointError: string
+  affectedUsers: number
+  syncedUsers: number
+  failedUsers: number
+  pendingUsers: number
+  failures: PlanSyncUserFailure[]
+}
+
+export function extractPlanSyncFailureState(err: unknown): PlanSyncFailureView | null {
+  if (!err || typeof err !== 'object') return null
+  const errObj = err as { status?: unknown; message?: unknown; data?: { error?: unknown; sync?: unknown } }
+  const rawSync = errObj.data?.sync
+  if (!rawSync || typeof rawSync !== 'object' || Array.isArray(rawSync)) {
+    return null
+  }
+  const sync = rawSync as Partial<PlanSyncSummary>
+  const statusCode = typeof errObj.status === 'number' ? errObj.status : 0
+  const checkpointError = typeof sync.checkpoint_error === 'string' ? sync.checkpoint_error.trim() : ''
+  const canDirectRetry = sync.retryable === true && !checkpointError
+  const isCheckpointAnomaly = !canDirectRetry && (Boolean(checkpointError) || statusCode === 500 || sync.retryable === false)
+  const rawMessage =
+    (typeof errObj.data?.error === 'string' && errObj.data.error.trim()) ||
+    (typeof errObj.message === 'string' && errObj.message.trim()) ||
+    '保存套餐并同步成员失败'
+
+  const toNonNegInt = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0
+
+  const failures: PlanSyncUserFailure[] = Array.isArray(sync.failures)
+    ? sync.failures
+        .filter((f): f is PlanSyncUserFailure => Boolean(f && typeof f === 'object'))
+        .map((f) => ({
+          user_id: toNonNegInt((f as any).user_id),
+          username: typeof (f as any).username === 'string' ? (f as any).username : '',
+          error: typeof (f as any).error === 'string' ? (f as any).error : '',
+        }))
+    : []
+
+  return {
+    status: sync.status === 'partial_failure' ? 'partial_failure' : 'failed',
+    message: rawMessage,
+    canDirectRetry,
+    isCheckpointAnomaly,
+    checkpointError,
+    affectedUsers: toNonNegInt(sync.affected_users),
+    syncedUsers: toNonNegInt(sync.synced_users),
+    failedUsers: toNonNegInt(sync.failed_users),
+    pendingUsers: toNonNegInt(sync.pending_users),
+    failures,
+  }
 }

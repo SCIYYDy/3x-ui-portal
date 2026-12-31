@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
+	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
 // PlanEditPreview is the read-only response for POST /api/admin/plans/{id}/preview.
@@ -348,7 +350,7 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 
 	targetPlan, err := s.resolvePlanFromRequest(ctx, req, &existing)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writePlanBuildError(w, err)
 		return
 	}
 	targetPlan.ID = id
@@ -522,7 +524,97 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	if preview.AddedInboundIDs == nil {
+		preview.AddedInboundIDs = []int{}
+	}
+	if preview.RemovedInboundIDs == nil {
+		preview.RemovedInboundIDs = []int{}
+	}
+	if preview.Warnings == nil {
+		preview.Warnings = []string{}
+	}
+
 	writeJSON(w, http.StatusOK, preview)
+}
+
+func (s *Server) buildCatalogCommitGuard(
+	ctx context.Context,
+	nodeIDs []int,
+	expectedCatVer, expectedPoolVer int64,
+	snap *syncer.PlanSyncSnapshot,
+) *store.PlanCatalogCommitGuard {
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	var inbounds []xui.Inbound
+	if curCat, cErr := s.store.GetNodeCatalog(ctx); cErr == nil {
+		if curPool, pErr := s.store.GetCFPool(ctx); pErr == nil {
+			if curCat.Version != expectedCatVer || curPool.Version != expectedPoolVer {
+				fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				fetched, known, _, fErr := s.fetchXUIInboundsForCatalog(fetchCtx)
+				cancel()
+				if fErr == nil && known {
+					inbounds = fetched
+				}
+			}
+		}
+	}
+	if len(inbounds) == 0 && snap != nil && snap.XUIConfigured && len(snap.InboundMap) > 0 {
+		inbounds = make([]xui.Inbound, 0, len(snap.InboundMap))
+		for _, in := range snap.InboundMap {
+			inbounds = append(inbounds, in)
+		}
+	}
+	if len(inbounds) == 0 && s.prober != nil {
+		if cached, ok := s.prober.CachedInbounds(); ok && len(cached) > 0 {
+			inbounds = cached
+		}
+	}
+	inMap := make(map[int]struct{}, len(inbounds))
+	for _, in := range inbounds {
+		inMap[in.ID] = struct{}{}
+	}
+	return &store.PlanCatalogCommitGuard{
+		ExpectedCatalogVersion: expectedCatVer,
+		ExpectedPoolVersion:    expectedPoolVer,
+		Reexpand: func(ids []int, cat model.NodeCatalog, pool model.CFPool) ([]model.PlanInboundBinding, bool, error) {
+			if len(inbounds) == 0 {
+				return nil, false, nil
+			}
+			for _, nid := range ids {
+				if _, ok := inMap[nid]; !ok {
+					return nil, false, nil
+				}
+			}
+			expanded, err := nodecatalog.ExpandPlanNodes(ids, cat, pool, inbounds, false)
+			if err != nil {
+				return nil, false, err
+			}
+			return expanded, true, nil
+		},
+	}
+}
+
+func (s *Server) commitPlanSyncFinalGuarded(
+	ctx context.Context,
+	targetPlan model.Plan,
+	expectedCatVer, expectedPoolVer int64,
+	snap *syncer.PlanSyncSnapshot,
+) (model.Plan, error) {
+	guard := s.buildCatalogCommitGuard(ctx, targetPlan.NodeIDs, expectedCatVer, expectedPoolVer, snap)
+	updatedPlan, needsRecovery, err := s.store.CommitPlanSyncFinalWithCatalogGuard(ctx, targetPlan, guard)
+	if err != nil {
+		return model.Plan{}, err
+	}
+	if needsRecovery && s.nodeCatalog != nil {
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.nodeCatalog.RefreshReferencingPlans(recCtx, nil)
+		cancel()
+		if fresh, gErr := s.store.GetPlan(ctx, updatedPlan.ID); gErr == nil {
+			updatedPlan = fresh
+		}
+	}
+	return updatedPlan, nil
 }
 
 func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Request) {
@@ -552,9 +644,12 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	preCat, _ := s.store.GetNodeCatalog(ctx)
+	prePool, _ := s.store.GetCFPool(ctx)
+
 	targetPlan, err := s.resolvePlanFromRequest(ctx, req, &existing)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writePlanBuildError(w, err)
 		return
 	}
 	targetPlan.ID = id
@@ -592,9 +687,9 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 	}
 	topDiff := syncer.DiffPlanInbounds(basePlan.InboundBindings, targetPlan.InboundBindings)
 
-	// Fast path: no bound users -> atomically update the plan and clear any stale sync checkpoint.
+	// Fast path: no bound users -> atomically update the plan (including node_ids_json) and clear any stale sync checkpoint.
 	if len(users) == 0 {
-		updatedPlan, err := s.store.CommitPlanSyncFinal(ctx, targetPlan)
+		updatedPlan, err := s.commitPlanSyncFinalGuarded(ctx, targetPlan, preCat.Version, prePool.Version, nil)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "套餐不存在")
 			return
@@ -623,6 +718,7 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 			})
 			return
 		}
+		s.triggerProbeAsync()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"plan": updatedPlan,
 			"sync": PlanSyncSummary{
@@ -1190,10 +1286,11 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// All bound users succeeded -> atomically publish updated plan and delete sync checkpoint
-	// using a detached durable context so a late client disconnect never leaves an unfinalized plan.
+	// All bound users succeeded -> atomically publish updated plan (including node_ids_json) and delete sync checkpoint
+	// using a detached durable context so a late client disconnect never leaves an unfinalized plan,
+	// while reconciling against any concurrent CF pool or node catalog update.
 	dctx, dcancel := durableDBContext(ctx)
-	updatedPlan, err := s.store.CommitPlanSyncFinal(dctx, targetPlan)
+	updatedPlan, err := s.commitPlanSyncFinalGuarded(dctx, targetPlan, preCat.Version, prePool.Version, snap)
 	dcancel()
 	if err != nil {
 		s.logger.Error("atomic final plan publish and checkpoint cleanup failed", "plan_id", id, "error", err)
@@ -1231,6 +1328,7 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	s.triggerProbeAsync()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"plan": updatedPlan,
 		"sync": PlanSyncSummary{
