@@ -44,6 +44,19 @@
             <span v-if="!overview.xui.connected && overview.xui.error" class="status-bar-meta" style="color: var(--danger);">
               {{ overview.xui.error }}
             </span>
+            <button
+              v-if="probeSummary.offline > 0 || probeSummary.degraded > 0"
+              type="button"
+              class="badge overview-probe-alert"
+              :class="probeSummary.offline > 0 ? 'badge-danger' : 'badge-warning'"
+              data-testid="overview-probe-alert"
+              title="点击前往节点探测查看异常详情"
+              @click="onSelectTab('probe')"
+            >
+              <template v-if="probeSummary.offline > 0">节点离线 {{ probeSummary.offline }}</template>
+              <template v-if="probeSummary.offline > 0 && probeSummary.degraded > 0"> · </template>
+              <template v-if="probeSummary.degraded > 0">高延迟 {{ probeSummary.degraded }}</template>
+            </button>
           </div>
 
           <div class="status-bar-actions">
@@ -90,9 +103,9 @@
           </div>
         </div>
 
-        <!-- 4 列等宽关键指标卡片（对齐 3X-UI 系统状态 4 卡） -->
-        <div class="grid-4" style="margin-bottom: 12px;">
-          <div class="stat-card">
+        <!-- 4 列等宽关键指标卡片（对齐 3X-UI 系统状态 4 卡；窄屏优先 2×2 紧凑排布，极窄单列） -->
+        <div class="grid-4 overview-stat-grid" data-testid="overview-stat-grid">
+          <div class="stat-card overview-stat-card">
             <div class="stat-label">
               <span class="stat-label-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -104,11 +117,11 @@
               </span>
               团队成员总数
             </div>
-            <div class="stat-value">{{ overview.member_count }}</div>
+            <div class="stat-value overview-stat-value">{{ overview.member_count }}</div>
             <div class="stat-sub">活跃 {{ overview.active_count }} · 停用 {{ overview.disabled_count }}</div>
           </div>
 
-          <div class="stat-card">
+          <div class="stat-card overview-stat-card">
             <div class="stat-label">
               <span class="stat-label-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -119,11 +132,11 @@
               </span>
               异常状态成员
             </div>
-            <div class="stat-value">{{ overview.expired_count + overview.exceeded_count }}</div>
+            <div class="stat-value overview-stat-value">{{ overview.expired_count + overview.exceeded_count }}</div>
             <div class="stat-sub">到期 {{ overview.expired_count }} · 超流 {{ overview.exceeded_count }}</div>
           </div>
 
-          <div class="stat-card">
+          <div class="stat-card overview-stat-card">
             <div class="stat-label">
               <span class="stat-label-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -134,11 +147,11 @@
               </span>
               有效邀请码 / 套餐
             </div>
-            <div class="stat-value">{{ overview.active_invites }} / {{ overview.plan_count }}</div>
+            <div class="stat-value overview-stat-value">{{ overview.active_invites }} / {{ overview.plan_count }}</div>
             <div class="stat-sub">当前可用邀请码与无金额套餐</div>
           </div>
 
-          <div class="stat-card">
+          <div class="stat-card overview-stat-card">
             <div class="stat-label">
               <span class="stat-label-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -147,64 +160,9 @@
               </span>
               全员已用总流量
             </div>
-            <div class="stat-value">{{ formatBytes(overview.total_traffic_bytes) }}</div>
+            <div class="stat-value overview-stat-value">{{ formatBytes(overview.total_traffic_bytes) }}</div>
             <div class="stat-sub">多入站自动聚合统计</div>
           </div>
-        </div>
-
-        <!-- 紧凑功能直达摘要卡（零额外后台请求，点击直达对应独立分组） -->
-        <div class="grid-3 overview-entry-grid">
-          <button
-            type="button"
-            class="overview-entry-card"
-            data-testid="overview-jump-traffic"
-            @click="onSelectTab('traffic')"
-          >
-            <div class="overview-entry-head">
-              <span class="overview-entry-title">流量监控</span>
-              <span class="badge badge-info">三层溯源</span>
-            </div>
-            <div class="overview-entry-desc">
-              网卡对账环形图、逐小时/逐日趋势与非节点来源 IP 溯源。
-            </div>
-            <div class="overview-entry-foot">进入流量监控 ›</div>
-          </button>
-
-          <button
-            type="button"
-            class="overview-entry-card"
-            data-testid="overview-jump-ip-guard"
-            @click="onSelectTab('ip-guard')"
-          >
-            <div class="overview-entry-head">
-              <span class="overview-entry-title">IP 防护</span>
-              <span class="badge badge-purple">本机专表</span>
-            </div>
-            <div class="overview-entry-desc">
-              被拒关闭 TCP 端口异常记录、自动封禁开关、手动封禁与解封历史。
-            </div>
-            <div class="overview-entry-foot">进入 IP 防护 ›</div>
-          </button>
-
-          <button
-            type="button"
-            class="overview-entry-card"
-            data-testid="overview-jump-probe"
-            @click="onSelectTab('probe')"
-          >
-            <div class="overview-entry-head">
-              <span class="overview-entry-title">节点探测</span>
-              <span v-if="probeSummary.offline > 0" class="badge badge-danger">离线 {{ probeSummary.offline }}</span>
-              <span v-else-if="probeSummary.degraded > 0" class="badge badge-warning">高延迟 {{ probeSummary.degraded }}</span>
-              <span v-else class="badge badge-success">在线 {{ probeSummary.online }}</span>
-            </div>
-            <div class="overview-entry-desc">
-              共 {{ probeData.nodes.length }} 个探测入口
-              <template v-if="probeData.last_probed_at"> · 上次探活 {{ formatTimeShort(probeData.last_probed_at) }}</template>
-              <template v-else> · 每 {{ probeData.interval_seconds || 120 }} 秒自动探测</template>
-            </div>
-            <div class="overview-entry-foot">查看节点探测 ›</div>
-          </button>
         </div>
       </template>
     </div>
@@ -486,60 +444,63 @@ onBeforeUnmount(() => {
   word-break: break-all;
 }
 
-.overview-entry-grid {
+.overview-probe-alert {
+  border: none;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.overview-probe-alert:hover {
+  opacity: 0.85;
+}
+
+.overview-stat-grid {
   margin-bottom: 12px;
 }
 
-.overview-entry-card {
-  text-align: left;
-  font-family: inherit;
-  background: var(--bg-card);
-  border: var(--card-border);
-  border-radius: var(--radius);
-  padding: 14px 16px;
-  box-shadow: var(--shadow);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 8px;
+.overview-stat-card {
   min-width: 0;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.overview-entry-card:hover {
-  border-color: var(--accent);
-  box-shadow: 0 2px 8px rgba(22, 119, 255, 0.08);
-}
-
-.overview-entry-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.overview-entry-title {
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.overview-entry-desc {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.5;
-}
-
-.overview-entry-foot {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--accent);
+.overview-stat-value {
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 640px) {
   .overview-tabs-card {
     padding: 4px 10px 0;
+  }
+
+  /* 窄屏（含 390px 手机）优先保持 2×2 紧凑排布，避免 4 张指标卡拉长首屏 */
+  .overview-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .overview-stat-card {
+    padding: 12px 13px;
+  }
+
+  .overview-stat-card .stat-label {
+    font-size: 12px;
+    margin-bottom: 6px;
+  }
+
+  .overview-stat-value {
+    font-size: 21px;
+  }
+
+  .overview-stat-card .stat-sub {
+    margin-top: 6px;
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+}
+
+/* 极窄屏（< 360px）自动回退单列，确保可读且数值无截断 */
+@media (max-width: 359px) {
+  .overview-stat-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>
