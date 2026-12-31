@@ -155,6 +155,12 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 	for _, p := range plans {
 		planMap[p.ID] = p
 	}
+	pendingSyncs, err := s.store.ListPlanSyncStates(ctx)
+	if err != nil {
+		report.Errors = append(report.Errors, fmt.Sprintf("list plan sync states: %v", err))
+		s.saveReport(report)
+		return report, err
+	}
 
 	users, err := s.store.ListUsers(ctx)
 	if err != nil {
@@ -168,6 +174,17 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 		plan, hasPlan := planMap[*u.PlanID]
 		if !hasPlan {
 			continue
+		}
+		pending := pendingSyncs[plan.ID]
+		if pending != nil {
+			var pdErr error
+			u, plan, _, pdErr = s.ReconcilePendingDeleteForUser(ctx, u, plan, pending, inboundMap)
+			if pdErr != nil {
+				report.Errors = append(report.Errors, fmt.Sprintf("reconcile pending delete %s: %v", u.Username, pdErr))
+				continue
+			}
+		} else {
+			plan = EffectivePlanForUser(u, plan, nil)
 		}
 		report.SyncedUsers++
 

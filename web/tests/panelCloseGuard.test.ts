@@ -252,19 +252,21 @@ test('Portal-wide review guard audit: in-flight locks, no port guessing, unappli
   assert.ok(panelModal.includes('computeFocusTrapTarget'), 'PanelModal must trap Tab focus inside active layer')
   assert.ok(panelModal.includes('focusin'), 'PanelModal must contain focusin inside active layer')
 
-  // Inbounds must never guess newly created record by port
+  // Inbounds must never guess newly created record by port and must guard node config & pool edits
   const inbounds = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminInboundsTab.vue'), 'utf8')
   assert.equal(inbounds.includes('item.port === payload.port'), false, 'AdminInboundsTab must not guess created inbound by port')
   assert.ok(inbounds.includes('isReliableEntityId('), 'AdminInboundsTab must validate reliable create ID')
   assert.ok(inbounds.includes('if (saving.value) return'), 'AdminInboundsTab must enforce in-flight submit mutex')
+  assert.ok(inbounds.includes('if (nodeConfigModal.saving || !nodeConfigModal.inbound) return'), 'AdminInboundsTab node config must enforce in-flight mutex')
+  assert.ok(inbounds.includes('hasUnappliedPoolBatchInput'), 'AdminInboundsTab must track unapplied CF pool batch input as dirty')
   assert.ok(inbounds.includes('<fieldset :disabled='), 'AdminInboundsTab must lock form controls during submit')
 
-  // Plans must keep unapplied batch hosts text independent of main save clean baseline
+  // Plans must keep unapplied save-as-new input independent of main save clean baseline and guard create/save mutexes
   const plans = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminPlansTab.vue'), 'utf8')
-  assert.ok(plans.includes('hasUnappliedBatchInput'), 'AdminPlansTab must track unapplied batch input separately')
+  assert.ok(plans.includes('hasUnappliedSaveAsNewInput'), 'AdminPlansTab must track unapplied save-as-new input separately')
   assert.ok(plans.includes('isReliableEntityId('), 'AdminPlansTab must validate reliable create ID')
   assert.ok(plans.includes('createdWithoutId'), 'AdminPlansTab must guard against create success without ID')
-  assert.ok(plans.includes('if (saving.value) return'), 'AdminPlansTab must enforce in-flight submit mutex')
+  assert.ok(plans.includes('if (saving.value || saveAsNewBusy.value) return'), 'AdminPlansTab must enforce in-flight submit mutex across Save & Save-As-New')
   assert.ok(plans.includes('<fieldset :disabled='), 'AdminPlansTab must lock form controls during submit')
 
   // Tutorials, Downloads, Users, Invites all enforce in-flight lock + mutex + no-ID guard where applicable

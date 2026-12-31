@@ -133,9 +133,10 @@ test('Mutation invalidation clears dependent resources while preserving unrelate
   await seed('/api/admin/tutorials', 'tutorials-v1')
   await seed('/api/downloads', 'downloads-v1')
 
-  // Mutating a plan invalidates plans/users/invites/overview/dashboard, NOT tutorials or downloads
+  // Mutating a plan invalidates plans/node-catalog/users/invites/overview/dashboard, NOT tutorials or downloads
   const invalidated = invalidateForMutation('/api/admin/plans/3')
   assert.ok(invalidated.includes('/api/admin/plans'))
+  assert.ok(invalidated.includes('/api/admin/node-catalog'))
   assert.ok(invalidated.includes('/api/admin/users'))
   assert.ok(invalidated.includes('/api/admin/invites'))
   assert.ok(invalidated.includes('/api/admin/overview'))
@@ -147,6 +148,32 @@ test('Mutation invalidation clears dependent resources while preserving unrelate
   assert.equal(peekApiCache('/api/member/dashboard'), undefined)
   assert.equal(peekApiCache('/api/admin/tutorials'), 'tutorials-v1')
   assert.equal(peekApiCache('/api/downloads'), 'downloads-v1')
+
+  // Dry-run plan preview POST must NOT invalidate any caches
+  await seed('/api/admin/plans', 'plans-v2')
+  await seed('/api/admin/node-catalog', 'catalog-v1')
+  const previewInv = invalidateForMutation('/api/admin/plans/3/preview')
+  assert.deepEqual(previewInv, [])
+  assert.equal(peekApiCache('/api/admin/plans'), 'plans-v2')
+  assert.equal(peekApiCache('/api/admin/node-catalog'), 'catalog-v1')
+
+  // Mutating node-catalog or cf-pool invalidates node-catalog, plans, overview, dashboard
+  await seed('/api/admin/overview', 'overview-v2')
+  await seed('/api/member/dashboard', 'dash-v1b')
+  const cfPoolInv = invalidateForMutation('/api/admin/cf-pool/refresh')
+  assert.ok(cfPoolInv.includes('/api/admin/node-catalog'))
+  assert.ok(cfPoolInv.includes('/api/admin/plans'))
+  assert.equal(peekApiCache('/api/admin/node-catalog'), undefined)
+  assert.equal(peekApiCache('/api/admin/plans'), undefined)
+  assert.equal(peekApiCache('/api/admin/overview'), undefined)
+  assert.equal(peekApiCache('/api/member/dashboard'), undefined)
+  assert.equal(peekApiCache('/api/admin/tutorials'), 'tutorials-v1')
+
+  // Mutating xui inbounds also invalidates node-catalog
+  await seed('/api/admin/node-catalog', 'catalog-v2')
+  const inbInv = invalidateForMutation('/api/admin/xui/inbounds/4/enable')
+  assert.ok(inbInv.includes('/api/admin/node-catalog'))
+  assert.equal(peekApiCache('/api/admin/node-catalog'), undefined)
 
   // Mutating downloads invalidates both /api/admin/downloads and /api/downloads
   await seed('/api/admin/downloads', 'adm-dl-v1')

@@ -80,7 +80,7 @@ export async function apiGet<T>(url: string, options?: ApiRequestOptions): Promi
   return handleResponse<T>(res, url)
 }
 
-export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
+export async function apiPost<T>(url: string, body?: unknown, options?: ApiRequestOptions): Promise<T> {
   const res = await fetch(url, {
     method: 'POST',
     credentials: 'include',
@@ -89,6 +89,7 @@ export async function apiPost<T>(url: string, body?: unknown): Promise<T> {
       Accept: 'application/json',
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: options?.signal,
   })
   const data = await handleResponse<T>(res, url)
   invalidateForMutation(url)

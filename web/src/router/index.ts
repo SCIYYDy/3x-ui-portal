@@ -77,7 +77,7 @@ const router = createRouter({
           component: AdminInboundsTab,
           meta: {
             title: '入站管理',
-            subtitle: '管理 3x-ui 入站配置、一键启停、流量统计与传输安全参数',
+            subtitle: '管理 3x-ui 入站配置、Portal 节点对接与共享 CF 地址池',
           },
         },
         {
@@ -95,7 +95,7 @@ const router = createRouter({
           component: AdminPlansTab,
           meta: {
             title: '套餐管理',
-            subtitle: '配置流量配额、有效期、设备上限与入站入口覆盖',
+            subtitle: '配置流量配额、倍率、重置周期、可用节点与同步影响预览',
           },
         },
         {

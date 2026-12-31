@@ -206,6 +206,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	clientUUID := uuid.NewString()
 
+	s.syncer.Lock()
 	user, plan, inviteID, err := s.store.RegisterMemberWithInvite(r.Context(), store.RegisterMemberParams{
 		InviteCode:   req.InviteCode,
 		Username:     req.Username,
@@ -216,6 +217,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Now:          s.nowFunc(),
 	})
 	if err != nil {
+		s.syncer.Unlock()
 		switch {
 		case errors.Is(err, store.ErrInviteInvalid):
 			writeError(w, http.StatusBadRequest, "邀请码不存在")
@@ -236,10 +238,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// Provision client in 3x-ui; rollback DB & invite count on failure so no dirty state leaks.
 	if err := s.syncer.ProvisionUser(r.Context(), user, plan); err != nil {
 		_ = s.store.RollbackMemberRegistration(r.Context(), user.ID, inviteID)
+		s.syncer.Unlock()
 		s.logger.Error("3x-ui provisioning failed during registration", "username", user.Username, "error", err)
 		writeError(w, http.StatusBadGateway, "节点自动开户失败，请稍后重试或联系管理员检查 3x-ui 连接")
 		return
 	}
+	s.syncer.Unlock()
 
 	jwtToken, err := s.auth.Sign(user.ID, user.Username, user.Role)
 	if err != nil {

@@ -152,11 +152,26 @@ export function invalidateApiCache(prefixes: string[]) {
 
 const MUTATION_INVALIDATION_RULES: Array<{ match: (path: string) => boolean; prefixes: string[] }> = [
   {
-    match: (p) => matchesPrefix(p, '/api/admin/plans'),
+    match: (p) => matchesPrefix(p, '/api/admin/plans') && !/^\/api\/admin\/plans\/\d+\/preview\/?$/.test(p),
     prefixes: [
       '/api/admin/plans',
+      '/api/admin/node-catalog',
       '/api/admin/users',
       '/api/admin/invites',
+      '/api/admin/overview',
+      '/api/admin/nodes/status',
+      '/api/member/dashboard',
+      '/api/member/nodes/status',
+      '/api/dashboard',
+    ],
+  },
+  {
+    match: (p) =>
+      matchesPrefix(p, '/api/admin/node-catalog') || matchesPrefix(p, '/api/admin/cf-pool'),
+    prefixes: [
+      '/api/admin/node-catalog',
+      '/api/admin/cf-pool',
+      '/api/admin/plans',
       '/api/admin/overview',
       '/api/admin/nodes/status',
       '/api/member/dashboard',
@@ -193,6 +208,7 @@ const MUTATION_INVALIDATION_RULES: Array<{ match: (path: string) => boolean; pre
     prefixes: [
       '/api/admin/xui/inbounds',
       '/api/admin/inbounds',
+      '/api/admin/node-catalog',
       '/api/admin/plans',
       '/api/admin/overview',
       '/api/admin/nodes/status',
