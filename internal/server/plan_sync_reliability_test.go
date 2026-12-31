@@ -40,9 +40,10 @@ type hookMockXUI struct {
 	failUpdEmail map[string]bool
 	failDelEmail map[string]bool
 
-	onBeforeAdd    func(email string)
+	onBeforeAdd    func(ctx context.Context, email string)
 	onBeforeUpdate func(email string)
-	onBeforeDelete func(email string)
+	onBeforeDelete func(ctx context.Context, email string)
+	onAfterDelete  func(ctx context.Context, email string)
 	onBeforeList   func(call int)
 	onAfterList    func(call int)
 }
@@ -122,6 +123,7 @@ func (m *hookMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			InboundIds []int          `json:"inboundIds"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = io.Copy(io.Discard, r.Body)
 		cl := body.Client
 		inID := 0
 		if len(body.InboundIds) > 0 {
@@ -139,7 +141,10 @@ func (m *hookMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		cb := m.onBeforeAdd
 		m.mu.Unlock()
 		if cb != nil {
-			cb(email)
+			cb(r.Context(), email)
+			if r.Context().Err() != nil {
+				return
+			}
 		}
 
 		m.mu.Lock()
@@ -208,12 +213,17 @@ func (m *hookMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"success":true}`))
 
 	case strings.HasPrefix(p, "/panel/api/clients/del/") && r.Method == http.MethodPost:
+		_, _ = io.Copy(io.Discard, r.Body)
 		email := strings.TrimPrefix(p, "/panel/api/clients/del/")
 		m.mu.Lock()
 		cb := m.onBeforeDelete
+		afterCb := m.onAfterDelete
 		m.mu.Unlock()
 		if cb != nil {
-			cb(email)
+			cb(r.Context(), email)
+			if r.Context().Err() != nil {
+				return
+			}
 		}
 
 		m.mu.Lock()
@@ -227,6 +237,12 @@ func (m *hookMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		delete(m.clients, email)
 		m.deleteCalls = append(m.deleteCalls, email)
 		m.mu.Unlock()
+		if afterCb != nil {
+			afterCb(r.Context(), email)
+			if r.Context().Err() != nil {
+				return
+			}
+		}
 		if !existed {
 			_, _ = w.Write([]byte(`{"success":false,"msg":"client not found"}`))
 			return
@@ -492,7 +508,7 @@ func TestPlanSync_CancelAndCrashMidSyncDurabilityReopenAndRetry(t *testing.T) {
 	var observedMidCrashRowCount int
 	var observedMidCrashSyncedJSON string
 	env.mockXUI.mu.Lock()
-	env.mockXUI.onBeforeAdd = func(email string) {
+	env.mockXUI.onBeforeAdd = func(xuiReqCtx context.Context, email string) {
 		if email == "cancel_u2-in3" {
 			// At this exact moment, u1 has ALREADY completed 3x-ui + atomic DB commit!
 			// Inspect disk directly (simulating a hard process crash / restart right here).
@@ -502,8 +518,10 @@ func TestPlanSync_CancelAndCrashMidSyncDurabilityReopenAndRetry(t *testing.T) {
 				_ = rawDB.QueryRow(`SELECT synced_user_ids_json FROM plan_sync_state WHERE plan_id = ?`, plan.ID).Scan(&observedMidCrashSyncedJSON)
 				_ = rawDB.Close()
 			}
-			// Cancel the HTTP request context mid-flight on member 2!
+			// Cancel the HTTP request context mid-flight on member 2 and wait deterministically
+			// for the server to observe the client abort so ServeHTTP never races a 200 OK reply.
 			cancelReq()
+			<-xuiReqCtx.Done()
 		}
 	}
 	env.mockXUI.mu.Unlock()
@@ -718,7 +736,7 @@ func TestPlanSync_CheckpointReadWriteDeleteErrorsVisibleAndRecoverable(t *testin
 	// First let u1 succeed & u2 fail normally, then test UPDATE failure during CommitPlanSyncUserCompletion!
 	env.mockXUI.mu.Lock()
 	env.mockXUI.failAddEmail["cp_u2-in3"] = true
-	env.mockXUI.onBeforeAdd = func(email string) {
+	env.mockXUI.onBeforeAdd = func(_ context.Context, email string) {
 		if email == "cp_u2-in3" {
 			// u1 is already committed; now break UPDATE on plan_sync_state before u2's checkpoint write!
 			env.execRawSQL(`CREATE TRIGGER block_cp_update BEFORE UPDATE ON plan_sync_state BEGIN SELECT RAISE(ABORT, 'injected checkpoint update failure'); END;`)
@@ -1002,13 +1020,17 @@ func TestPlanSync_SingleMemberMultiInboundMidAddAndMidDeleteRollbackAndRetry(t *
 		t.Fatalf("post-rollback billing wrong: used=%d (want 23MB)", uPostRb.TrafficUsedBytes)
 	}
 
-	// 3d. Mid-DELETE failure (via request cancel right before in3 delete) followed by DB reopen and RETRY of targetPayload!
+	// 3d. Mid-DELETE failure (via request cancel after 3x-ui deleted in3, before 200 OK reply)
+	// followed by DB reopen and RETRY of targetPayload!
+	// Waiting deterministically on <-xuiReqCtx.Done() ensures ServeHTTP never races a 200 OK reply
+	// against context cancellation while exercising ReconcilePendingDeleteForUser on an already-deleted inbound.
 	reqCtx3, cancelReq3 := context.WithCancel(context.Background())
 	defer cancelReq3()
 	env.mockXUI.mu.Lock()
-	env.mockXUI.onBeforeDelete = func(email string) {
+	env.mockXUI.onAfterDelete = func(xuiReqCtx context.Context, email string) {
 		if email == "multi_alice-in3" {
 			cancelReq3()
+			<-xuiReqCtx.Done()
 		}
 	}
 	env.mockXUI.mu.Unlock()
@@ -1020,14 +1042,26 @@ func TestPlanSync_SingleMemberMultiInboundMidAddAndMidDeleteRollbackAndRetry(t *
 	rec3 := httptest.NewRecorder()
 	env.srv.ServeHTTP(rec3, req3)
 	env.mockXUI.mu.Lock()
-	env.mockXUI.onBeforeDelete = nil
+	env.mockXUI.onAfterDelete = nil
 	env.mockXUI.mu.Unlock()
 	if rec3.Code != http.StatusGatewayTimeout {
 		t.Fatalf("mid-delete cancel expected 504, got (%d): %s", rec3.Code, rec3.Body.String())
 	}
 
 	env.restartPortal()
+	cpMid3d, err := env.store.GetPlanSyncState(context.Background(), plan.ID)
+	if err != nil || cpMid3d == nil || cpMid3d.UserPendingDeletes[alice.ID].InboundID != 3 {
+		t.Fatalf("mid-delete cancel must persist pending delete for inbound 3 across restart: cp=%+v err=%v", cpMid3d, err)
+	}
+	planMid3d, err := env.store.GetPlan(context.Background(), plan.ID)
+	if err != nil || planMid3d.Name != "多入站单成员套餐" {
+		t.Fatalf("mid-delete cancel must not prematurely publish target plan: plan=%+v err=%v", planMid3d, err)
+	}
 	env.mockXUI.mu.Lock()
+	if _, stillHasIn3 := env.mockXUI.clients["multi_alice-in3"]; stillHasIn3 {
+		env.mockXUI.mu.Unlock()
+		t.Fatalf("expected 3x-ui to have deleted multi_alice-in3 before canceled reply")
+	}
 	env.mockXUI.clients["multi_alice-in1"].Down += 2 * MB // +2MB @ 1.0x -> 25MB
 	env.mockXUI.mu.Unlock()
 	env.mockXUI.resetCalls()
@@ -1036,13 +1070,33 @@ func TestPlanSync_SingleMemberMultiInboundMidAddAndMidDeleteRollbackAndRetry(t *
 		t.Fatalf("retry targetPayload after mid-delete cancel+reopen failed (%d): %s", resp.StatusCode, string(raw))
 	}
 	// in4 & in5 already existed from attempt 1 -> must use UpdateClient (0 duplicate AddClient calls!)
+	// in3 was already deleted in 3x-ui -> ReconcilePendingDeleteForUser resolves it without redundant DeleteClient!
 	env.mockXUI.mu.Lock()
-	if len(env.mockXUI.addCalls) != 0 {
+	if len(env.mockXUI.addCalls) != 0 || len(env.mockXUI.deleteCalls) != 0 {
+		addC := append([]string(nil), env.mockXUI.addCalls...)
+		delC := append([]string(nil), env.mockXUI.deleteCalls...)
 		env.mockXUI.mu.Unlock()
-		t.Fatalf("retry after mid-delete must not duplicate-create in4/in5, got addCalls=%v", env.mockXUI.addCalls)
+		t.Fatalf("retry after mid-delete cancel must not duplicate-create or re-delete, got addCalls=%v deleteCalls=%v", addC, delC)
 	}
+	_, fHas1 := env.mockXUI.clients["multi_alice-in1"]
+	_, fHas2 := env.mockXUI.clients["multi_alice-in2"]
+	_, fHas3 := env.mockXUI.clients["multi_alice-in3"]
+	_, fHas4 := env.mockXUI.clients["multi_alice-in4"]
+	_, fHas5 := env.mockXUI.clients["multi_alice-in5"]
 	env.mockXUI.clients["multi_alice-in4"].Down += 4 * MB // +4MB @ 2.0x -> +8MB -> 33MB
 	env.mockXUI.mu.Unlock()
+	if !fHas1 || fHas2 || fHas3 || !fHas4 || !fHas5 {
+		t.Fatalf("final 3x-ui inbounds after mid-delete retry wrong: [1:%v 2:%v 3:%v 4:%v 5:%v]", fHas1, fHas2, fHas3, fHas4, fHas5)
+	}
+	cpDone3d, err := env.store.GetPlanSyncState(context.Background(), plan.ID)
+	if err != nil || cpDone3d != nil {
+		t.Fatalf("checkpoint must be cleared after mid-delete retry convergence: cp=%+v err=%v", cpDone3d, err)
+	}
+	planDone3d, err := env.store.GetPlan(context.Background(), plan.ID)
+	if err != nil || planDone3d.Name != "多入站单成员套餐-新" || planDone3d.TrafficLimitGB != 80 ||
+		planDone3d.TrafficRate != 2.0 || planDone3d.DeviceLimit != 1 || len(planDone3d.InboundBindings) != 3 {
+		t.Fatalf("final plan state after mid-delete retry wrong: plan=%+v err=%v", planDone3d, err)
+	}
 	if _, err := env.syncer.SyncOnce(context.Background(), start.Add(3*time.Minute)); err != nil {
 		t.Fatalf("SyncOnce after mid-delete retry: %v", err)
 	}

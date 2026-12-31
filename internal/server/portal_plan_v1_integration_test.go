@@ -37,7 +37,7 @@ type portalV1MockXUI struct {
 	deleteCalls      map[int]map[string]int
 	failAddHook      func(inboundID int, email string) bool
 	failDeleteHook   func(inboundID int, email string) bool
-	beforeAddHook    func(inboundID int, email string)
+	beforeAddHook    func(ctx context.Context, inboundID int, email string)
 	beforeDeleteHook func(inboundID int, email string)
 }
 
@@ -197,6 +197,7 @@ func (m *portalV1MockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			InboundIDs []int          `json:"inboundIds"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = io.Copy(io.Discard, r.Body)
 		email, _ := body.Client["email"].(string)
 		inID := 0
 		if len(body.InboundIDs) > 0 {
@@ -207,7 +208,10 @@ func (m *portalV1MockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failAdd := m.failAddHook
 		m.mu.Unlock()
 		if beforeAdd != nil {
-			beforeAdd(inID, email)
+			beforeAdd(r.Context(), inID, email)
+			if r.Context().Err() != nil {
+				return
+			}
 		}
 		if failAdd != nil && failAdd(inID, email) {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -370,6 +374,7 @@ func (m *portalV1MockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Settings string `json:"settings"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = io.Copy(io.Discard, r.Body)
 		var parsed struct {
 			Clients []map[string]any `json:"clients"`
 		}
@@ -383,7 +388,10 @@ func (m *portalV1MockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failAdd := m.failAddHook
 		m.mu.Unlock()
 		if beforeAdd != nil {
-			beforeAdd(body.ID, email)
+			beforeAdd(r.Context(), body.ID, email)
+			if r.Context().Err() != nil {
+				return
+			}
 		}
 		if failAdd != nil && failAdd(body.ID, email) {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -1017,7 +1025,7 @@ func TestPortalPlanV1_ConcurrentPoolAndCatalogUpdatesSurviveSlowPut(t *testing.T
 	var gated atomic.Bool
 	gated.Store(true)
 	env.xuiMock.mu.Lock()
-	env.xuiMock.beforeAddHook = func(inboundID int, email string) {
+	env.xuiMock.beforeAddHook = func(_ context.Context, inboundID int, email string) {
 		if inboundID == 4 && gated.CompareAndSwap(true, false) {
 			addEntered <- struct{}{}
 			<-releaseAdd
@@ -1484,9 +1492,10 @@ func TestPortalPlanV1_MidSyncCancelReopenAndCorruptCheckpointProbeError(t *testi
 	defer cancelReq()
 	u2EmailIn4 := xui.ClientEmailForInbound(u2.XUIEmail, 4)
 	env.xuiMock.mu.Lock()
-	env.xuiMock.beforeAddHook = func(inboundID int, email string) {
+	env.xuiMock.beforeAddHook = func(xuiReqCtx context.Context, inboundID int, email string) {
 		if inboundID == 4 && email == u2EmailIn4 {
 			cancelReq()
+			<-xuiReqCtx.Done()
 		}
 	}
 	env.xuiMock.mu.Unlock()
