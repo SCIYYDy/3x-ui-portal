@@ -1,14 +1,17 @@
 <template>
-  <div>
+  <div class="plans-page" data-testid="admin-plans-page">
     <!-- 顶部紧凑统计摘要卡 -->
-    <div class="summary-strip cols-3">
+    <div class="summary-strip cols-3 plans-summary-strip">
       <div class="summary-item">
         <div class="summary-label">套餐总数</div>
         <div class="summary-value">{{ plans.length }}</div>
       </div>
       <div class="summary-item">
-        <div class="summary-label">累计绑定入口</div>
-        <div class="summary-value">{{ planStats.totalBindings }}</div>
+        <div class="summary-label">可用节点目录</div>
+        <div class="summary-value">
+          <span>{{ readyCatalogNodes.length }}</span>
+          <span class="summary-value-unit">条入站 · 共 {{ totalCatalogExpectedNodes }} 个入口</span>
+        </div>
       </div>
       <div class="summary-item">
         <div class="summary-label">启用自动重置</div>
@@ -20,7 +23,12 @@
     <div class="card">
       <div class="table-toolbar">
         <div class="table-toolbar-left">
-          <button class="btn btn-primary" @click="openCreate">+ 新建套餐</button>
+          <button type="button" class="btn btn-primary" data-testid="btn-create-plan" @click="openCreate">
+            + 新建套餐
+          </button>
+          <button type="button" class="btn" :disabled="refreshing" @click="loadAll(true)">
+            {{ refreshing ? '刷新中...' : '刷新' }}
+          </button>
           <div class="search-input-wrap">
             <span class="search-input-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -28,9 +36,17 @@
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
             </span>
-            <input v-model="keyword" class="input search-input" placeholder="搜索套餐名称..." />
+            <input v-model="keyword" class="input search-input" placeholder="搜索套餐名称或说明..." />
           </div>
         </div>
+        <div class="table-toolbar-right">
+          <router-link to="/admin/inbounds" class="btn btn-sm">管理入站 ↗</router-link>
+          <router-link to="/admin/inbounds?tab=pool" class="btn btn-sm">CF 地址池 ↗</router-link>
+        </div>
+      </div>
+
+      <div v-if="loadError" class="banner banner-danger" style="margin-bottom: 12px;">
+        {{ loadError }}
       </div>
 
       <div class="table-wrap">
@@ -38,19 +54,24 @@
           <thead>
             <tr>
               <th>名称</th>
-              <th>流量上限</th>
+              <th>流量额度</th>
               <th>流量倍率</th>
-              <th>有效天数</th>
-              <th>设备数</th>
-              <th>重置周期</th>
-              <th>绑定入口数</th>
+              <th>有效期</th>
+              <th>设备上限</th>
+              <th>流量重置</th>
+              <th>下发节点</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="p in filteredPlans" :key="p.id">
+            <tr v-for="p in filteredPlans" :key="p.id" :data-plan-row="p.id">
               <td>
-                <strong>{{ p.name }}</strong>
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                  <strong>{{ p.name }}</strong>
+                  <span v-if="isPlanLegacyUnmigrated(p)" class="badge badge-warning" title="保留原有自定义入口绑定，编辑配额不会丢失">
+                    历史配置
+                  </span>
+                </div>
                 <div v-if="p.description" class="form-hint" style="margin: 0;">{{ p.description }}</div>
               </td>
               <td>
@@ -69,12 +90,19 @@
                 <span class="badge badge-info">{{ resetCycleLabel(p.reset_cycle) }}</span>
               </td>
               <td>
-                <span class="badge badge-success">{{ p.inbound_bindings?.length || 0 }} 个</span>
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                  <span class="badge badge-success mono">{{ planDisplayNodeCount(p) }} 个节点</span>
+                  <span v-if="p.node_ids && p.node_ids.length > 0" class="form-hint" style="margin: 0;">
+                    {{ p.node_ids.length }} 条入站
+                  </span>
+                </div>
               </td>
               <td>
                 <div class="btn-group">
-                  <button class="btn btn-sm" @click="openEdit(p)">编辑</button>
-                  <button class="btn btn-soft-danger btn-sm" @click="onDelete(p)">删除</button>
+                  <button type="button" class="btn btn-sm" :data-testid="`btn-edit-plan-${p.id}`" @click="openEdit(p)">
+                    编辑
+                  </button>
+                  <button type="button" class="btn btn-soft-danger btn-sm" @click="onDelete(p)">删除</button>
                 </div>
               </td>
             </tr>
@@ -86,266 +114,492 @@
       </div>
     </div>
 
-    <!-- 新建/编辑套餐弹窗 -->
+    <!-- 新建 / 编辑套餐弹窗（仅右上角 × 关闭，保留未保存防丢与焦点锁定） -->
     <PanelModal
       :visible="showModal"
-      :title="editingId ? `编辑套餐 #${editingId}` : '新建无金额套餐'"
+      :title="editingId ? `编辑套餐 #${editingId}` : '新建套餐'"
       :dirty="isFormDirty"
-      :busy="saving"
+      :busy="isBusy"
       :saved-message="savedMessage"
       box-class="wide"
       test-id="admin-plan-form-modal"
       @close="closeModal"
     >
-      <form novalidate @submit.prevent="onSave">
-        <fieldset :disabled="saving || createdWithoutId" class="panel-form-fieldset">
-          <div class="grid-2">
+      <div v-if="actionError" class="banner banner-danger" style="margin-bottom: 12px;" data-testid="plan-action-error">
+        {{ actionError }}
+      </div>
+
+      <form novalidate @submit.prevent="onFormSubmit">
+        <fieldset :disabled="isBusy || createdWithoutId" class="panel-form-fieldset">
+          <!-- 常显核心配额表单：名称、流量额度、流量倍率、流量重置、有效期、设备上限 -->
+          <div class="grid-3 plan-core-fields">
             <div class="form-group">
-              <label class="form-label">套餐名称</label>
-              <input v-model="draft.name" class="input" required placeholder="例如：研发团队标准版" />
+              <label class="form-label" for="plan-field-name">套餐名称</label>
+              <input
+                id="plan-field-name"
+                v-model="draft.name"
+                class="input"
+                required
+                placeholder="例如：标准套餐"
+                data-testid="input-plan-name"
+              />
             </div>
+
             <div class="form-group">
-              <label class="form-label">重置周期</label>
-              <select v-model="draft.reset_cycle" class="select">
+              <label class="form-label" for="plan-field-limit">流量额度 GB（0 表示不限）</label>
+              <input
+                id="plan-field-limit"
+                v-model.number="draft.traffic_limit_gb"
+                type="number"
+                min="0"
+                step="0.5"
+                class="input mono"
+                data-testid="input-plan-traffic-limit"
+              />
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="plan-field-rate">流量倍率（1.0–20.0）</label>
+              <input
+                id="plan-field-rate"
+                v-model="trafficRateInput"
+                type="text"
+                inputmode="decimal"
+                placeholder="例如 1.0 或 1.5"
+                class="input mono"
+                :class="{ 'is-invalid': Boolean(trafficRateError) }"
+                data-testid="input-plan-traffic-rate"
+              />
+              <div v-if="trafficRateError" class="form-error">{{ trafficRateError }}</div>
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="plan-field-reset">流量重置</label>
+              <select id="plan-field-reset" v-model="draft.reset_cycle" class="select" data-testid="select-plan-reset-cycle">
                 <option value="monthly">每月 1 日自动重置</option>
                 <option value="every_30d">每 30 天自动重置</option>
                 <option value="none">不自动重置</option>
               </select>
             </div>
-          </div>
 
-          <div class="grid-4">
             <div class="form-group">
-              <label class="form-label">流量上限 GB（0 表示不限）</label>
-              <input v-model.number="draft.traffic_limit_gb" type="number" min="0" step="0.5" class="input" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">流量倍率（1.0–20.0）</label>
+              <label class="form-label" for="plan-field-days">有效期 天（0 表示长期）</label>
               <input
-                v-model="trafficRateInput"
-                type="text"
-                inputmode="decimal"
-                placeholder="例如 1.0 或 1.8"
+                id="plan-field-days"
+                v-model.number="draft.valid_days"
+                type="number"
+                min="0"
+                step="1"
                 class="input mono"
-                :class="{ 'is-invalid': Boolean(trafficRateError) }"
+                data-testid="input-plan-valid-days"
               />
-              <div v-if="trafficRateError" class="form-error">{{ trafficRateError }}</div>
             </div>
+
             <div class="form-group">
-              <label class="form-label">有效天数（0 表示长期）</label>
-              <input v-model.number="draft.valid_days" type="number" min="0" class="input" />
+              <label class="form-label" for="plan-field-devices">设备上限 台（0 表示不限）</label>
+              <input
+                id="plan-field-devices"
+                v-model.number="draft.device_limit"
+                type="number"
+                min="0"
+                step="1"
+                class="input mono"
+                data-testid="input-plan-device-limit"
+              />
             </div>
-            <div class="form-group">
-              <label class="form-label">最大设备数 limitIp（0 不限）</label>
-              <input v-model.number="draft.device_limit" type="number" min="0" class="input" />
-            </div>
-          </div>
-          <div class="form-hint" style="margin: -6px 0 12px;">
-            流量倍率支持 1.0–20.0，最多 1 位小数，增量生效且对成员/客户端无感知。
           </div>
 
           <div class="form-group">
-            <label class="form-label">套餐说明</label>
-            <input v-model="draft.description" class="input" placeholder="例如：适用日常办公与研发拉取依赖" />
+            <label class="form-label" for="plan-field-desc">套餐说明（可选）</label>
+            <input
+              id="plan-field-desc"
+              v-model="draft.description"
+              class="input"
+              placeholder="例如：适用日常办公与团队成员接入"
+              data-testid="input-plan-description"
+            />
+            <div class="form-hint">倍率最多 1 位小数，新流量按新倍率结算。</div>
           </div>
 
-          <div style="border-top: 1px solid var(--border-subtle); padding-top: 14px; margin-top: 10px;">
-            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 8px; flex-wrap: wrap;">
+          <!-- =========================================================
+               节点选择区（新版勾选已配置节点 / 未迁移旧套餐安全保留）
+               ========================================================= -->
+          <div class="plan-nodes-section">
+            <div class="plan-nodes-header">
               <div>
-                <strong>绑定 3x-ui 入站与对外入口覆盖</strong>
+                <strong style="font-size: 14px;">可用节点</strong>
                 <div class="form-hint" style="margin: 2px 0 0;">
-                  支持同一入站绑定多个 CF 优选入口；3x-ui 客户端同步与流量统计自动按入站 ID 去重。
+                  勾选已配置节点（每条入站至多一次），支持纯直连、纯 CF 或混合。
                 </div>
               </div>
               <div class="btn-group">
-                <button type="button" class="btn btn-sm" @click="fetchInbounds">拉取 3x-ui 入站</button>
-                <button type="button" class="btn btn-sm" @click="openBatchPanel()">批量添加 CF 入口</button>
-                <button type="button" class="btn btn-sm" @click="addBinding()">+ 手动添加入口行</button>
-              </div>
-            </div>
-
-            <div v-if="xuiInbounds.length > 0" style="margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 6px;">
-              <button
-                v-for="inb in xuiInbounds"
-                :key="inb.id"
-                type="button"
-                class="btn btn-sm"
-                @click="addBindingFromInbound(inb)"
-              >
-                + #{{ inb.id }} {{ inb.remark }} ({{ inb.protocol }}/{{ inb.network }})
-              </button>
-            </div>
-
-            <!-- 批量添加 CF 入口面板 -->
-            <div
-              v-if="showBatchPanel"
-              style="border: 1px solid var(--accent); border-radius: 8px; padding: 12px; margin-bottom: 12px; background: var(--surface-subtle);"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                <strong style="font-size: 13px;">批量添加 CF 入口（同一入站多优选主机）</strong>
-                <button type="button" class="btn btn-sm" @click="showBatchPanel = false">收起</button>
-              </div>
-              <div class="grid-3" style="gap: 10px;">
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">目标 3x-ui 入站 ID</label>
-                  <div style="display: flex; gap: 6px;">
-                    <select
-                      v-if="xuiInbounds.length > 0"
-                      class="select"
-                      :value="batch.inbound_id"
-                      @change="onBatchSelectInbound(($event.target as HTMLSelectElement).value)"
-                    >
-                      <option v-for="inb in xuiInbounds" :key="inb.id" :value="inb.id">
-                        #{{ inb.id }} {{ inb.remark }}
-                      </option>
-                    </select>
-                    <input v-model.number="batch.inbound_id" type="number" min="1" class="input mono" style="width: 90px;" />
-                  </div>
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">节点名前缀（自动编号 -01, -02…）</label>
-                  <input v-model="batch.remark_prefix" class="input" placeholder="例如：US-gRPC" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">对外端口 / TLS 覆盖</label>
-                  <div style="display: flex; gap: 6px;">
-                    <input v-model.number="batch.public_port" type="number" min="0" class="input mono" placeholder="443" style="width: 90px;" />
-                    <select v-model="batch.tls_override" class="select">
-                      <option value="">跟随入站</option>
-                      <option value="tls">强制开启 TLS</option>
-                      <option value="none">关闭 TLS</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-              <div class="grid-4" style="gap: 10px;">
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">SNI 覆盖</label>
-                  <input v-model="batch.sni" class="input mono" placeholder="可选" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">WS/XHTTP Host</label>
-                  <input v-model="batch.ws_host" class="input mono" placeholder="可选" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">WS/XHTTP Path</label>
-                  <input v-model="batch.ws_path" class="input mono" placeholder="可选" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">gRPC ServiceName</label>
-                  <input v-model="batch.grpc_service_name" class="input mono" placeholder="留空跟随入站" />
-                </div>
-              </div>
-              <div class="form-group" style="margin-bottom: 8px;">
-                <label class="form-label">gRPC User-Agent 覆盖</label>
-                <input v-model="batch.grpc_user_agent" class="input mono" placeholder="留空默认浏览器 UA" />
-              </div>
-              <div class="form-group" style="margin-bottom: 10px;">
-                <label class="form-label">CF 入口 IP / 域名列表（每行一个，空行与 # 注释自动忽略）</label>
-                <textarea
-                  v-model="batch.hosts_text"
-                  class="textarea mono"
-                  style="min-height: 92px;"
-                  placeholder="198.51.100.1&#10;198.51.100.2&#10;cf-edge.example.com"
-                />
-              </div>
-              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-                <span class="form-hint" style="margin: 0;">
-                  已解析 {{ parsedBatchHosts.length }} 个入口主机
-                </span>
                 <button
                   type="button"
-                  class="btn btn-primary btn-sm"
-                  :disabled="parsedBatchHosts.length === 0"
-                  @click="applyBatchAdd"
+                  class="btn btn-sm"
+                  :disabled="catalogLoading"
+                  @click="loadCatalog(true)"
                 >
-                  确认追加 {{ parsedBatchHosts.length }} 条入口
+                  {{ catalogLoading ? '刷新节点...' : '刷新节点' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="navigateFromModal('/admin/inbounds')"
+                >
+                  管理入站 ↗
                 </button>
               </div>
             </div>
 
-            <div
-              v-for="(b, idx) in draft.inbound_bindings"
-              :key="idx"
-              style="border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: var(--surface-subtle);"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap;">
-                <strong style="font-size: 13px;">入口绑定 #{{ idx + 1 }}（入站 #{{ b.inbound_id }}）</strong>
-                <div class="btn-group">
-                  <button type="button" class="btn btn-sm" @click="duplicateBinding(idx)">复制</button>
-                  <button type="button" class="btn btn-sm" @click="openBatchPanel(b)">批量扩展</button>
-                  <button type="button" class="btn btn-soft-danger btn-sm" @click="draft.inbound_bindings.splice(idx, 1)">移除</button>
+            <div v-if="catalogError" class="banner banner-danger" style="margin-bottom: 10px;">
+              读取节点目录失败：{{ catalogError }}
+            </div>
+
+            <!-- 历史自定义旧套餐安全保留模式 -->
+            <template v-if="draft.binding_mode === 'legacy'">
+              <div class="plan-legacy-card" data-testid="plan-legacy-preserved-box">
+                <div class="plan-legacy-head">
+                  <div>
+                    <strong>历史自定义配置（已安全保留）</strong>
+                    <div class="form-hint" style="margin: 2px 0 0;">
+                      当前套餐尚未迁移至新版节点勾选，原样保留 {{ draft.legacy_bindings.length }} 条历史自定义入口。直接修改上方额度、倍率、重置周期、有效期或设备上限并保存，不会丢失这些配置。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    data-testid="btn-migrate-legacy-plan"
+                    @click="switchLegacyToNodeMode"
+                  >
+                    改为新版节点勾选
+                  </button>
+                </div>
+
+                <details class="sub-fallback-details" style="margin-top: 8px;">
+                  <summary>查看保留的历史入口摘要（{{ draft.legacy_bindings.length }} 条）</summary>
+                  <ul class="plan-preview-node-list" style="margin-top: 8px;">
+                    <li v-for="(b, idx) in draft.legacy_bindings" :key="idx">
+                      <strong>{{ b.remark || `入站 #${b.inbound_id}` }}</strong>
+                      <span class="mono" style="color: var(--text-muted);">
+                        #{{ b.inbound_id }} · {{ b.public_host || '跟随默认主机' }}{{ b.public_port > 0 ? `:${b.public_port}` : '' }}
+                      </span>
+                    </li>
+                  </ul>
+                </details>
+              </div>
+            </template>
+
+            <!-- 新版节点勾选模式 -->
+            <template v-else>
+              <!-- 若由旧套餐切换而来，给出明确提示并允许一键恢复原配置 -->
+              <div
+                v-if="hasOriginalLegacyBindings"
+                class="banner banner-warning"
+                style="margin-bottom: 10px; justify-content: space-between; align-items: center;"
+                data-testid="plan-legacy-migrating-banner"
+              >
+                <div style="font-size: 12.5px;">
+                  <strong>即将迁移为新版节点选择：</strong>保存后将按当前勾选的节点展开覆盖原有 {{ originalLegacyBindings.length }} 条自定义入口。
+                  <template v-if="legacyUnmatchedIds.length > 0">
+                    原配置中有未就绪入站（{{ legacyUnmatchedIds.map((id) => `#${id}`).join('、') }}），请核对。
+                  </template>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  data-testid="btn-restore-legacy-plan"
+                  @click="restoreLegacyMode"
+                >
+                  恢复保留历史配置
+                </button>
+              </div>
+
+              <!-- 快捷组合预设（纯直连 / 纯 CF / 混合） -->
+              <div v-if="readyCatalogNodes.length > 0" class="plan-preset-bar">
+                <span class="form-hint" style="margin: 0;">快捷组合：</span>
+                <button
+                  type="button"
+                  class="plan-preset-btn"
+                  :aria-pressed="isPresetActive('direct')"
+                  :disabled="presetDirectIds.length === 0"
+                  data-testid="preset-direct"
+                  @click="applyPreset('direct')"
+                >
+                  纯直连
+                </button>
+                <button
+                  type="button"
+                  class="plan-preset-btn"
+                  :aria-pressed="isPresetActive('cf')"
+                  :disabled="presetCFIds.length === 0"
+                  data-testid="preset-cf"
+                  @click="applyPreset('cf')"
+                >
+                  纯 CF
+                </button>
+                <button
+                  type="button"
+                  class="plan-preset-btn"
+                  :aria-pressed="isPresetActive('mixed')"
+                  :disabled="presetMixedIds.length === 0"
+                  data-testid="preset-mixed"
+                  @click="applyPreset('mixed')"
+                >
+                  混合
+                </button>
+              </div>
+
+              <!-- 节点目录勾选列表 -->
+              <div v-if="catalog.nodes.length === 0 && !catalogLoading" class="empty-guide" style="margin: 8px 0;">
+                <div class="empty-guide-title">暂无可选节点</div>
+                <div>请先前往「入站管理」为 3x-ui 入站配置对外地址（直连 / CF 业务域名 / CF 地址池）。</div>
+                <div class="empty-guide-actions">
+                  <button type="button" class="btn btn-primary btn-sm" @click="navigateFromModal('/admin/inbounds')">
+                    前往入站管理配置节点
+                  </button>
                 </div>
               </div>
-              <div class="grid-3">
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">3x-ui 入站 ID</label>
-                  <input v-model.number="b.inbound_id" type="number" min="1" required class="input mono" />
+
+              <div v-else class="plan-node-list" data-testid="plan-node-list">
+                <label
+                  v-for="node in sortedCatalogNodes"
+                  :key="node.inbound_id"
+                  class="plan-node-row"
+                  :class="{
+                    'is-selected': isNodeChecked(node.inbound_id),
+                    'is-disabled': !isNodeSelectable(node) && !isNodeChecked(node.inbound_id),
+                    'is-warning': !isNodeSelectable(node) && isNodeChecked(node.inbound_id),
+                  }"
+                  :data-plan-node="node.inbound_id"
+                >
+                  <input
+                    type="checkbox"
+                    class="plan-node-checkbox"
+                    :checked="isNodeChecked(node.inbound_id)"
+                    :disabled="!isNodeSelectable(node) && !isNodeChecked(node.inbound_id)"
+                    @change="onToggleNode(node)"
+                  />
+                  <div class="plan-node-main">
+                    <div class="plan-node-title-row">
+                      <strong>{{ node.name || `入站 #${node.inbound_id}` }}</strong>
+                      <span class="mono" style="font-size: 11.5px; color: var(--text-muted);">#{{ node.inbound_id }}</span>
+                      <span class="badge" :class="nodeModeBadgeClass(node.mode)">
+                        {{ nodeModeLabel(node.mode) }}
+                      </span>
+                      <span v-if="!isNodeSelectable(node)" class="badge badge-warning">不可选</span>
+                    </div>
+                    <div v-if="node.mode !== 'unconfigured'" class="plan-node-sub mono">
+                      <template v-if="node.mode === 'cf_pool' || node.mode === 'cf_domain'">
+                        {{ node.host ? `${node.host}:${node.port || 443}` : '未填业务域名' }}
+                      </template>
+                      <template v-else-if="node.mode === 'direct'">
+                        {{ node.host ? `${node.host}:${node.port}` : '未填直连地址' }}
+                      </template>
+                    </div>
+                    <div v-if="!isNodeSelectable(node)" class="plan-node-reason">
+                      {{ getNodeUnavailableReason(node) }}
+                    </div>
+                  </div>
+                  <div class="plan-node-qty mono" :class="{ 'is-active': isNodeChecked(node.inbound_id) }">
+                    {{ node.node_count }} 个节点
+                  </div>
+                </label>
+              </div>
+
+              <!-- 实时节点统计栏 -->
+              <div class="plan-node-result" aria-live="polite" data-testid="plan-node-summary">
+                <div class="plan-node-result-main">
+                  <span>预计下发</span>
+                  <strong class="plan-node-total mono" data-testid="plan-total-node-count">{{ nodePreview.totalNodes }}</strong>
+                  <span>个节点</span>
                 </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">对外显示别名</label>
-                  <input v-model="b.remark" class="input" placeholder="例如：US-gRPC-01" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">对外主机 Override</label>
-                  <input v-model="b.public_host" class="input mono" placeholder="198.51.100.1 或 cf.example.com" />
+                <div class="plan-node-result-meta">
+                  CF {{ nodePreview.cfNodes }} 个 · 直连 {{ nodePreview.directNodes }} 个
+                  <span v-if="nodePreview.selectedInbounds > 0">（已选 {{ nodePreview.selectedInbounds }} 条入站）</span>
                 </div>
               </div>
-              <div class="grid-4">
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">对外端口 Override</label>
-                  <input v-model.number="b.public_port" type="number" min="0" class="input mono" placeholder="443" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">SNI 覆盖</label>
-                  <input v-model="b.sni" class="input mono" placeholder="可选" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">WS/XHTTP Host</label>
-                  <input v-model="b.ws_host" class="input mono" placeholder="可选" />
-                </div>
-                <div class="form-group" style="margin-bottom: 8px;">
-                  <label class="form-label">TLS 覆盖</label>
-                  <select v-model="b.tls_override" class="select">
-                    <option value="">跟随入站</option>
-                    <option value="tls">强制开启 TLS（反代443）</option>
-                    <option value="none">关闭 TLS</option>
-                  </select>
+
+              <div v-if="nodePreview.unavailableSelected.length > 0" class="form-error" style="margin-top: 6px;">
+                已勾选节点中存在不可用项：
+                {{ nodePreview.unavailableSelected.map((u) => `${u.name}（${u.reason}）`).join('、') }}。
+              </div>
+              <div v-else-if="nodePreview.selectedInbounds === 0" class="form-error" style="margin-top: 6px;">
+                请至少勾选 1 个已配置的可用节点。
+              </div>
+
+              <!-- 折叠订阅节点预览 -->
+              <details v-if="nodePreview.entries.length > 0" class="sub-fallback-details" style="margin-top: 8px;">
+                <summary>查看订阅节点预览（共 {{ nodePreview.entries.length }} 个）</summary>
+                <ul class="plan-preview-node-list" style="margin-top: 8px;" data-testid="plan-subscription-preview-list">
+                  <li v-for="(entry, idx) in nodePreview.entries" :key="`${entry.inbound_id}-${idx}`">
+                    <strong>{{ entry.label }}</strong>
+                    <span class="mono" style="color: var(--text-muted);">{{ entry.endpoint }}</span>
+                  </li>
+                </ul>
+              </details>
+            </template>
+          </div>
+
+          <!-- =========================================================
+               编辑套餐时的原套餐影响预览（POST /api/admin/plans/{id}/preview）
+               仅编辑原套餐时需要；进入另存为新套餐模式后隐藏并不阻塞另存
+               ========================================================= -->
+          <div v-if="editingId && !saveAsNewOpen" class="plan-impact-box" data-testid="plan-impact-preview-box">
+            <div class="plan-impact-header">
+              <strong>保存前影响预览（原套餐 #{{ editingId }}）</strong>
+              <button
+                type="button"
+                class="text-action-btn"
+                :disabled="previewState.loading"
+                data-testid="btn-plan-preview-refresh"
+                @click="requestPlanPreviewNow"
+              >
+                {{ previewState.loading ? '计算中...' : '重新计算' }}
+              </button>
+            </div>
+
+            <div v-if="previewState.pending || previewState.loading" class="form-hint" style="margin: 6px 0 0;" data-testid="plan-preview-loading">
+              {{ previewState.pending ? '配置已变更，正在重新计算对已绑定成员的同步影响...' : '正在计算对已绑定成员的同步影响...' }}
+            </div>
+
+            <div v-else-if="previewState.error" class="banner banner-danger" style="margin: 8px 0 0;" data-testid="plan-preview-error">
+              <div style="flex: 1;">
+                <div>影响预览失败：{{ previewState.error }}</div>
+                <div style="font-size: 12px; opacity: 0.9; margin-top: 2px;">
+                  未获取有效预览前不可直接「保存并同步」；可点击重试，或改用「另存为新套餐」。
                 </div>
               </div>
-              <div class="grid-4">
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label">WS/XHTTP Path</label>
-                  <input v-model="b.ws_path" class="input mono" placeholder="留空跟随入站" />
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label">gRPC ServiceName</label>
-                  <input v-model="b.grpc_service_name" class="input mono" placeholder="留空跟随入站" />
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label">gRPC User-Agent</label>
-                  <input v-model="b.grpc_user_agent" class="input mono" placeholder="留空默认浏览器 UA" />
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label">Flow（可选）</label>
-                  <input v-model="b.flow" class="input mono" placeholder="xtls-rprx-vision" />
-                </div>
+              <button type="button" class="btn btn-sm" data-testid="btn-plan-preview-retry" @click="requestPlanPreviewNow">重试</button>
+            </div>
+
+            <div v-else-if="previewState.data && isEditPreviewReady" class="plan-impact-body" aria-live="polite" data-testid="plan-preview-result">
+              <div class="plan-impact-metrics">
+                <span class="badge badge-info mono">
+                  影响已绑定成员：{{ previewState.data.affected_users }} 人
+                </span>
+                <span
+                  v-if="previewState.data.over_quota_users > 0"
+                  class="badge badge-danger mono"
+                  data-testid="plan-preview-over-quota"
+                >
+                  超出新流量额度：{{ previewState.data.over_quota_users }} 人
+                </span>
               </div>
+
+              <div v-if="previewAddedLabels.length > 0" class="plan-impact-line">
+                <span class="badge badge-success">新增入站</span>
+                <span>{{ previewAddedLabels.join('、') }}</span>
+              </div>
+
+              <div v-if="previewRemovedLabels.length > 0" class="plan-impact-line">
+                <span class="badge badge-warning">移除入站</span>
+                <span>{{ previewRemovedLabels.join('、') }}</span>
+              </div>
+
+              <ul
+                v-if="previewState.data.warnings && previewState.data.warnings.length > 0"
+                class="plan-impact-warnings"
+                data-testid="plan-preview-warnings"
+              >
+                <li v-for="(w, idx) in previewState.data.warnings" :key="idx">{{ w }}</li>
+              </ul>
+
+              <div class="form-hint" style="margin: 6px 0 0;">
+                「保存并同步」会更新原套餐并同步已绑定成员（保留已用流量与到期日）；仅给新成员使用请选「另存为新套餐」。
+              </div>
+            </div>
+
+            <div v-else class="form-hint" style="margin: 6px 0 0;" data-testid="plan-preview-stale">
+              尚未获取与当前配置匹配的影响预览，请点击右上角「重新计算」。
             </div>
           </div>
 
-          <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-            <button class="btn btn-primary" :disabled="saving || createdWithoutId">
-              {{
-                saving
-                  ? '保存中...'
-                  : createdWithoutId
-                    ? '已创建（请关闭后重新进入编辑）'
-                    : editingId
-                      ? '保存修改'
-                      : '保存套餐'
-              }}
-            </button>
+          <!-- =========================================================
+               另存为新套餐面板（互斥模式：仅 POST /api/admin/plans，绝不走 PUT）
+               ========================================================= -->
+          <div v-if="editingId && saveAsNewOpen" class="plan-save-as-box" data-testid="plan-save-as-panel">
+            <div class="plan-save-as-head">
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <strong>另存为新套餐</strong>
+                <span class="badge badge-info">原套餐已锁定</span>
+              </div>
+              <button
+                type="button"
+                class="text-action-btn"
+                :disabled="isBusy"
+                data-testid="btn-exit-save-as-new"
+                @click="closeSaveAsNewPanel"
+              >
+                退出另存
+              </button>
+            </div>
+            <div class="form-hint" style="margin: 0 0 8px;">
+              当前处于另存模式，原套餐「{{ originalEditingName }}」不会修改或同步；点击下方按钮将新建独立套餐（POST）。如需修改原套餐，请先退出另存。
+            </div>
+            <div class="plan-save-as-row">
+              <input
+                v-model="saveAsNewName"
+                class="input"
+                placeholder="请输入新的套餐名称（不能与原套餐重名）"
+                data-testid="input-save-as-new-name"
+                @keydown.enter.prevent="onSaveAsNew"
+              />
+              <button
+                type="button"
+                class="btn btn-primary"
+                :disabled="isBusy || createdWithoutId"
+                data-testid="btn-confirm-save-as-new"
+                @click="onSaveAsNew"
+              >
+                {{ saveAsNewBusy ? '创建中...' : '确认另存为新套餐' }}
+              </button>
+            </div>
+            <div v-if="saveAsNewError" class="form-error" data-testid="save-as-new-error">
+              {{ saveAsNewError }}
+            </div>
+          </div>
+
+          <!-- 底部操作栏（无取消/关闭按钮，仅右上角 × 关闭；另存模式与原套餐保存严格互斥） -->
+          <div class="btn-group plan-footer-actions">
+            <template v-if="editingId && saveAsNewOpen">
+              <button
+                type="button"
+                class="btn"
+                :disabled="isBusy"
+                data-testid="btn-footer-exit-save-as-new"
+                @click="closeSaveAsNewPanel"
+              >
+                退出另存，返回编辑原套餐
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-if="editingId"
+                type="button"
+                class="btn"
+                :disabled="isBusy || createdWithoutId"
+                data-testid="btn-open-save-as-new"
+                @click="openSaveAsNewPanel"
+              >
+                另存为新套餐
+              </button>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                :disabled="isBusy || createdWithoutId || (Boolean(editingId) && !isEditPreviewReady)"
+                data-testid="btn-plan-save-submit"
+              >
+                {{
+                  saving
+                    ? '保存中...'
+                    : createdWithoutId
+                      ? '已创建（请关闭后重新进入编辑）'
+                      : editingId
+                        ? '保存并同步'
+                        : '创建套餐'
+                }}
+              </button>
+            </template>
           </div>
         </fieldset>
       </form>
@@ -355,56 +609,219 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
-import type { Plan, PlanInboundBinding, XUIInboundSummary } from '../../types'
+import type {
+  NodeCatalogItem,
+  NodeCatalogResponse,
+  Plan,
+  PlanInboundBinding,
+  PlanPreviewResponse,
+} from '../../types'
 import { resetCycleLabel } from '../../utils/format'
 import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
+import {
+  createEmptyPoolConfig,
+  nodeModeBadgeClass,
+  nodeModeLabel,
+  normalizeNodeCatalogResponse,
+} from '../../utils/nodeCatalog'
+import {
+  buildPlanPreviewSignature,
+  buildPlanSubmitPayload,
+  computePlanNodePreview,
+  computePresetNodeIds,
+  deduplicateNodeIds,
+  detectPlanBindingMode,
+  evaluateOriginalPlanSaveGate,
+  extractMigratableNodeIdsFromLegacy,
+  formatInboundIdLabels,
+  getNodeUnavailableReason,
+  isNodeSelectable,
+  isPlanLegacyUnmigrated,
+  matchesPresetSelection,
+  parseTrafficRate,
+  toggleNodeIdSelection,
+  validatePlanPreviewResponse,
+  validatePlanSave,
+  validateSaveAsNewName,
+  type PlanBindingMode,
+  type PlanPresetKey,
+} from '../../utils/planEditor'
+
+const router = useRouter()
 
 const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
-const cachedInbounds = peekApiCache<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
+const cachedCatalog = peekApiCache<NodeCatalogResponse>('/api/admin/node-catalog')
+
 const plans = ref<Plan[]>(cachedPlans?.plans || [])
-const xuiInbounds = ref<XUIInboundSummary[]>(cachedInbounds?.inbounds || [])
+const catalog = ref<NodeCatalogResponse>(
+  cachedCatalog ? normalizeNodeCatalogResponse(cachedCatalog) : { nodes: [], pool: createEmptyPoolConfig() },
+)
+
 let unmounted = false
+let loadSeq = 0
+let plansLoadSeq = 0
+let catalogLoadSeq = 0
+let previewSeq = 0
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewAbortController: AbortController | null = null
+
 const keyword = ref('')
+const refreshing = ref(false)
+const loadError = ref('')
+const catalogLoading = ref(false)
+const catalogError = ref('')
+
+// Modal & submit state
 const showModal = ref(false)
-const showBatchPanel = ref(false)
 const editingId = ref<number | null>(null)
+const originalEditingName = ref('')
+const originalLegacyBindings = ref<PlanInboundBinding[]>([])
+const legacyUnmatchedIds = ref<number[]>([])
 const createdWithoutId = ref(false)
 const saving = ref(false)
+const saveAsNewBusy = ref(false)
+const saveAsNewOpen = ref(false)
+const saveAsNewName = ref('')
+const saveAsNewError = ref('')
 const savedMessage = ref('')
+const actionError = ref('')
 const cleanSnapshot = ref('')
 
-const batch = reactive({
-  inbound_id: 1,
-  remark_prefix: 'CF-Node',
-  public_port: 443,
-  sni: '',
-  ws_host: '',
-  ws_path: '',
-  flow: '',
-  tls_override: 'tls' as '' | 'tls' | 'none',
-  grpc_user_agent: '',
-  grpc_service_name: '',
-  hosts_text: '',
+const isBusy = computed(() => saving.value || saveAsNewBusy.value)
+
+const draft = reactive<{
+  name: string
+  description: string
+  traffic_limit_gb: number
+  traffic_rate: number
+  valid_days: number
+  device_limit: number
+  reset_cycle: 'monthly' | 'every_30d' | 'none'
+  binding_mode: PlanBindingMode
+  node_ids: number[]
+  legacy_bindings: PlanInboundBinding[]
+}>({
+  name: '',
+  description: '',
+  traffic_limit_gb: 100,
+  traffic_rate: 1,
+  valid_days: 0,
+  device_limit: 3,
+  reset_cycle: 'monthly',
+  binding_mode: 'nodes',
+  node_ids: [],
+  legacy_bindings: [],
 })
 
-const parsedBatchHosts = computed(() => {
-  return batch.hosts_text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#'))
+const trafficRateInput = ref('1')
+
+// --- Preview state (POST /api/admin/plans/{id}/preview) ---
+const previewState = reactive<{
+  pending: boolean
+  loading: boolean
+  error: string
+  data: PlanPreviewResponse | null
+  matchedSignature: string
+}>({
+  pending: false,
+  loading: false,
+  error: '',
+  data: null,
+  matchedSignature: '',
 })
 
+// --- Catalog derived ---
+const readyCatalogNodes = computed(() => catalog.value.nodes.filter(isNodeSelectable))
+
+const totalCatalogExpectedNodes = computed(() =>
+  readyCatalogNodes.value.reduce((acc, n) => acc + (n.node_count || 0), 0),
+)
+
+const sortedCatalogNodes = computed(() => {
+  return [...catalog.value.nodes].sort((a, b) => {
+    const aSel = isNodeSelectable(a) ? 0 : 1
+    const bSel = isNodeSelectable(b) ? 0 : 1
+    if (aSel !== bSel) return aSel - bSel
+    return a.inbound_id - b.inbound_id
+  })
+})
+
+const presetDirectIds = computed(() => computePresetNodeIds('direct', catalog.value.nodes))
+const presetCFIds = computed(() => computePresetNodeIds('cf', catalog.value.nodes))
+const presetMixedIds = computed(() => computePresetNodeIds('mixed', catalog.value.nodes))
+
+function isPresetActive(preset: PlanPresetKey): boolean {
+  return matchesPresetSelection(draft.node_ids, preset, catalog.value.nodes)
+}
+
+function applyPreset(preset: PlanPresetKey) {
+  draft.node_ids = computePresetNodeIds(preset, catalog.value.nodes)
+  actionError.value = ''
+}
+
+const nodePreview = computed(() =>
+  computePlanNodePreview(draft.node_ids, catalog.value.nodes, catalog.value.pool),
+)
+
+const hasOriginalLegacyBindings = computed(() => originalLegacyBindings.value.length > 0)
+
+const previewAddedLabels = computed(() =>
+  formatInboundIdLabels(previewState.data?.added_inbound_ids, catalog.value.nodes),
+)
+const previewRemovedLabels = computed(() =>
+  formatInboundIdLabels(previewState.data?.removed_inbound_ids, catalog.value.nodes),
+)
+
+const currentEditPreviewSignature = computed(() => {
+  if (!showModal.value || !editingId.value || saveAsNewOpen.value) return ''
+  const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
+  if (!check.valid || check.rateValue === undefined) return ''
+  const payload = buildPlanSubmitPayload({
+    ...draft,
+    traffic_rate: check.rateValue,
+  })
+  return buildPlanPreviewSignature(editingId.value, payload)
+})
+
+const isEditPreviewReady = computed(() => {
+  if (!editingId.value) return true
+  const gate = evaluateOriginalPlanSaveGate({
+    editingId: editingId.value,
+    saveAsNewOpen: saveAsNewOpen.value,
+    createdWithoutId: createdWithoutId.value,
+    previewPending: previewState.pending,
+    previewLoading: previewState.loading,
+    previewError: previewState.error,
+    previewData: previewState.data,
+    previewMatchedSignature: previewState.matchedSignature,
+    currentSignature: currentEditPreviewSignature.value,
+  })
+  return gate.allowed
+})
+
+const catalogReadinessSignature = computed(() =>
+  serializeBaseline(
+    catalog.value.nodes.map((n) => ({
+      id: n.inbound_id,
+      mode: n.mode,
+      ready: n.ready,
+      enabled: n.enabled,
+      count: n.node_count,
+    })),
+  ),
+)
+
+// --- Table stats & filtering ---
 const planStats = computed(() => {
-  let totalBindings = 0
   let autoResetCount = 0
   for (const p of plans.value) {
-    totalBindings += p.inbound_bindings?.length || 0
     if (p.reset_cycle && p.reset_cycle !== 'none') autoResetCount++
   }
-  return { totalBindings, autoResetCount }
+  return { autoResetCount }
 })
 
 const filteredPlans = computed(() => {
@@ -415,28 +832,17 @@ const filteredPlans = computed(() => {
   )
 })
 
-const draft = reactive<{
-  name: string
-  description: string
-  traffic_limit_gb: number
-  traffic_rate: number
-  valid_days: number
-  device_limit: number
-  reset_cycle: 'monthly' | 'every_30d' | 'none'
-  inbound_bindings: PlanInboundBinding[]
-}>({
-  name: '',
-  description: '',
-  traffic_limit_gb: 100,
-  traffic_rate: 1,
-  valid_days: 0,
-  device_limit: 3,
-  reset_cycle: 'monthly',
-  inbound_bindings: [],
-})
+function planDisplayNodeCount(p: Plan): number {
+  if (Array.isArray(p.inbound_bindings) && p.inbound_bindings.length > 0) {
+    return p.inbound_bindings.length
+  }
+  if (Array.isArray(p.node_ids) && p.node_ids.length > 0) {
+    return computePlanNodePreview(p.node_ids, catalog.value.nodes, catalog.value.pool).totalNodes
+  }
+  return 0
+}
 
-const trafficRateInput = ref('1')
-
+// --- Dirty tracking ---
 function serializePlanMainDraft(): string {
   return serializeBaseline({
     name: draft.name,
@@ -446,58 +852,66 @@ function serializePlanMainDraft(): string {
     device_limit: draft.device_limit,
     reset_cycle: draft.reset_cycle,
     traffic_rate_input: trafficRateInput.value,
-    inbound_bindings: draft.inbound_bindings.map((b) => ({ ...b })),
+    binding_mode: draft.binding_mode,
+    node_ids: deduplicateNodeIds(draft.node_ids),
+    legacy_bindings: draft.legacy_bindings.map((b) => ({ ...b })),
   })
 }
 
 const currentPlanMainSnapshot = computed(() => serializePlanMainDraft())
 
-// Unapplied batch CF hosts text is NEVER submitted by the main form save; keep it dirty until appended or cleared.
-const hasUnappliedBatchInput = computed(() => batch.hosts_text.trim().length > 0)
+const hasUnappliedSaveAsNewInput = computed(
+  () => saveAsNewOpen.value && saveAsNewName.value.trim().length > 0,
+)
 
 const isMainFormDirty = computed(
   () => showModal.value && cleanSnapshot.value !== '' && currentPlanMainSnapshot.value !== cleanSnapshot.value,
 )
 
-const isFormDirty = computed(() => isMainFormDirty.value || (showModal.value && hasUnappliedBatchInput.value))
+const isFormDirty = computed(
+  () => isMainFormDirty.value || (showModal.value && hasUnappliedSaveAsNewInput.value),
+)
 
-watch([currentPlanMainSnapshot, () => batch.hosts_text], ([nextMain, nextBatch], [prevMain, prevBatch]) => {
+watch(
+  [currentPlanMainSnapshot, () => saveAsNewName.value],
+  ([nextMain, nextSaveAs], [prevMain, prevSaveAs]) => {
+    if (
+      showModal.value &&
+      savedMessage.value &&
+      ((nextMain !== prevMain && nextMain !== cleanSnapshot.value) ||
+        (nextSaveAs !== prevSaveAs && nextSaveAs.trim().length > 0))
+    ) {
+      savedMessage.value = ''
+    }
+    if (
+      showModal.value &&
+      editingId.value &&
+      nextMain !== prevMain &&
+      !saving.value &&
+      !saveAsNewBusy.value
+    ) {
+      if (saveAsNewOpen.value) {
+        invalidatePlanPreview(false)
+      } else {
+        schedulePlanPreview()
+      }
+    }
+  },
+)
+
+watch(catalogReadinessSignature, (next, prev) => {
   if (
+    prev &&
+    next !== prev &&
     showModal.value &&
-    savedMessage.value &&
-    ((nextMain !== prevMain && nextMain !== cleanSnapshot.value) || (nextBatch !== prevBatch && nextBatch.trim().length > 0))
+    editingId.value &&
+    !saveAsNewOpen.value &&
+    !saving.value &&
+    !saveAsNewBusy.value
   ) {
-    savedMessage.value = ''
+    schedulePlanPreview()
   }
 })
-
-function closeModal() {
-  showModal.value = false
-  showBatchPanel.value = false
-  createdWithoutId.value = false
-  batch.hosts_text = ''
-  savedMessage.value = ''
-  cleanSnapshot.value = ''
-}
-
-function parseTrafficRate(raw: string): { valid: boolean; value: number; error: string } {
-  const s = (raw ?? '').trim()
-  if (!s) {
-    return { valid: false, value: NaN, error: '请输入流量倍率（1.0 至 20.0）' }
-  }
-  if (!/^-?\d+(\.\d+)?$/.test(s)) {
-    return { valid: false, value: NaN, error: '流量倍率必须为有效数字（1.0 至 20.0，最多 1 位小数）' }
-  }
-  const num = Number(s)
-  if (!Number.isFinite(num) || num < 1 || num > 20) {
-    return { valid: false, value: NaN, error: '流量倍率必须在 1.0 至 20.0 之间' }
-  }
-  const dotIdx = s.indexOf('.')
-  if (dotIdx !== -1 && s.length - dotIdx - 1 > 1) {
-    return { valid: false, value: NaN, error: '流量倍率最多保留 1 位小数' }
-  }
-  return { valid: true, value: Number(num.toFixed(1)), error: '' }
-}
 
 const trafficRateCheck = computed(() => parseTrafficRate(trafficRateInput.value))
 const trafficRateError = computed(() => trafficRateCheck.value.error)
@@ -523,36 +937,135 @@ function normalizeBinding(b: Partial<PlanInboundBinding>): PlanInboundBinding {
   }
 }
 
-async function load(force = false) {
+// --- Loaders (monotonic sequence guards prevent stale/out-of-order overwrites) ---
+async function loadPlans(force = false) {
+  const seq = ++plansLoadSeq
+  loadError.value = ''
   try {
     const res = await apiGetCached<{ plans: Plan[] }>('/api/admin/plans', {
       force,
       onRevalidate: (fresh) => {
-        if (!unmounted) plans.value = fresh.plans || []
+        if (!unmounted && seq === plansLoadSeq) {
+          plans.value = fresh.plans || []
+        }
       },
     })
-    if (!unmounted) plans.value = res.plans || []
+    if (!unmounted && seq === plansLoadSeq) {
+      plans.value = res.plans || []
+    }
   } catch (err: any) {
-    showToast(err?.message || '读取套餐失败', 'error')
+    if (!unmounted && seq === plansLoadSeq) {
+      loadError.value = err?.message || '读取套餐失败'
+      showToast(loadError.value, 'error')
+    }
   }
 }
 
-async function fetchInbounds() {
+async function loadCatalog(force = false) {
+  const seq = ++catalogLoadSeq
+  catalogLoading.value = true
+  catalogError.value = ''
   try {
-    const res = await apiGetCached<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds', { force: true })
-    if (!unmounted) xuiInbounds.value = res.inbounds || []
-    showToast(`已拉取 ${xuiInbounds.value.length} 个 3x-ui 入站`)
+    const res = await apiGetCached<NodeCatalogResponse>('/api/admin/node-catalog', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted && seq === catalogLoadSeq) {
+          catalog.value = normalizeNodeCatalogResponse(fresh)
+        }
+      },
+    })
+    if (!unmounted && seq === catalogLoadSeq) {
+      catalog.value = normalizeNodeCatalogResponse(res)
+    }
   } catch (err: any) {
-    showToast(err?.message || '拉取入站失败', 'error')
+    if (!unmounted && seq === catalogLoadSeq) {
+      catalogError.value = err?.message || '读取节点目录失败'
+    }
+  } finally {
+    if (!unmounted && seq === catalogLoadSeq) {
+      catalogLoading.value = false
+    }
   }
+}
+
+async function loadAll(force = false) {
+  const seq = ++loadSeq
+  refreshing.value = true
+  await Promise.allSettled([loadPlans(force), loadCatalog(force)])
+  if (!unmounted && seq === loadSeq) {
+    refreshing.value = false
+  }
+}
+
+// --- Modal lifecycle ---
+function clearPreviewTimer() {
+  if (previewTimer !== null) {
+    clearTimeout(previewTimer)
+    previewTimer = null
+  }
+}
+
+function abortPreviewRequest() {
+  if (previewAbortController) {
+    previewAbortController.abort()
+    previewAbortController = null
+  }
+}
+
+function invalidatePlanPreview(pending = false) {
+  clearPreviewTimer()
+  previewSeq++
+  abortPreviewRequest()
+  previewState.pending = pending
+  previewState.loading = false
+  previewState.error = ''
+  previewState.data = null
+  previewState.matchedSignature = ''
+}
+
+function resetPreviewState() {
+  invalidatePlanPreview(false)
+}
+
+function closeModal() {
+  resetPreviewState()
+  showModal.value = false
+  editingId.value = null
+  originalEditingName.value = ''
+  originalLegacyBindings.value = []
+  legacyUnmatchedIds.value = []
+  createdWithoutId.value = false
+  saveAsNewOpen.value = false
+  saveAsNewName.value = ''
+  saveAsNewError.value = ''
+  savedMessage.value = ''
+  actionError.value = ''
+  cleanSnapshot.value = ''
+}
+
+function navigateFromModal(targetPath: string) {
+  if (isBusy.value) return
+  if (isFormDirty.value) {
+    showToast('当前套餐有未保存修改，请先保存或点击右上角 × 处理后再跳转', 'info')
+    return
+  }
+  closeModal()
+  void router.push(targetPath)
 }
 
 function openCreate() {
+  resetPreviewState()
   editingId.value = null
+  originalEditingName.value = ''
+  originalLegacyBindings.value = []
+  legacyUnmatchedIds.value = []
   createdWithoutId.value = false
-  showBatchPanel.value = false
+  saveAsNewOpen.value = false
+  saveAsNewName.value = ''
+  saveAsNewError.value = ''
   savedMessage.value = ''
-  batch.hosts_text = ''
+  actionError.value = ''
+
   draft.name = ''
   draft.description = ''
   draft.traffic_limit_gb = 100
@@ -561,216 +1074,277 @@ function openCreate() {
   draft.valid_days = 0
   draft.device_limit = 3
   draft.reset_cycle = 'monthly'
-  draft.inbound_bindings = []
+  draft.binding_mode = 'nodes'
+  draft.node_ids = []
+  draft.legacy_bindings = []
+
   cleanSnapshot.value = serializePlanMainDraft()
   showModal.value = true
+  void loadCatalog(false)
 }
 
 function openEdit(p: Plan) {
+  resetPreviewState()
   editingId.value = p.id
+  originalEditingName.value = p.name
   createdWithoutId.value = false
-  showBatchPanel.value = false
+  saveAsNewOpen.value = false
+  saveAsNewName.value = ''
+  saveAsNewError.value = ''
   savedMessage.value = ''
-  batch.hosts_text = ''
+  actionError.value = ''
+
+  const mode = detectPlanBindingMode(p)
+  const normalizedBindings = (p.inbound_bindings || []).map((item) => normalizeBinding(item))
+  originalLegacyBindings.value = mode === 'legacy' ? normalizedBindings.map((b) => ({ ...b })) : []
+  legacyUnmatchedIds.value = []
+
   draft.name = p.name
-  draft.description = p.description
+  draft.description = p.description || ''
   draft.traffic_limit_gb = p.traffic_limit_gb
-  const rateVal = typeof p.traffic_rate === 'number' && Number.isFinite(p.traffic_rate) && p.traffic_rate >= 1 ? p.traffic_rate : 1
+  const rateVal =
+    typeof p.traffic_rate === 'number' && Number.isFinite(p.traffic_rate) && p.traffic_rate >= 1
+      ? p.traffic_rate
+      : 1
   draft.traffic_rate = rateVal
   trafficRateInput.value = String(Number(rateVal.toFixed(1)))
   draft.valid_days = p.valid_days
   draft.device_limit = p.device_limit
   draft.reset_cycle = p.reset_cycle
-  draft.inbound_bindings = (p.inbound_bindings || []).map((item) => normalizeBinding(item))
+  draft.binding_mode = mode
+  draft.node_ids = mode === 'nodes' ? deduplicateNodeIds(p.node_ids || []) : []
+  draft.legacy_bindings = mode === 'legacy' ? normalizedBindings : []
+
   cleanSnapshot.value = serializePlanMainDraft()
   showModal.value = true
+  void loadCatalog(false)
+  void requestPlanPreviewNow()
 }
 
-function addBinding() {
-  draft.inbound_bindings.push(normalizeBinding({ inbound_id: 1 }))
+// --- Node selection & Legacy migration ---
+function isNodeChecked(inboundId: number): boolean {
+  return draft.node_ids.includes(inboundId)
 }
 
-function addBindingFromInbound(inb: XUIInboundSummary) {
-  const existingCount = draft.inbound_bindings.filter((b) => b.inbound_id === inb.id).length
-  const baseRemark = (inb.remark || `Inbound-${inb.id}`).trim()
-  const remark = existingCount > 0 ? `${baseRemark}-${String(existingCount + 1).padStart(2, '0')}` : baseRemark
-  draft.inbound_bindings.push(
-    normalizeBinding({
-      inbound_id: inb.id,
-      remark,
-      public_host: '',
-      public_port: 0,
-      sni: inb.sni || '',
-      ws_host: inb.ws_host || '',
-      ws_path: inb.ws_path || '',
-      grpc_service_name: inb.grpc_service_name || '',
-    }),
+function onToggleNode(node: NodeCatalogItem) {
+  draft.node_ids = toggleNodeIdSelection(draft.node_ids, node)
+  actionError.value = ''
+}
+
+function switchLegacyToNodeMode() {
+  const { matchedIds, unmatchedIds } = extractMigratableNodeIdsFromLegacy(
+    originalLegacyBindings.value,
+    catalog.value.nodes,
   )
+  legacyUnmatchedIds.value = unmatchedIds
+  draft.binding_mode = 'nodes'
+  draft.node_ids = matchedIds
+  actionError.value = ''
 }
 
-function duplicateBinding(idx: number) {
-  const src = draft.inbound_bindings[idx]
-  if (!src) return
-  const sameInboundCount = draft.inbound_bindings.filter((b) => b.inbound_id === src.inbound_id).length
-  const baseRemark = (src.remark || `Node-${src.inbound_id}`).replace(/-\d+$/, '')
-  const copy = normalizeBinding({
-    ...src,
-    remark: `${baseRemark}-${String(sameInboundCount + 1).padStart(2, '0')}`,
+function restoreLegacyMode() {
+  draft.binding_mode = 'legacy'
+  draft.legacy_bindings = originalLegacyBindings.value.map((b) => ({ ...b }))
+  draft.node_ids = []
+  legacyUnmatchedIds.value = []
+  actionError.value = ''
+}
+
+// --- Edit Preview (POST /api/admin/plans/{id}/preview) ---
+function schedulePlanPreview() {
+  // Immediately clear stale result & invalidate any in-flight preview response!
+  invalidatePlanPreview(false)
+  if (!showModal.value || !editingId.value || saveAsNewOpen.value) return
+
+  const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
+  if (!check.valid || check.rateValue === undefined) {
+    previewState.error = check.error
+    return
+  }
+
+  previewState.pending = true
+  previewTimer = setTimeout(() => {
+    previewTimer = null
+    void requestPlanPreviewNow()
+  }, 280)
+}
+
+async function requestPlanPreviewNow() {
+  // Always invalidate prior timer, seq, and in-flight fetch before even checking validation!
+  invalidatePlanPreview(false)
+  const targetId = editingId.value
+  if (!showModal.value || !targetId || saveAsNewOpen.value) return
+
+  const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
+  if (!check.valid || check.rateValue === undefined) {
+    previewState.error = check.error
+    return
+  }
+
+  const seq = previewSeq
+  const controller = new AbortController()
+  previewAbortController = controller
+  previewState.loading = true
+  previewState.error = ''
+
+  const payload = buildPlanSubmitPayload({
+    ...draft,
+    traffic_rate: check.rateValue,
   })
-  draft.inbound_bindings.splice(idx + 1, 0, copy)
-}
+  const requestSignature = buildPlanPreviewSignature(targetId, payload)
 
-function openBatchPanel(template?: PlanInboundBinding) {
-  if (template) {
-    batch.inbound_id = template.inbound_id || 1
-    batch.remark_prefix = (template.remark || `Node-${template.inbound_id}`).replace(/-\d+$/, '')
-    batch.public_port = template.public_port || 443
-    batch.sni = template.sni || ''
-    batch.ws_host = template.ws_host || ''
-    batch.ws_path = template.ws_path || ''
-    batch.flow = template.flow || ''
-    batch.tls_override = template.tls_override || 'tls'
-    batch.grpc_user_agent = template.grpc_user_agent || ''
-    batch.grpc_service_name = template.grpc_service_name || ''
-  } else if (xuiInbounds.value.length > 0) {
-    const first = xuiInbounds.value[0]
-    batch.inbound_id = first.id
-    batch.remark_prefix = first.remark || `Node-${first.id}`
-    batch.public_port = 443
-    batch.sni = first.sni || ''
-    batch.ws_host = first.ws_host || ''
-    batch.ws_path = first.ws_path || ''
-    batch.tls_override = 'tls'
-    batch.grpc_service_name = first.grpc_service_name || ''
-  }
-  batch.hosts_text = ''
-  showBatchPanel.value = true
-}
-
-function onBatchSelectInbound(rawId: string) {
-  const id = Number(rawId)
-  if (!Number.isFinite(id) || id < 1) return
-  batch.inbound_id = id
-  const inb = xuiInbounds.value.find((item) => item.id === id)
-  if (inb) {
-    batch.remark_prefix = inb.remark || `Node-${inb.id}`
-    if (!batch.sni && inb.sni) batch.sni = inb.sni
-    if (!batch.ws_host && inb.ws_host) batch.ws_host = inb.ws_host
-    if (!batch.ws_path && inb.ws_path) batch.ws_path = inb.ws_path
-    if (!batch.grpc_service_name && inb.grpc_service_name) batch.grpc_service_name = inb.grpc_service_name
-  }
-}
-
-function applyBatchAdd() {
-  const hosts = parsedBatchHosts.value
-  if (hosts.length === 0) {
-    showToast('请至少输入一个 CF 入口主机或 IP', 'error')
-    return
-  }
-  if (!Number.isFinite(Number(batch.inbound_id)) || Number(batch.inbound_id) < 1) {
-    showToast('目标 3x-ui 入站 ID 必须为正整数', 'error')
-    return
-  }
-  const rawPrefix = batch.remark_prefix.trim() || `CF-${batch.inbound_id}`
-  const cleanPrefix = rawPrefix.replace(/-+$/, '')
-  const existingSame = draft.inbound_bindings.filter((b) => b.inbound_id === batch.inbound_id).length
-
-  hosts.forEach((host, i) => {
-    const seq = String(existingSame + i + 1).padStart(2, '0')
-    draft.inbound_bindings.push(
-      normalizeBinding({
-        inbound_id: Number(batch.inbound_id),
-        remark: `${cleanPrefix}-${seq}`,
-        public_host: host,
-        public_port: Number(batch.public_port) || 0,
-        sni: batch.sni.trim(),
-        ws_host: batch.ws_host.trim(),
-        ws_path: batch.ws_path.trim(),
-        flow: batch.flow.trim(),
-        tls_override: batch.tls_override,
-        grpc_user_agent: batch.grpc_user_agent.trim(),
-        grpc_service_name: batch.grpc_service_name.trim(),
-      }),
+  try {
+    const res = await apiPost<PlanPreviewResponse>(
+      `/api/admin/plans/${targetId}/preview`,
+      payload,
+      { signal: controller.signal },
     )
-  })
-
-  showToast(`已批量追加 ${hosts.length} 条入口绑定`)
-  batch.hosts_text = ''
-  showBatchPanel.value = false
+    if (
+      unmounted ||
+      !showModal.value ||
+      editingId.value !== targetId ||
+      saveAsNewOpen.value ||
+      seq !== previewSeq
+    ) {
+      return
+    }
+    if (currentEditPreviewSignature.value !== requestSignature) {
+      return
+    }
+    const validated = validatePlanPreviewResponse(res)
+    if (!validated.valid || !validated.data) {
+      previewState.data = null
+      previewState.matchedSignature = ''
+      previewState.error = validated.error
+      return
+    }
+    previewState.data = validated.data
+    previewState.matchedSignature = requestSignature
+    previewState.error = ''
+  } catch (err: any) {
+    if (
+      unmounted ||
+      !showModal.value ||
+      editingId.value !== targetId ||
+      saveAsNewOpen.value ||
+      seq !== previewSeq
+    ) {
+      return
+    }
+    previewState.data = null
+    previewState.matchedSignature = ''
+    previewState.error = err?.message || '无法获取同步影响预览，请稍后重试'
+  } finally {
+    if (previewAbortController === controller) {
+      previewAbortController = null
+    }
+    if (!unmounted && seq === previewSeq) {
+      previewState.loading = false
+      previewState.pending = false
+    }
+  }
 }
 
+// --- Form submit dispatcher (strictly isolated when Save-As-New mode is open) ---
+function onFormSubmit() {
+  if (saveAsNewOpen.value) {
+    // In Save-As-New mode, form submission / Enter in main form fields must NEVER PUT the original plan.
+    return
+  }
+  void onSave()
+}
+
+// --- Save / Save & Sync ---
 async function onSave() {
-  if (saving.value) return
-  if (!editingId.value && createdWithoutId.value) {
+  if (saveAsNewOpen.value) return
+  if (saving.value || saveAsNewBusy.value) return
+  if (createdWithoutId.value) {
     showToast('套餐已创建但未返回可靠 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
     return
   }
+
   savedMessage.value = ''
-  if (!draft.name.trim()) {
-    showToast('请输入套餐名称', 'error')
+  actionError.value = ''
+
+  const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
+  if (!check.valid || check.rateValue === undefined) {
+    actionError.value = check.error
+    showToast(check.error, 'error')
     return
   }
-  if (!trafficRateCheck.value.valid) {
-    showToast(trafficRateCheck.value.error, 'error')
-    return
+
+  const normalizedDraft = {
+    ...draft,
+    traffic_rate: check.rateValue,
+    traffic_limit_gb: Number(draft.traffic_limit_gb),
+    valid_days: Number(draft.valid_days),
+    device_limit: Number(draft.device_limit),
   }
-  const limitGb = Number(draft.traffic_limit_gb)
-  const validDays = Number(draft.valid_days)
-  const devLimit = Number(draft.device_limit)
-  if (!Number.isFinite(limitGb) || limitGb < 0) {
-    showToast('流量上限不能小于 0', 'error')
-    return
-  }
-  if (!Number.isFinite(validDays) || validDays < 0 || !Number.isInteger(validDays)) {
-    showToast('有效天数必须为非负整数', 'error')
-    return
-  }
-  if (!Number.isFinite(devLimit) || devLimit < 0 || !Number.isInteger(devLimit)) {
-    showToast('最大设备数必须为非负整数', 'error')
-    return
-  }
-  for (const b of draft.inbound_bindings) {
-    if (!Number.isFinite(Number(b.inbound_id)) || Number(b.inbound_id) < 1) {
-      showToast('绑定的 3x-ui 入站 ID 必须为正整数', 'error')
+  const payload = buildPlanSubmitPayload(normalizedDraft)
+
+  if (editingId.value) {
+    const submitSignature = buildPlanPreviewSignature(editingId.value, payload)
+    const gate = evaluateOriginalPlanSaveGate({
+      editingId: editingId.value,
+      saveAsNewOpen: saveAsNewOpen.value,
+      createdWithoutId: createdWithoutId.value,
+      previewPending: previewState.pending,
+      previewLoading: previewState.loading,
+      previewError: previewState.error,
+      previewData: previewState.data,
+      previewMatchedSignature: previewState.matchedSignature,
+      currentSignature: submitSignature,
+    })
+    if (!gate.allowed) {
+      actionError.value = gate.reason
+      showToast(gate.reason, 'error')
+      if (gate.needsPreviewRefresh && !previewState.loading) {
+        void requestPlanPreviewNow()
+      }
       return
     }
-  }
-  draft.traffic_rate = trafficRateCheck.value.value
-  draft.traffic_limit_gb = limitGb
-  draft.valid_days = validDays
-  draft.device_limit = devLimit
-  trafficRateInput.value = String(Number(draft.traffic_rate.toFixed(1)))
-
-  const submittedMainSnapshot = serializePlanMainDraft()
-  const payload = {
-    name: draft.name,
-    description: draft.description,
-    traffic_limit_gb: draft.traffic_limit_gb,
-    traffic_rate: draft.traffic_rate,
-    valid_days: draft.valid_days,
-    device_limit: draft.device_limit,
-    reset_cycle: draft.reset_cycle,
-    inbound_bindings: draft.inbound_bindings.map((b) => ({ ...b })),
   }
 
   saving.value = true
   try {
+    draft.traffic_rate = normalizedDraft.traffic_rate
+    draft.traffic_limit_gb = normalizedDraft.traffic_limit_gb
+    draft.valid_days = normalizedDraft.valid_days
+    draft.device_limit = normalizedDraft.device_limit
+    trafficRateInput.value = String(Number(draft.traffic_rate.toFixed(1)))
+
+    const submittedMainSnapshot = serializePlanMainDraft()
+
     if (editingId.value) {
-      await apiPut<{ plan?: Plan }>(`/api/admin/plans/${editingId.value}`, payload)
-      cleanSnapshot.value = submittedMainSnapshot
-      if (serializePlanMainDraft() === submittedMainSnapshot && !hasUnappliedBatchInput.value) {
-        savedMessage.value = `套餐 #${editingId.value} 已保存，可继续编辑或点击右上角 × 关闭`
+      const targetId = editingId.value
+      const res = await apiPut<{ plan?: Plan }>(`/api/admin/plans/${targetId}`, payload)
+      if (unmounted) return
+      originalEditingName.value = res?.plan?.name || draft.name.trim()
+      if (draft.binding_mode === 'nodes') {
+        originalLegacyBindings.value = []
+        legacyUnmatchedIds.value = []
       }
-      showToast(hasUnappliedBatchInput.value ? '套餐已更新（批量入口文本框仍有未追加内容）' : '套餐已更新')
+      cleanSnapshot.value = submittedMainSnapshot
+      if (serializePlanMainDraft() === submittedMainSnapshot && !hasUnappliedSaveAsNewInput.value) {
+        savedMessage.value = `套餐 #${targetId} 已保存并同步，可继续编辑或点击右上角 × 关闭`
+      }
+      showToast('套餐已保存并同步')
+      invalidatePlanPreview(false)
+      await loadAll(true)
+      if (!unmounted && showModal.value && editingId.value === targetId && !saveAsNewOpen.value) {
+        void requestPlanPreviewNow()
+      }
     } else {
       const res = await apiPost<{ plan?: Plan }>('/api/admin/plans', payload)
+      if (unmounted) return
       if (isReliableEntityId(res?.plan?.id)) {
         editingId.value = res.plan.id
+        originalEditingName.value = res.plan.name || draft.name.trim()
       } else {
         createdWithoutId.value = true
       }
       cleanSnapshot.value = submittedMainSnapshot
-      if (serializePlanMainDraft() === submittedMainSnapshot && !hasUnappliedBatchInput.value) {
+      if (serializePlanMainDraft() === submittedMainSnapshot) {
         savedMessage.value = editingId.value
           ? `套餐已创建（#${editingId.value}），继续修改并保存将更新此套餐`
           : '套餐已创建，但服务端未返回套餐 ID；为防重复创建，请点击右上角 × 关闭后从列表重新进入编辑'
@@ -778,16 +1352,136 @@ async function onSave() {
       showToast(
         createdWithoutId.value
           ? '套餐已创建（未返回套餐 ID，请关闭后从列表重新进入编辑）'
-          : hasUnappliedBatchInput.value
-            ? '套餐已创建（批量入口文本框仍有未追加内容）'
-            : '套餐已创建',
+          : '套餐已创建',
       )
+      await loadAll(true)
+      if (!unmounted && showModal.value && editingId.value && !createdWithoutId.value) {
+        void requestPlanPreviewNow()
+      }
     }
-    await load()
   } catch (err: any) {
-    showToast(err?.message || '保存失败', 'error')
+    const msg = err?.message || '保存套餐失败'
+    actionError.value = msg
+    showToast(msg, 'error')
   } finally {
     saving.value = false
+  }
+}
+
+// --- Save As New Plan (mutually exclusive mode; POST /api/admin/plans only, never PUT) ---
+function openSaveAsNewPanel() {
+  if (isBusy.value || createdWithoutId.value) return
+  actionError.value = ''
+  saveAsNewError.value = ''
+  // Cancel any in-flight original-plan preview when entering Save-As-New mode
+  invalidatePlanPreview(false)
+  const base = (draft.name || originalEditingName.value || '套餐').trim()
+  saveAsNewName.value = `${base} - 新版`
+  saveAsNewOpen.value = true
+}
+
+function closeSaveAsNewPanel() {
+  if (isBusy.value) return
+  saveAsNewOpen.value = false
+  saveAsNewName.value = ''
+  saveAsNewError.value = ''
+  actionError.value = ''
+  if (showModal.value && editingId.value && !createdWithoutId.value) {
+    void requestPlanPreviewNow()
+  }
+}
+
+async function onSaveAsNew() {
+  if (saving.value || saveAsNewBusy.value) return
+  if (createdWithoutId.value) {
+    showToast('套餐已创建但未返回可靠 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
+    return
+  }
+
+  saveAsNewError.value = ''
+  actionError.value = ''
+  savedMessage.value = ''
+
+  const nameErr = validateSaveAsNewName(saveAsNewName.value, originalEditingName.value, plans.value)
+  if (nameErr) {
+    saveAsNewError.value = nameErr
+    showToast(nameErr, 'error')
+    return
+  }
+
+  const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes, saveAsNewName.value)
+  if (!check.valid || check.rateValue === undefined) {
+    saveAsNewError.value = check.error
+    showToast(check.error, 'error')
+    return
+  }
+
+  const sourceEditingId = editingId.value
+  const newName = saveAsNewName.value.trim()
+  const payload = buildPlanSubmitPayload(
+    {
+      ...draft,
+      traffic_rate: check.rateValue,
+      traffic_limit_gb: Number(draft.traffic_limit_gb),
+      valid_days: Number(draft.valid_days),
+      device_limit: Number(draft.device_limit),
+    },
+    newName,
+  )
+
+  saveAsNewBusy.value = true
+  try {
+    const res = await apiPost<{ plan?: Plan }>('/api/admin/plans', payload)
+    if (unmounted) return
+
+    const createdId = res?.plan?.id
+    const hasReliableNewId = isReliableEntityId(createdId) && createdId !== sourceEditingId
+
+    // Always clear original-plan preview and leave Save-As-New mode only on confirmed creation
+    resetPreviewState()
+    saveAsNewOpen.value = false
+    saveAsNewName.value = ''
+    saveAsNewError.value = ''
+
+    draft.name = newName
+    draft.traffic_rate = check.rateValue
+    draft.traffic_limit_gb = Number(draft.traffic_limit_gb)
+    draft.valid_days = Number(draft.valid_days)
+    draft.device_limit = Number(draft.device_limit)
+    trafficRateInput.value = String(Number(check.rateValue.toFixed(1)))
+
+    if (hasReliableNewId) {
+      editingId.value = createdId
+      originalEditingName.value = res?.plan?.name || newName
+      if (draft.binding_mode === 'nodes') {
+        originalLegacyBindings.value = []
+        legacyUnmatchedIds.value = []
+      }
+      cleanSnapshot.value = serializePlanMainDraft()
+      savedMessage.value = `已另存为新套餐「${originalEditingName.value}」（#${editingId.value}），原套餐未受影响；继续保存将更新此新套餐`
+      showToast(`已另存为新套餐「${originalEditingName.value}」`)
+    } else {
+      // Detach from original plan ID so subsequent actions can NEVER touch the original plan
+      editingId.value = null
+      originalEditingName.value = ''
+      createdWithoutId.value = true
+      cleanSnapshot.value = serializePlanMainDraft()
+      savedMessage.value = `已另存为新套餐「${newName}」，但服务端未返回可靠新套餐 ID（原套餐未受影响）；请点击右上角 × 关闭后从列表重新进入`
+      showToast('已另存为新套餐（未返回可靠新套餐 ID，请关闭后从列表重新进入）')
+    }
+
+    await loadAll(true)
+    if (!unmounted && showModal.value && editingId.value && !createdWithoutId.value) {
+      void requestPlanPreviewNow()
+    }
+  } catch (err: any) {
+    // Stay in Save-As-New mode on failure so user never accidentally PUTs the original plan
+    const msg = err?.message || '另存为新套餐失败'
+    saveAsNewError.value = msg
+    actionError.value = msg
+    showToast(msg, 'error')
+  } finally {
+    saveAsNewBusy.value = false
   }
 }
 
@@ -796,14 +1490,18 @@ async function onDelete(p: Plan) {
   try {
     await apiDelete(`/api/admin/plans/${p.id}`)
     showToast('套餐已删除')
-    await load()
+    await loadAll(true)
   } catch (err: any) {
     showToast(err?.message || '删除失败', 'error')
   }
 }
 
-onMounted(() => load())
+onMounted(() => {
+  void loadAll()
+})
+
 onBeforeUnmount(() => {
   unmounted = true
+  resetPreviewState()
 })
 </script>

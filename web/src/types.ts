@@ -120,9 +120,63 @@ export interface Plan {
   valid_days: number
   device_limit: number
   reset_cycle: 'monthly' | 'every_30d' | 'none'
+  node_ids?: number[]
   inbound_bindings: PlanInboundBinding[]
   created_at?: string
   updated_at?: string
+}
+
+export type NodeCatalogMode = 'direct' | 'cf_domain' | 'cf_pool' | 'unconfigured'
+
+export interface NodeCatalogItem {
+  inbound_id: number
+  name: string
+  mode: NodeCatalogMode
+  host: string
+  port: number
+  enabled: boolean
+  ready: boolean
+  reason: string
+  node_count: number
+  bindings: PlanInboundBinding[]
+}
+
+export interface CFPoolConfig {
+  addresses: string[]
+  source_url: string
+  auto_refresh: boolean
+  interval_hours: number
+  last_success_at?: string
+  last_error?: string
+  ref_count: number
+}
+
+export interface NodeCatalogResponse {
+  nodes: NodeCatalogItem[]
+  pool: CFPoolConfig
+}
+
+export interface NodeCatalogUpdatePayload {
+  name: string
+  mode: NodeCatalogMode
+  host: string
+  port: number
+  overrides?: Partial<PlanInboundBinding>
+}
+
+export interface CFPoolUpdatePayload {
+  addresses: string[]
+  source_url: string
+  auto_refresh: boolean
+  interval_hours: number
+}
+
+export interface PlanPreviewResponse {
+  affected_users: number
+  over_quota_users: number
+  added_inbound_ids: number[]
+  removed_inbound_ids: number[]
+  warnings: string[]
 }
 
 export interface User {
