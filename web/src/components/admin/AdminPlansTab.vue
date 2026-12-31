@@ -1,7 +1,7 @@
 <template>
   <div class="plans-page" data-testid="admin-plans-page">
     <!-- 顶部紧凑统计摘要卡 -->
-    <div class="summary-strip cols-3">
+    <div class="summary-strip cols-3 plans-summary-strip">
       <div class="summary-item">
         <div class="summary-label">套餐总数</div>
         <div class="summary-value">{{ plans.length }}</div>
@@ -129,7 +129,7 @@
         {{ actionError }}
       </div>
 
-      <form novalidate @submit.prevent="onSave">
+      <form novalidate @submit.prevent="onFormSubmit">
         <fieldset :disabled="isBusy || createdWithoutId" class="panel-form-fieldset">
           <!-- 常显核心配额表单：名称、流量额度、流量倍率、流量重置、有效期、设备上限 -->
           <div class="grid-3 plan-core-fields">
@@ -218,7 +218,7 @@
               placeholder="例如：适用日常办公与团队成员接入"
               data-testid="input-plan-description"
             />
-            <div class="form-hint">流量倍率支持 1.0–20.0（最多 1 位小数），调整后新流量按新倍率结算。</div>
+            <div class="form-hint">倍率最多 1 位小数，新流量按新倍率结算。</div>
           </div>
 
           <!-- =========================================================
@@ -229,7 +229,7 @@
               <div>
                 <strong style="font-size: 14px;">可用节点</strong>
                 <div class="form-hint" style="margin: 2px 0 0;">
-                  仅勾选已在入站管理中配置好的节点，每条入站至多勾选一次；支持纯直连、纯 CF 或混合组合。
+                  勾选已配置节点（每条入站至多一次），支持纯直连、纯 CF 或混合。
                 </div>
               </div>
               <div class="btn-group">
@@ -388,19 +388,12 @@
                       </span>
                       <span v-if="!isNodeSelectable(node)" class="badge badge-warning">不可选</span>
                     </div>
-                    <div class="plan-node-sub">
-                      <template v-if="node.mode === 'cf_pool'">
-                        CF 地址池 · {{ catalog.pool.addresses.length }} 个地址
-                        <span v-if="node.host" class="mono">（{{ node.host }}:{{ node.port || 443 }}）</span>
-                      </template>
-                      <template v-else-if="node.mode === 'cf_domain'">
-                        CF 业务域名 · <span class="mono">{{ node.host || '未配置' }}:{{ node.port || 443 }}</span>
+                    <div v-if="node.mode !== 'unconfigured'" class="plan-node-sub mono">
+                      <template v-if="node.mode === 'cf_pool' || node.mode === 'cf_domain'">
+                        {{ node.host ? `${node.host}:${node.port || 443}` : '未填业务域名' }}
                       </template>
                       <template v-else-if="node.mode === 'direct'">
-                        直连 · <span class="mono">{{ node.host || '未配置' }}:{{ node.port }}</span>
-                      </template>
-                      <template v-else>
-                        尚未在入站管理中配置对外接入
+                        {{ node.host ? `${node.host}:${node.port}` : '未填直连地址' }}
                       </template>
                     </div>
                     <div v-if="!isNodeSelectable(node)" class="plan-node-reason">
@@ -449,30 +442,37 @@
 
           <!-- =========================================================
                编辑套餐时的原套餐影响预览（POST /api/admin/plans/{id}/preview）
+               仅编辑原套餐时需要；进入另存为新套餐模式后隐藏并不阻塞另存
                ========================================================= -->
-          <div v-if="editingId" class="plan-impact-box" data-testid="plan-impact-preview-box">
+          <div v-if="editingId && !saveAsNewOpen" class="plan-impact-box" data-testid="plan-impact-preview-box">
             <div class="plan-impact-header">
               <strong>保存前影响预览（原套餐 #{{ editingId }}）</strong>
               <button
                 type="button"
                 class="text-action-btn"
                 :disabled="previewState.loading"
+                data-testid="btn-plan-preview-refresh"
                 @click="requestPlanPreviewNow"
               >
                 {{ previewState.loading ? '计算中...' : '重新计算' }}
               </button>
             </div>
 
-            <div v-if="previewState.loading && !previewState.data" class="form-hint" style="margin: 4px 0 0;">
-              正在计算对已绑定成员的同步影响...
+            <div v-if="previewState.pending || previewState.loading" class="form-hint" style="margin: 6px 0 0;" data-testid="plan-preview-loading">
+              {{ previewState.pending ? '配置已变更，正在重新计算对已绑定成员的同步影响...' : '正在计算对已绑定成员的同步影响...' }}
             </div>
 
             <div v-else-if="previewState.error" class="banner banner-danger" style="margin: 8px 0 0;" data-testid="plan-preview-error">
-              <div style="flex: 1;">影响预览失败：{{ previewState.error }}</div>
-              <button type="button" class="btn btn-sm" @click="requestPlanPreviewNow">重试</button>
+              <div style="flex: 1;">
+                <div>影响预览失败：{{ previewState.error }}</div>
+                <div style="font-size: 12px; opacity: 0.9; margin-top: 2px;">
+                  未获取有效预览前不可直接「保存并同步」；可点击重试，或改用「另存为新套餐」。
+                </div>
+              </div>
+              <button type="button" class="btn btn-sm" data-testid="btn-plan-preview-retry" @click="requestPlanPreviewNow">重试</button>
             </div>
 
-            <div v-else-if="previewState.data" class="plan-impact-body" aria-live="polite" data-testid="plan-preview-result">
+            <div v-else-if="previewState.data && isEditPreviewReady" class="plan-impact-body" aria-live="polite" data-testid="plan-preview-result">
               <div class="plan-impact-metrics">
                 <span class="badge badge-info mono">
                   影响已绑定成员：{{ previewState.data.affected_users }} 人
@@ -505,28 +505,36 @@
               </ul>
 
               <div class="form-hint" style="margin: 6px 0 0;">
-                「保存并同步」会更新原套餐并同步已绑定成员（保留已用流量、到期日和订阅链接）；如仅给新成员使用，请点击下方「另存为新套餐」。
+                「保存并同步」会更新原套餐并同步已绑定成员（保留已用流量与到期日）；仅给新成员使用请选「另存为新套餐」。
               </div>
+            </div>
+
+            <div v-else class="form-hint" style="margin: 6px 0 0;" data-testid="plan-preview-stale">
+              尚未获取与当前配置匹配的影响预览，请点击右上角「重新计算」。
             </div>
           </div>
 
           <!-- =========================================================
-               另存为新套餐面板（POST /api/admin/plans，绝不走 PUT）
+               另存为新套餐面板（互斥模式：仅 POST /api/admin/plans，绝不走 PUT）
                ========================================================= -->
           <div v-if="editingId && saveAsNewOpen" class="plan-save-as-box" data-testid="plan-save-as-panel">
             <div class="plan-save-as-head">
-              <strong>另存为新套餐</strong>
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <strong>另存为新套餐</strong>
+                <span class="badge badge-info">原套餐已锁定</span>
+              </div>
               <button
                 type="button"
                 class="text-action-btn"
                 :disabled="isBusy"
+                data-testid="btn-exit-save-as-new"
                 @click="closeSaveAsNewPanel"
               >
-                收起
+                退出另存
               </button>
             </div>
             <div class="form-hint" style="margin: 0 0 8px;">
-              将使用当前表单配置创建一个全新套餐（POST），不会修改原套餐「{{ originalEditingName }}」或触发原套餐存量成员同步。
+              当前处于另存模式，原套餐「{{ originalEditingName }}」不会修改或同步；点击下方按钮将新建独立套餐（POST）。如需修改原套餐，请先退出另存。
             </div>
             <div class="plan-save-as-row">
               <input
@@ -551,34 +559,47 @@
             </div>
           </div>
 
-          <!-- 底部操作栏（无取消/关闭按钮，仅右上角 × 关闭） -->
+          <!-- 底部操作栏（无取消/关闭按钮，仅右上角 × 关闭；另存模式与原套餐保存严格互斥） -->
           <div class="btn-group plan-footer-actions">
-            <button
-              v-if="editingId && !saveAsNewOpen"
-              type="button"
-              class="btn"
-              :disabled="isBusy || createdWithoutId"
-              data-testid="btn-open-save-as-new"
-              @click="openSaveAsNewPanel"
-            >
-              另存为新套餐
-            </button>
-            <button
-              type="submit"
-              class="btn btn-primary"
-              :disabled="isBusy || createdWithoutId"
-              data-testid="btn-plan-save-submit"
-            >
-              {{
-                saving
-                  ? '保存中...'
-                  : createdWithoutId
-                    ? '已创建（请关闭后重新进入编辑）'
-                    : editingId
-                      ? '保存并同步'
-                      : '创建套餐'
-              }}
-            </button>
+            <template v-if="editingId && saveAsNewOpen">
+              <button
+                type="button"
+                class="btn"
+                :disabled="isBusy"
+                data-testid="btn-footer-exit-save-as-new"
+                @click="closeSaveAsNewPanel"
+              >
+                退出另存，返回编辑原套餐
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-if="editingId"
+                type="button"
+                class="btn"
+                :disabled="isBusy || createdWithoutId"
+                data-testid="btn-open-save-as-new"
+                @click="openSaveAsNewPanel"
+              >
+                另存为新套餐
+              </button>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                :disabled="isBusy || createdWithoutId || (Boolean(editingId) && !isEditPreviewReady)"
+                data-testid="btn-plan-save-submit"
+              >
+                {{
+                  saving
+                    ? '保存中...'
+                    : createdWithoutId
+                      ? '已创建（请关闭后重新进入编辑）'
+                      : editingId
+                        ? '保存并同步'
+                        : '创建套餐'
+                }}
+              </button>
+            </template>
           </div>
         </fieldset>
       </form>
@@ -608,11 +629,13 @@ import {
   normalizeNodeCatalogResponse,
 } from '../../utils/nodeCatalog'
 import {
+  buildPlanPreviewSignature,
   buildPlanSubmitPayload,
   computePlanNodePreview,
   computePresetNodeIds,
   deduplicateNodeIds,
   detectPlanBindingMode,
+  evaluateOriginalPlanSaveGate,
   extractMigratableNodeIdsFromLegacy,
   formatInboundIdLabels,
   getNodeUnavailableReason,
@@ -621,6 +644,7 @@ import {
   matchesPresetSelection,
   parseTrafficRate,
   toggleNodeIdSelection,
+  validatePlanPreviewResponse,
   validatePlanSave,
   validateSaveAsNewName,
   type PlanBindingMode,
@@ -639,8 +663,11 @@ const catalog = ref<NodeCatalogResponse>(
 
 let unmounted = false
 let loadSeq = 0
+let plansLoadSeq = 0
+let catalogLoadSeq = 0
 let previewSeq = 0
 let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewAbortController: AbortController | null = null
 
 const keyword = ref('')
 const refreshing = ref(false)
@@ -694,13 +721,17 @@ const trafficRateInput = ref('1')
 
 // --- Preview state (POST /api/admin/plans/{id}/preview) ---
 const previewState = reactive<{
+  pending: boolean
   loading: boolean
   error: string
   data: PlanPreviewResponse | null
+  matchedSignature: string
 }>({
+  pending: false,
   loading: false,
   error: '',
   data: null,
+  matchedSignature: '',
 })
 
 // --- Catalog derived ---
@@ -743,6 +774,45 @@ const previewAddedLabels = computed(() =>
 )
 const previewRemovedLabels = computed(() =>
   formatInboundIdLabels(previewState.data?.removed_inbound_ids, catalog.value.nodes),
+)
+
+const currentEditPreviewSignature = computed(() => {
+  if (!showModal.value || !editingId.value || saveAsNewOpen.value) return ''
+  const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
+  if (!check.valid || check.rateValue === undefined) return ''
+  const payload = buildPlanSubmitPayload({
+    ...draft,
+    traffic_rate: check.rateValue,
+  })
+  return buildPlanPreviewSignature(editingId.value, payload)
+})
+
+const isEditPreviewReady = computed(() => {
+  if (!editingId.value) return true
+  const gate = evaluateOriginalPlanSaveGate({
+    editingId: editingId.value,
+    saveAsNewOpen: saveAsNewOpen.value,
+    createdWithoutId: createdWithoutId.value,
+    previewPending: previewState.pending,
+    previewLoading: previewState.loading,
+    previewError: previewState.error,
+    previewData: previewState.data,
+    previewMatchedSignature: previewState.matchedSignature,
+    currentSignature: currentEditPreviewSignature.value,
+  })
+  return gate.allowed
+})
+
+const catalogReadinessSignature = computed(() =>
+  serializeBaseline(
+    catalog.value.nodes.map((n) => ({
+      id: n.inbound_id,
+      mode: n.mode,
+      ready: n.ready,
+      enabled: n.enabled,
+      count: n.node_count,
+    })),
+  ),
 )
 
 // --- Table stats & filtering ---
@@ -813,11 +883,35 @@ watch(
     ) {
       savedMessage.value = ''
     }
-    if (showModal.value && editingId.value && nextMain !== prevMain) {
-      schedulePlanPreview()
+    if (
+      showModal.value &&
+      editingId.value &&
+      nextMain !== prevMain &&
+      !saving.value &&
+      !saveAsNewBusy.value
+    ) {
+      if (saveAsNewOpen.value) {
+        invalidatePlanPreview(false)
+      } else {
+        schedulePlanPreview()
+      }
     }
   },
 )
+
+watch(catalogReadinessSignature, (next, prev) => {
+  if (
+    prev &&
+    next !== prev &&
+    showModal.value &&
+    editingId.value &&
+    !saveAsNewOpen.value &&
+    !saving.value &&
+    !saveAsNewBusy.value
+  ) {
+    schedulePlanPreview()
+  }
+})
 
 const trafficRateCheck = computed(() => parseTrafficRate(trafficRateInput.value))
 const trafficRateError = computed(() => trafficRateCheck.value.error)
@@ -843,38 +937,54 @@ function normalizeBinding(b: Partial<PlanInboundBinding>): PlanInboundBinding {
   }
 }
 
-// --- Loaders ---
+// --- Loaders (monotonic sequence guards prevent stale/out-of-order overwrites) ---
 async function loadPlans(force = false) {
+  const seq = ++plansLoadSeq
   loadError.value = ''
   try {
     const res = await apiGetCached<{ plans: Plan[] }>('/api/admin/plans', {
       force,
       onRevalidate: (fresh) => {
-        if (!unmounted) plans.value = fresh.plans || []
+        if (!unmounted && seq === plansLoadSeq) {
+          plans.value = fresh.plans || []
+        }
       },
     })
-    if (!unmounted) plans.value = res.plans || []
+    if (!unmounted && seq === plansLoadSeq) {
+      plans.value = res.plans || []
+    }
   } catch (err: any) {
-    loadError.value = err?.message || '读取套餐失败'
-    showToast(loadError.value, 'error')
+    if (!unmounted && seq === plansLoadSeq) {
+      loadError.value = err?.message || '读取套餐失败'
+      showToast(loadError.value, 'error')
+    }
   }
 }
 
 async function loadCatalog(force = false) {
+  const seq = ++catalogLoadSeq
   catalogLoading.value = true
   catalogError.value = ''
   try {
     const res = await apiGetCached<NodeCatalogResponse>('/api/admin/node-catalog', {
       force,
       onRevalidate: (fresh) => {
-        if (!unmounted) catalog.value = normalizeNodeCatalogResponse(fresh)
+        if (!unmounted && seq === catalogLoadSeq) {
+          catalog.value = normalizeNodeCatalogResponse(fresh)
+        }
       },
     })
-    if (!unmounted) catalog.value = normalizeNodeCatalogResponse(res)
+    if (!unmounted && seq === catalogLoadSeq) {
+      catalog.value = normalizeNodeCatalogResponse(res)
+    }
   } catch (err: any) {
-    if (!unmounted) catalogError.value = err?.message || '读取节点目录失败'
+    if (!unmounted && seq === catalogLoadSeq) {
+      catalogError.value = err?.message || '读取节点目录失败'
+    }
   } finally {
-    if (!unmounted) catalogLoading.value = false
+    if (!unmounted && seq === catalogLoadSeq) {
+      catalogLoading.value = false
+    }
   }
 }
 
@@ -895,16 +1005,30 @@ function clearPreviewTimer() {
   }
 }
 
-function resetPreviewState() {
+function abortPreviewRequest() {
+  if (previewAbortController) {
+    previewAbortController.abort()
+    previewAbortController = null
+  }
+}
+
+function invalidatePlanPreview(pending = false) {
   clearPreviewTimer()
   previewSeq++
+  abortPreviewRequest()
+  previewState.pending = pending
   previewState.loading = false
   previewState.error = ''
   previewState.data = null
+  previewState.matchedSignature = ''
+}
+
+function resetPreviewState() {
+  invalidatePlanPreview(false)
 }
 
 function closeModal() {
-  clearPreviewTimer()
+  resetPreviewState()
   showModal.value = false
   editingId.value = null
   originalEditingName.value = ''
@@ -917,7 +1041,6 @@ function closeModal() {
   savedMessage.value = ''
   actionError.value = ''
   cleanSnapshot.value = ''
-  resetPreviewState()
 }
 
 function navigateFromModal(targetPath: string) {
@@ -1029,27 +1152,38 @@ function restoreLegacyMode() {
 
 // --- Edit Preview (POST /api/admin/plans/{id}/preview) ---
 function schedulePlanPreview() {
-  clearPreviewTimer()
-  if (!showModal.value || !editingId.value) return
+  // Immediately clear stale result & invalidate any in-flight preview response!
+  invalidatePlanPreview(false)
+  if (!showModal.value || !editingId.value || saveAsNewOpen.value) return
+
+  const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
+  if (!check.valid || check.rateValue === undefined) {
+    previewState.error = check.error
+    return
+  }
+
+  previewState.pending = true
   previewTimer = setTimeout(() => {
+    previewTimer = null
     void requestPlanPreviewNow()
   }, 280)
 }
 
 async function requestPlanPreviewNow() {
-  clearPreviewTimer()
+  // Always invalidate prior timer, seq, and in-flight fetch before even checking validation!
+  invalidatePlanPreview(false)
   const targetId = editingId.value
-  if (!showModal.value || !targetId) return
+  if (!showModal.value || !targetId || saveAsNewOpen.value) return
 
   const check = validatePlanSave(draft, trafficRateInput.value, catalog.value.nodes)
   if (!check.valid || check.rateValue === undefined) {
-    previewState.loading = false
-    previewState.data = null
     previewState.error = check.error
     return
   }
 
-  const seq = ++previewSeq
+  const seq = previewSeq
+  const controller = new AbortController()
+  previewAbortController = controller
   previewState.loading = true
   previewState.error = ''
 
@@ -1057,33 +1191,74 @@ async function requestPlanPreviewNow() {
     ...draft,
     traffic_rate: check.rateValue,
   })
+  const requestSignature = buildPlanPreviewSignature(targetId, payload)
 
   try {
-    const res = await apiPost<PlanPreviewResponse>(`/api/admin/plans/${targetId}/preview`, payload)
-    if (unmounted || !showModal.value || editingId.value !== targetId || seq !== previewSeq) return
-    previewState.data = {
-      affected_users: Number(res?.affected_users) || 0,
-      over_quota_users: Number(res?.over_quota_users) || 0,
-      added_inbound_ids: Array.isArray(res?.added_inbound_ids) ? res.added_inbound_ids : [],
-      removed_inbound_ids: Array.isArray(res?.removed_inbound_ids) ? res.removed_inbound_ids : [],
-      warnings: Array.isArray(res?.warnings) ? res.warnings : [],
+    const res = await apiPost<PlanPreviewResponse>(
+      `/api/admin/plans/${targetId}/preview`,
+      payload,
+      { signal: controller.signal },
+    )
+    if (
+      unmounted ||
+      !showModal.value ||
+      editingId.value !== targetId ||
+      saveAsNewOpen.value ||
+      seq !== previewSeq
+    ) {
+      return
     }
+    if (currentEditPreviewSignature.value !== requestSignature) {
+      return
+    }
+    const validated = validatePlanPreviewResponse(res)
+    if (!validated.valid || !validated.data) {
+      previewState.data = null
+      previewState.matchedSignature = ''
+      previewState.error = validated.error
+      return
+    }
+    previewState.data = validated.data
+    previewState.matchedSignature = requestSignature
     previewState.error = ''
   } catch (err: any) {
-    if (unmounted || !showModal.value || editingId.value !== targetId || seq !== previewSeq) return
+    if (
+      unmounted ||
+      !showModal.value ||
+      editingId.value !== targetId ||
+      saveAsNewOpen.value ||
+      seq !== previewSeq
+    ) {
+      return
+    }
     previewState.data = null
+    previewState.matchedSignature = ''
     previewState.error = err?.message || '无法获取同步影响预览，请稍后重试'
   } finally {
+    if (previewAbortController === controller) {
+      previewAbortController = null
+    }
     if (!unmounted && seq === previewSeq) {
       previewState.loading = false
+      previewState.pending = false
     }
   }
 }
 
+// --- Form submit dispatcher (strictly isolated when Save-As-New mode is open) ---
+function onFormSubmit() {
+  if (saveAsNewOpen.value) {
+    // In Save-As-New mode, form submission / Enter in main form fields must NEVER PUT the original plan.
+    return
+  }
+  void onSave()
+}
+
 // --- Save / Save & Sync ---
 async function onSave() {
+  if (saveAsNewOpen.value) return
   if (saving.value || saveAsNewBusy.value) return
-  if (!editingId.value && createdWithoutId.value) {
+  if (createdWithoutId.value) {
     showToast('套餐已创建但未返回可靠 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
     return
   }
@@ -1098,19 +1273,52 @@ async function onSave() {
     return
   }
 
-  draft.traffic_rate = check.rateValue
-  draft.traffic_limit_gb = Number(draft.traffic_limit_gb)
-  draft.valid_days = Number(draft.valid_days)
-  draft.device_limit = Number(draft.device_limit)
-  trafficRateInput.value = String(Number(draft.traffic_rate.toFixed(1)))
+  const normalizedDraft = {
+    ...draft,
+    traffic_rate: check.rateValue,
+    traffic_limit_gb: Number(draft.traffic_limit_gb),
+    valid_days: Number(draft.valid_days),
+    device_limit: Number(draft.device_limit),
+  }
+  const payload = buildPlanSubmitPayload(normalizedDraft)
 
-  const submittedMainSnapshot = serializePlanMainDraft()
-  const payload = buildPlanSubmitPayload(draft)
+  if (editingId.value) {
+    const submitSignature = buildPlanPreviewSignature(editingId.value, payload)
+    const gate = evaluateOriginalPlanSaveGate({
+      editingId: editingId.value,
+      saveAsNewOpen: saveAsNewOpen.value,
+      createdWithoutId: createdWithoutId.value,
+      previewPending: previewState.pending,
+      previewLoading: previewState.loading,
+      previewError: previewState.error,
+      previewData: previewState.data,
+      previewMatchedSignature: previewState.matchedSignature,
+      currentSignature: submitSignature,
+    })
+    if (!gate.allowed) {
+      actionError.value = gate.reason
+      showToast(gate.reason, 'error')
+      if (gate.needsPreviewRefresh && !previewState.loading) {
+        void requestPlanPreviewNow()
+      }
+      return
+    }
+  }
 
   saving.value = true
   try {
+    draft.traffic_rate = normalizedDraft.traffic_rate
+    draft.traffic_limit_gb = normalizedDraft.traffic_limit_gb
+    draft.valid_days = normalizedDraft.valid_days
+    draft.device_limit = normalizedDraft.device_limit
+    trafficRateInput.value = String(Number(draft.traffic_rate.toFixed(1)))
+
+    const submittedMainSnapshot = serializePlanMainDraft()
+
     if (editingId.value) {
-      const res = await apiPut<{ plan?: Plan }>(`/api/admin/plans/${editingId.value}`, payload)
+      const targetId = editingId.value
+      const res = await apiPut<{ plan?: Plan }>(`/api/admin/plans/${targetId}`, payload)
+      if (unmounted) return
       originalEditingName.value = res?.plan?.name || draft.name.trim()
       if (draft.binding_mode === 'nodes') {
         originalLegacyBindings.value = []
@@ -1118,13 +1326,17 @@ async function onSave() {
       }
       cleanSnapshot.value = submittedMainSnapshot
       if (serializePlanMainDraft() === submittedMainSnapshot && !hasUnappliedSaveAsNewInput.value) {
-        savedMessage.value = `套餐 #${editingId.value} 已保存并同步，可继续编辑或点击右上角 × 关闭`
+        savedMessage.value = `套餐 #${targetId} 已保存并同步，可继续编辑或点击右上角 × 关闭`
       }
       showToast('套餐已保存并同步')
+      invalidatePlanPreview(false)
       await loadAll(true)
-      void requestPlanPreviewNow()
+      if (!unmounted && showModal.value && editingId.value === targetId && !saveAsNewOpen.value) {
+        void requestPlanPreviewNow()
+      }
     } else {
       const res = await apiPost<{ plan?: Plan }>('/api/admin/plans', payload)
+      if (unmounted) return
       if (isReliableEntityId(res?.plan?.id)) {
         editingId.value = res.plan.id
         originalEditingName.value = res.plan.name || draft.name.trim()
@@ -1143,7 +1355,7 @@ async function onSave() {
           : '套餐已创建',
       )
       await loadAll(true)
-      if (editingId.value) {
+      if (!unmounted && showModal.value && editingId.value && !createdWithoutId.value) {
         void requestPlanPreviewNow()
       }
     }
@@ -1156,10 +1368,13 @@ async function onSave() {
   }
 }
 
-// --- Save As New Plan (POST /api/admin/plans, never PUT) ---
+// --- Save As New Plan (mutually exclusive mode; POST /api/admin/plans only, never PUT) ---
 function openSaveAsNewPanel() {
   if (isBusy.value || createdWithoutId.value) return
+  actionError.value = ''
   saveAsNewError.value = ''
+  // Cancel any in-flight original-plan preview when entering Save-As-New mode
+  invalidatePlanPreview(false)
   const base = (draft.name || originalEditingName.value || '套餐').trim()
   saveAsNewName.value = `${base} - 新版`
   saveAsNewOpen.value = true
@@ -1170,6 +1385,10 @@ function closeSaveAsNewPanel() {
   saveAsNewOpen.value = false
   saveAsNewName.value = ''
   saveAsNewError.value = ''
+  actionError.value = ''
+  if (showModal.value && editingId.value && !createdWithoutId.value) {
+    void requestPlanPreviewNow()
+  }
 }
 
 async function onSaveAsNew() {
@@ -1197,11 +1416,15 @@ async function onSaveAsNew() {
     return
   }
 
+  const sourceEditingId = editingId.value
   const newName = saveAsNewName.value.trim()
   const payload = buildPlanSubmitPayload(
     {
       ...draft,
       traffic_rate: check.rateValue,
+      traffic_limit_gb: Number(draft.traffic_limit_gb),
+      valid_days: Number(draft.valid_days),
+      device_limit: Number(draft.device_limit),
     },
     newName,
   )
@@ -1209,17 +1432,27 @@ async function onSaveAsNew() {
   saveAsNewBusy.value = true
   try {
     const res = await apiPost<{ plan?: Plan }>('/api/admin/plans', payload)
+    if (unmounted) return
+
+    const createdId = res?.plan?.id
+    const hasReliableNewId = isReliableEntityId(createdId) && createdId !== sourceEditingId
+
+    // Always clear original-plan preview and leave Save-As-New mode only on confirmed creation
+    resetPreviewState()
     saveAsNewOpen.value = false
     saveAsNewName.value = ''
     saveAsNewError.value = ''
 
     draft.name = newName
     draft.traffic_rate = check.rateValue
+    draft.traffic_limit_gb = Number(draft.traffic_limit_gb)
+    draft.valid_days = Number(draft.valid_days)
+    draft.device_limit = Number(draft.device_limit)
     trafficRateInput.value = String(Number(check.rateValue.toFixed(1)))
 
-    if (isReliableEntityId(res?.plan?.id)) {
-      editingId.value = res.plan.id
-      originalEditingName.value = res.plan.name || newName
+    if (hasReliableNewId) {
+      editingId.value = createdId
+      originalEditingName.value = res?.plan?.name || newName
       if (draft.binding_mode === 'nodes') {
         originalLegacyBindings.value = []
         legacyUnmatchedIds.value = []
@@ -1228,17 +1461,21 @@ async function onSaveAsNew() {
       savedMessage.value = `已另存为新套餐「${originalEditingName.value}」（#${editingId.value}），原套餐未受影响；继续保存将更新此新套餐`
       showToast(`已另存为新套餐「${originalEditingName.value}」`)
     } else {
+      // Detach from original plan ID so subsequent actions can NEVER touch the original plan
+      editingId.value = null
+      originalEditingName.value = ''
       createdWithoutId.value = true
       cleanSnapshot.value = serializePlanMainDraft()
-      savedMessage.value = `已另存为新套餐「${newName}」，但服务端未返回套餐 ID；为防重复创建，请点击右上角 × 关闭后从列表重新进入编辑`
-      showToast('已另存为新套餐（未返回套餐 ID，请关闭后从列表重新进入编辑）')
+      savedMessage.value = `已另存为新套餐「${newName}」，但服务端未返回可靠新套餐 ID（原套餐未受影响）；请点击右上角 × 关闭后从列表重新进入`
+      showToast('已另存为新套餐（未返回可靠新套餐 ID，请关闭后从列表重新进入）')
     }
 
     await loadAll(true)
-    if (editingId.value && !createdWithoutId.value) {
+    if (!unmounted && showModal.value && editingId.value && !createdWithoutId.value) {
       void requestPlanPreviewNow()
     }
   } catch (err: any) {
+    // Stay in Save-As-New mode on failure so user never accidentally PUTs the original plan
     const msg = err?.message || '另存为新套餐失败'
     saveAsNewError.value = msg
     actionError.value = msg
@@ -1265,6 +1502,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   unmounted = true
-  clearPreviewTimer()
+  resetPreviewState()
 })
 </script>

@@ -12,6 +12,8 @@ import {
   buildNodeConfigDraft,
   classifyAddressKind,
   deduplicateCFAddresses,
+  evaluateCFPoolRefreshGuard,
+  evaluateCFPoolSaveGuard,
   getInboundTemplate,
   getMissingNodeHints,
   getNextInboundsTabKeyForKeyboard,
@@ -289,7 +291,71 @@ test('normalizeNodeCatalogResponse safely handles partial server payloads', () =
   assert.equal(normalized.pool.ref_count, 2)
 })
 
-test('AdminInboundsTab static audit: two tabs only, no ISP ranking/fake speed test, Portal-only notice, and panel guards', () => {
+test('CF pool manual refresh & save guards prevent implicit PUT and unapplied input loss', () => {
+  const draftBlocked = evaluateCFPoolRefreshGuard({
+    hasDraftChanges: true,
+    hasUnappliedSingleInput: false,
+    hasUnappliedBatchInput: false,
+    savedSourceUrl: 'https://pool.example.com/ips.txt',
+    draftSourceUrl: 'https://pool.example.com/ips.txt',
+  })
+  assert.equal(draftBlocked.allowed, false)
+  assert.equal(draftBlocked.hint, 'save_or_discard_draft')
+
+  const singleBlocked = evaluateCFPoolRefreshGuard({
+    hasDraftChanges: false,
+    hasUnappliedSingleInput: true,
+    hasUnappliedBatchInput: false,
+    savedSourceUrl: 'https://pool.example.com/ips.txt',
+    draftSourceUrl: 'https://pool.example.com/ips.txt',
+  })
+  assert.equal(singleBlocked.allowed, false)
+  assert.equal(singleBlocked.hint, 'apply_or_clear_input')
+
+  const bothBlocked = evaluateCFPoolRefreshGuard({
+    hasDraftChanges: true,
+    hasUnappliedSingleInput: false,
+    hasUnappliedBatchInput: true,
+    savedSourceUrl: 'https://pool.example.com/ips.txt',
+    draftSourceUrl: 'https://pool.example.com/ips.txt',
+  })
+  assert.equal(bothBlocked.allowed, false)
+  assert.equal(bothBlocked.hint, 'both')
+
+  const missingUrl = evaluateCFPoolRefreshGuard({
+    hasDraftChanges: false,
+    hasUnappliedSingleInput: false,
+    hasUnappliedBatchInput: false,
+    savedSourceUrl: '',
+    draftSourceUrl: '',
+  })
+  assert.equal(missingUrl.allowed, false)
+  assert.equal(missingUrl.hint, 'missing_source_url')
+
+  const cleanRefresh = evaluateCFPoolRefreshGuard({
+    hasDraftChanges: false,
+    hasUnappliedSingleInput: false,
+    hasUnappliedBatchInput: false,
+    savedSourceUrl: 'https://pool.example.com/ips.txt',
+    draftSourceUrl: 'https://pool.example.com/ips.txt',
+  })
+  assert.equal(cleanRefresh.allowed, true)
+
+  assert.equal(
+    evaluateCFPoolSaveGuard({ hasUnappliedSingleInput: true, hasUnappliedBatchInput: false }).allowed,
+    false,
+  )
+  assert.equal(
+    evaluateCFPoolSaveGuard({ hasUnappliedSingleInput: false, hasUnappliedBatchInput: true }).allowed,
+    false,
+  )
+  assert.equal(
+    evaluateCFPoolSaveGuard({ hasUnappliedSingleInput: false, hasUnappliedBatchInput: false }).allowed,
+    true,
+  )
+})
+
+test('AdminInboundsTab static audit: two tabs only, no ISP ranking/fake speed test, Portal-only notice, no implicit PUT on refresh', () => {
   const src = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminInboundsTab.vue'), 'utf8')
   assert.ok(src.includes('INBOUNDS_TABS'), 'must render tabs from INBOUNDS_TABS')
   assert.ok(src.includes('不会自动修改 Cloudflare DNS'), 'must clarify Portal-only scope without implying DNS/Nginx changes')
@@ -299,4 +365,10 @@ test('AdminInboundsTab static audit: two tabs only, no ISP ranking/fake speed te
   assert.ok(src.includes('/api/admin/cf-pool'), 'must integrate cf-pool endpoint')
   assert.ok(src.includes('/api/admin/cf-pool/refresh'), 'must integrate cf-pool refresh endpoint')
   assert.ok(src.includes('hasUnappliedPoolBatchInput'), 'must track unapplied batch address input as dirty')
+  assert.ok(src.includes('evaluateCFPoolRefreshGuard('), 'must guard manual refresh against unsaved edits/inputs')
+  assert.ok(src.includes('evaluateCFPoolSaveGuard('), 'must guard save against unapplied single/batch inputs')
+  const refreshFn = src.slice(src.indexOf('async function onRefreshPool('), src.indexOf('// --- Catalog / Table computed ---'))
+  assert.equal(refreshFn.includes('onSavePool('), false, 'onRefreshPool must NEVER implicitly call onSavePool / PUT')
+  assert.ok(src.includes('inbounds-summary-strip'), 'must use compact 2x2 mobile summary strip class')
+  assert.ok(src.includes('btn-inbound-details-'), 'must provide mobile collapsible details toggle for low-frequency columns')
 })

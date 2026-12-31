@@ -712,3 +712,67 @@ export function previewNodeCountForMode(mode: NodeCatalogMode, poolAddressCount:
   if (mode === 'cf_pool') return Math.max(0, poolAddressCount)
   return 1
 }
+
+export interface CFPoolGuardState {
+  hasDraftChanges: boolean
+  hasUnappliedSingleInput: boolean
+  hasUnappliedBatchInput: boolean
+  savedSourceUrl: string
+  draftSourceUrl: string
+}
+
+export interface CFPoolActionGuardResult {
+  allowed: boolean
+  reason: string
+  hint: 'apply_or_clear_input' | 'save_or_discard_draft' | 'both' | 'missing_source_url' | 'none'
+}
+
+export function evaluateCFPoolRefreshGuard(state: CFPoolGuardState): CFPoolActionGuardResult {
+  const hasUnapplied = state.hasUnappliedSingleInput || state.hasUnappliedBatchInput
+  if (state.hasDraftChanges && hasUnapplied) {
+    return {
+      allowed: false,
+      reason:
+        '当前有未保存的地址池修改，且输入框中有未添加的单条或批量地址；手动刷新不会自动保存草稿。请先处理未应用输入，并点击「保存地址池」或「放弃未保存修改」后再刷新来源。',
+      hint: 'both',
+    }
+  }
+  if (hasUnapplied) {
+    return {
+      allowed: false,
+      reason:
+        '输入框中有尚未添加或导入的地址；请先点击「添加」/「导入」并保存，或清空输入框后再手动刷新来源。',
+      hint: 'apply_or_clear_input',
+    }
+  }
+  if (state.hasDraftChanges) {
+    return {
+      allowed: false,
+      reason:
+        '当前地址池存在未保存修改（含地址增删或来源设置变更）；手动刷新不会隐式保存草稿。请先点击「保存地址池」，或点击「放弃未保存修改」后再刷新来源。',
+      hint: 'save_or_discard_draft',
+    }
+  }
+  if (!state.savedSourceUrl.trim()) {
+    return {
+      allowed: false,
+      reason: '请先填写并保存可信来源 URL 再执行手动刷新',
+      hint: 'missing_source_url',
+    }
+  }
+  return { allowed: true, reason: '', hint: 'none' }
+}
+
+export function evaluateCFPoolSaveGuard(
+  state: Pick<CFPoolGuardState, 'hasUnappliedSingleInput' | 'hasUnappliedBatchInput'>,
+): CFPoolActionGuardResult {
+  if (state.hasUnappliedSingleInput || state.hasUnappliedBatchInput) {
+    return {
+      allowed: false,
+      reason:
+        '输入框中仍有未添加的单条或批量地址，为避免遗漏草稿或误报全部已保存，请先点击「添加」/「导入」加入列表，或清空输入框后再点击「保存地址池」。',
+      hint: 'apply_or_clear_input',
+    }
+  }
+  return { allowed: true, reason: '', hint: 'none' }
+}

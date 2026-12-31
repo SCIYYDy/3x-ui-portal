@@ -41,12 +41,12 @@
       v-show="activeTab === 'inbounds'"
       data-testid="inbounds-panel-inbounds"
     >
-      <!-- 顶部摘要卡 -->
-      <div class="summary-strip cols-4">
+      <!-- 顶部摘要卡（窄屏紧凑 2×2） -->
+      <div class="summary-strip cols-4 inbounds-summary-strip">
         <div class="summary-item">
-          <div class="summary-label">总流量（上传 / 下载）</div>
+          <div class="summary-label">总流量</div>
           <div class="summary-value">
-            <span class="mono" style="font-size: 15px;">
+            <span class="mono summary-traffic-num">
               {{ formatBytes(summary.totalUp + summary.totalDown) }}
             </span>
           </div>
@@ -59,31 +59,29 @@
           <div class="summary-label">3x-ui 入站</div>
           <div class="summary-value">
             <span>{{ inbounds.length }}</span>
-            <span class="summary-value-unit">（已启用 {{ summary.enabled }}）</span>
+            <span class="summary-value-unit">启用 {{ summary.enabled }}</span>
           </div>
-          <div class="summary-sub">保留原有 3x-ui 启停、编辑与流量管理</div>
+          <div class="summary-sub">原始启停与流量管理</div>
         </div>
 
         <div class="summary-item">
-          <div class="summary-label">套餐可选节点</div>
+          <div class="summary-label">可选节点</div>
           <div class="summary-value">
             <span>{{ catalogStats.readyCount }}</span>
-            <span class="summary-value-unit">/ {{ inbounds.length }} 已就绪</span>
+            <span class="summary-value-unit">/ {{ inbounds.length }} 就绪</span>
           </div>
-          <div class="summary-sub">
-            预计展开 {{ catalogStats.totalExpectedNodes }} 个订阅入口
-          </div>
+          <div class="summary-sub">展开 {{ catalogStats.totalExpectedNodes }} 个入口</div>
         </div>
 
         <div class="summary-item">
-          <div class="summary-label">共享 CF 地址池</div>
+          <div class="summary-label">CF 地址池</div>
           <div class="summary-value">
             <span>{{ catalog.pool.addresses.length }}</span>
-            <span class="summary-value-unit">个地址 · {{ catalog.pool.ref_count }} 条引用</span>
+            <span class="summary-value-unit">地址 · {{ catalog.pool.ref_count }} 引用</span>
           </div>
           <div class="summary-sub">
             <button type="button" class="text-action-btn" @click="selectTab('pool')">
-              前往管理 CF 地址池 →
+              管理地址池 →
             </button>
           </div>
         </div>
@@ -127,7 +125,7 @@
         </div>
 
         <div class="portal-scope-note">
-          Portal 仅保存入站节点映射与订阅生成参数，不会自动修改 Cloudflare DNS 或 Nginx / 反代配置。
+          仅保存 Portal 节点映射与订阅参数，不会自动修改 Cloudflare DNS 或 Nginx。
         </div>
 
         <div v-if="loadError" class="banner banner-danger" style="margin-bottom: 12px;">
@@ -137,15 +135,15 @@
           <span>节点目录读取失败：{{ catalogError }}（3x-ui 原始入站列表仍可正常查看与操作）</span>
         </div>
 
-        <div class="table-wrap">
-          <table class="table">
+        <div class="table-wrap inbounds-table-wrap">
+          <table class="table inbounds-table">
             <thead>
               <tr>
                 <th>ID</th>
-                <th>操作</th>
-                <th>启用</th>
                 <th>入站 / 节点名</th>
                 <th>Portal 节点对接</th>
+                <th>启用</th>
+                <th>操作</th>
                 <th>监听端口</th>
                 <th>协议</th>
                 <th>客户端</th>
@@ -154,9 +152,76 @@
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in filteredRows" :key="row.inbound.id" :data-inbound-row="row.inbound.id">
-                <td class="mono">{{ row.inbound.id }}</td>
-                <td>
+              <tr
+                v-for="row in filteredRows"
+                :key="row.inbound.id"
+                class="inbound-row"
+                :class="{ 'is-expanded': Boolean(expandedInboundRows[row.inbound.id]) }"
+                :data-inbound-row="row.inbound.id"
+              >
+                <td class="mono col-id">{{ row.inbound.id }}</td>
+                <td class="col-name">
+                  <div class="inbound-name-head">
+                    <strong class="inbound-name-title">{{ row.catalog?.name || row.inbound.remark || row.inbound.tag || `入站 #${row.inbound.id}` }}</strong>
+                    <span class="mono mobile-inbound-id">#{{ row.inbound.id }}</span>
+                  </div>
+                  <div
+                    v-if="row.catalog?.name && row.inbound.remark && row.catalog.name !== row.inbound.remark"
+                    class="form-hint inbound-remark-sub"
+                  >
+                    3x-ui：{{ row.inbound.remark }}
+                  </div>
+                </td>
+                <td class="col-status">
+                  <div class="node-catalog-cell">
+                    <div class="node-catalog-badges">
+                      <span class="badge" :class="nodeModeBadgeClass(row.catalog?.mode || 'unconfigured')">
+                        {{ nodeModeLabel(row.catalog?.mode || 'unconfigured') }}
+                      </span>
+                      <span
+                        v-if="row.catalog?.ready && row.inbound.enable"
+                        class="badge badge-success"
+                      >
+                        可选 · {{ row.catalog.node_count }} 入口
+                      </span>
+                      <span v-else class="badge badge-warning">
+                        不可选
+                      </span>
+                    </div>
+                    <div
+                      v-if="row.catalog && row.catalog.mode !== 'unconfigured'"
+                      class="mono node-catalog-endpoint"
+                    >
+                      <template v-if="row.catalog.mode === 'cf_pool'">
+                        {{ row.catalog.host || '未填业务域名' }}:{{ row.catalog.port || 443 }} · 池 {{ catalog.pool.addresses.length }}
+                      </template>
+                      <template v-else>
+                        {{ row.catalog.host || '未填地址' }}:{{ row.catalog.port || row.inbound.port }}
+                      </template>
+                    </div>
+                    <div
+                      v-if="row.unavailableReason"
+                      class="node-catalog-reason"
+                    >
+                      {{ row.unavailableReason }}
+                    </div>
+                  </div>
+                </td>
+                <td class="col-enable">
+                  <button
+                    type="button"
+                    role="switch"
+                    class="ant-switch"
+                    :class="{ 'is-checked': row.inbound.enable }"
+                    :aria-checked="row.inbound.enable"
+                    :title="row.inbound.enable ? '点击停用入站' : '点击启用入站'"
+                    :disabled="busyMap[`enable-${row.inbound.id}`]"
+                    @click="onToggleEnable(row.inbound)"
+                  >
+                    <span class="ant-switch-handle" />
+                  </button>
+                </td>
+                <td class="col-actions">
                   <div class="inbound-row-actions">
                     <button
                       type="button"
@@ -207,79 +272,31 @@
                         <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
                       </svg>
                     </button>
-                  </div>
-                </td>
-                <td>
-                  <button
-                    type="button"
-                    role="switch"
-                    class="ant-switch"
-                    :class="{ 'is-checked': row.inbound.enable }"
-                    :aria-checked="row.inbound.enable"
-                    :title="row.inbound.enable ? '点击停用入站' : '点击启用入站'"
-                    :disabled="busyMap[`enable-${row.inbound.id}`]"
-                    @click="onToggleEnable(row.inbound)"
-                  >
-                    <span class="ant-switch-handle" />
-                  </button>
-                </td>
-                <td>
-                  <strong>{{ row.catalog?.name || row.inbound.remark || row.inbound.tag || `入站 #${row.inbound.id}` }}</strong>
-                  <div
-                    v-if="row.catalog?.name && row.inbound.remark && row.catalog.name !== row.inbound.remark"
-                    class="form-hint"
-                    style="margin: 0;"
-                  >
-                    3x-ui 备注：{{ row.inbound.remark }}
-                  </div>
-                </td>
-                <td>
-                  <div class="node-catalog-cell">
-                    <div class="node-catalog-badges">
-                      <span class="badge" :class="nodeModeBadgeClass(row.catalog?.mode || 'unconfigured')">
-                        {{ nodeModeLabel(row.catalog?.mode || 'unconfigured') }}
-                      </span>
-                      <span
-                        v-if="row.catalog?.ready && row.inbound.enable"
-                        class="badge badge-success"
-                      >
-                        可选 · {{ row.catalog.node_count }} 个入口
-                      </span>
-                      <span v-else class="badge badge-warning">
-                        不可选
-                      </span>
-                    </div>
-                    <div
-                      v-if="row.catalog && row.catalog.mode !== 'unconfigured'"
-                      class="mono node-catalog-endpoint"
+                    <button
+                      type="button"
+                      class="btn btn-sm mobile-expand-btn"
+                      :aria-expanded="Boolean(expandedInboundRows[row.inbound.id])"
+                      :data-testid="`btn-inbound-details-${row.inbound.id}`"
+                      @click="toggleInboundRowDetails(row.inbound.id)"
                     >
-                      <template v-if="row.catalog.mode === 'cf_pool'">
-                        业务域名 {{ row.catalog.host || '未填' }}:{{ row.catalog.port || 443 }} · 地址池 {{ catalog.pool.addresses.length }} 个
-                      </template>
-                      <template v-else>
-                        {{ row.catalog.host || '未填地址' }}:{{ row.catalog.port || row.inbound.port }}
-                      </template>
-                    </div>
-                    <div
-                      v-if="row.unavailableReason"
-                      class="node-catalog-reason"
-                    >
-                      {{ row.unavailableReason }}
-                    </div>
+                      {{ expandedInboundRows[row.inbound.id] ? '收起' : '详情' }}
+                    </button>
                   </div>
                 </td>
-                <td class="mono">
-                  <div>{{ row.inbound.port }}</div>
-                  <div v-if="row.inbound.listen" style="font-size: 11px; color: var(--text-muted);">{{ row.inbound.listen }}</div>
+                <td class="mono col-low-freq" data-label="监听端口">
+                  <div>
+                    {{ row.inbound.port }}
+                    <span v-if="row.inbound.listen" style="font-size: 11px; color: var(--text-muted);">({{ row.inbound.listen }})</span>
+                  </div>
                 </td>
-                <td>
+                <td class="col-low-freq" data-label="协议">
                   <div style="display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;">
                     <span class="badge badge-purple">{{ row.inbound.protocol }}</span>
                     <span class="badge badge-success">{{ (row.inbound.network || 'tcp').toUpperCase() }}</span>
                     <span v-if="row.inbound.security && row.inbound.security !== 'none'" class="badge badge-info">{{ row.inbound.security.toUpperCase() }}</span>
                   </div>
                 </td>
-                <td>
+                <td class="col-low-freq" data-label="客户端">
                   <span style="display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary);">
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
@@ -290,19 +307,19 @@
                     <span class="mono">{{ row.inbound.client_count }}</span>
                   </span>
                 </td>
-                <td>
+                <td class="col-low-freq" data-label="流量">
                   <span class="badge badge-purple mono">
                     {{ formatBytes((row.inbound.up || 0) + (row.inbound.down || 0)) }} /
                     {{ row.inbound.total && row.inbound.total > 0 ? formatBytes(row.inbound.total) : '∞' }}
                   </span>
                 </td>
-                <td>
+                <td class="col-low-freq" data-label="到期时间">
                   <span class="badge badge-purple mono">
                     {{ formatExpiryMs(row.inbound.expiry_time) }}
                   </span>
                 </td>
               </tr>
-              <tr v-if="!loading && filteredRows.length === 0">
+              <tr v-if="!loading && filteredRows.length === 0" class="inbound-empty-row">
                 <td colspan="10" style="text-align: center; color: var(--text-muted);">
                   {{ inbounds.length === 0 ? '暂无入站，请点击左上角「+ 添加入站」。' : '没有匹配的入站记录。' }}
                 </td>
@@ -344,8 +361,8 @@
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="poolMutationLocked || !poolDraft.source_url.trim()"
-            :title="!poolDraft.source_url.trim() ? '请先填写可信来源 URL' : '从可信来源手动拉取最新地址'"
+            :disabled="poolMutationLocked || (!poolDraft.source_url.trim() && !catalog.pool.source_url.trim())"
+            :title="!poolDraft.source_url.trim() && !catalog.pool.source_url.trim() ? '请先填写并保存可信来源 URL' : '按服务端已保存来源手动拉取（不会自动保存本地草稿）'"
             data-testid="btn-pool-refresh"
             @click="onRefreshPool"
           >
@@ -364,7 +381,45 @@
       </div>
 
       <div class="portal-scope-note" style="margin-bottom: 12px;">
-        CF 地址池仅保存连接地址（优选 IP / 域名）；业务域名与传输参数由各入站独立管理。本页仅维护 Portal 配置，不会自动修改 Cloudflare DNS 或 Nginx。
+        仅保存连接地址（优选 IP / 域名），业务域名由各入站独立配置；不会自动修改 Cloudflare DNS 或 Nginx。
+      </div>
+
+      <!-- 草稿/未应用输入显式操作提示（绝不隐式 PUT 覆盖） -->
+      <div
+        v-if="poolGuardNotice"
+        class="banner banner-warning pool-guard-banner"
+        style="margin-bottom: 12px;"
+        data-testid="pool-guard-banner"
+      >
+        <span class="banner-icon banner-icon-warning" aria-hidden="true">!</span>
+        <div class="pool-guard-body">
+          <div style="font-weight: 600; color: var(--warning);">请先确认本地未保存内容</div>
+          <div style="font-size: 12.5px; color: var(--text-secondary); margin-top: 2px;">
+            {{ poolGuardNotice }}
+          </div>
+          <div class="btn-group" style="margin-top: 8px;">
+            <button
+              v-if="hasUnappliedPoolBatchInput"
+              type="button"
+              class="btn btn-sm"
+              :disabled="poolMutationLocked"
+              data-testid="btn-pool-clear-unapplied"
+              @click="onClearUnappliedPoolInputs"
+            >
+              清空未应用输入
+            </button>
+            <button
+              v-if="hasPoolDraftChanges"
+              type="button"
+              class="btn btn-sm"
+              :disabled="poolMutationLocked"
+              data-testid="btn-pool-discard-draft"
+              @click="onDiscardPoolDraft"
+            >
+              放弃未保存修改
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- 失败保留提示 -->
@@ -1251,6 +1306,8 @@ import {
   classifyAddressKind,
   createEmptyPoolConfig,
   deduplicateCFAddresses,
+  evaluateCFPoolRefreshGuard,
+  evaluateCFPoolSaveGuard,
   getInboundTemplate,
   getMissingNodeHints,
   getNextInboundsTabKeyForKeyboard,
@@ -1323,9 +1380,16 @@ const catalog = ref<NodeCatalogResponse>(
 
 let unmounted = false
 let loadSeq = 0
+let inboundsLoadSeq = 0
+let catalogLoadSeq = 0
 const keyword = ref('')
 const saving = ref(false)
 const busyMap = reactive<Record<string, boolean>>({})
+const expandedInboundRows = reactive<Record<number, boolean>>({})
+
+function toggleInboundRowDetails(id: number) {
+  expandedInboundRows[id] = !expandedInboundRows[id]
+}
 
 // --- CF Pool state ---
 const poolDraft = reactive<CFPoolUpdatePayload>({
@@ -1343,6 +1407,7 @@ const poolFilterKeyword = ref('')
 const poolSaving = ref(false)
 const poolRefreshing = ref(false)
 const poolActionError = ref('')
+const poolGuardNotice = ref('')
 
 function serializePoolState(p: CFPoolUpdatePayload): string {
   return serializeBaseline({
@@ -1353,12 +1418,19 @@ function serializePoolState(p: CFPoolUpdatePayload): string {
   })
 }
 
+const hasPoolDraftChanges = computed(
+  () => serializePoolState(poolDraft) !== poolCleanSnapshot.value,
+)
+
+const hasUnappliedSingleInput = computed(() => singleAddressInput.value.trim().length > 0)
+const hasUnappliedBatchInput = computed(() => poolBatchText.value.trim().length > 0)
+
 const hasUnappliedPoolBatchInput = computed(
-  () => poolBatchText.value.trim().length > 0 || singleAddressInput.value.trim().length > 0,
+  () => hasUnappliedBatchInput.value || hasUnappliedSingleInput.value,
 )
 
 const isPoolDirty = computed(
-  () => serializePoolState(poolDraft) !== poolCleanSnapshot.value || hasUnappliedPoolBatchInput.value,
+  () => hasPoolDraftChanges.value || hasUnappliedPoolBatchInput.value,
 )
 
 const poolMutationLocked = computed(() => poolSaving.value || poolRefreshing.value)
@@ -1378,6 +1450,15 @@ const poolReferencedNodes = computed(() =>
   catalog.value.nodes.filter((n) => n.mode === 'cf_pool'),
 )
 
+watch(
+  [() => serializePoolState(poolDraft), singleAddressInput, poolBatchText],
+  () => {
+    if (poolGuardNotice.value) {
+      poolGuardNotice.value = ''
+    }
+  },
+)
+
 function syncPoolDraftFromServer(forceReset = false) {
   const incoming: CFPoolUpdatePayload = {
     addresses: [...catalog.value.pool.addresses],
@@ -1385,7 +1466,7 @@ function syncPoolDraftFromServer(forceReset = false) {
     auto_refresh: catalog.value.pool.auto_refresh,
     interval_hours: catalog.value.pool.interval_hours,
   }
-  if (forceReset || !isPoolDirty.value) {
+  if (forceReset || (!isPoolDirty.value && !poolMutationLocked.value)) {
     poolDraft.addresses = incoming.addresses
     poolDraft.source_url = incoming.source_url
     poolDraft.auto_refresh = incoming.auto_refresh
@@ -1394,10 +1475,28 @@ function syncPoolDraftFromServer(forceReset = false) {
   }
 }
 
+function onClearUnappliedPoolInputs() {
+  if (poolMutationLocked.value) return
+  singleAddressInput.value = ''
+  singleAddressError.value = ''
+  poolBatchText.value = ''
+  poolGuardNotice.value = ''
+  poolActionError.value = ''
+}
+
+function onDiscardPoolDraft() {
+  if (poolMutationLocked.value) return
+  poolGuardNotice.value = ''
+  poolActionError.value = ''
+  syncPoolDraftFromServer(true)
+  showToast('已放弃未保存的地址池修改', 'info')
+}
+
 function onAddSingleAddress() {
   if (poolMutationLocked.value) return
   singleAddressError.value = ''
   poolActionError.value = ''
+  poolGuardNotice.value = ''
   const raw = singleAddressInput.value.trim()
   if (!raw) return
   const err = validateEndpointHost(raw)
@@ -1417,6 +1516,7 @@ function onAddSingleAddress() {
 function onApplyPoolBatch() {
   if (poolMutationLocked.value) return
   poolActionError.value = ''
+  poolGuardNotice.value = ''
   const parsed = parsedPoolBatch.value
   if (parsed.valid.length === 0) {
     showToast('没有可导入的有效地址', 'error')
@@ -1434,11 +1534,13 @@ function onApplyPoolBatch() {
 function onRemovePoolAddress(idx: number) {
   if (poolMutationLocked.value) return
   poolActionError.value = ''
+  poolGuardNotice.value = ''
   poolDraft.addresses.splice(idx, 1)
 }
 
 function onDeduplicatePool() {
   if (poolMutationLocked.value) return
+  poolGuardNotice.value = ''
   const res = deduplicateCFAddresses(poolDraft.addresses)
   poolDraft.addresses = res.next
   if (res.removedCount > 0) {
@@ -1451,6 +1553,18 @@ function onDeduplicatePool() {
 async function onSavePool(): Promise<boolean> {
   if (poolMutationLocked.value) return false
   poolActionError.value = ''
+  poolGuardNotice.value = ''
+
+  const saveGuard = evaluateCFPoolSaveGuard({
+    hasUnappliedSingleInput: hasUnappliedSingleInput.value,
+    hasUnappliedBatchInput: hasUnappliedBatchInput.value,
+  })
+  if (!saveGuard.allowed) {
+    poolGuardNotice.value = saveGuard.reason
+    showToast(saveGuard.reason, 'error')
+    return false
+  }
+
   const deduped = deduplicateCFAddresses(poolDraft.addresses)
   poolDraft.addresses = deduped.next
 
@@ -1467,19 +1581,33 @@ async function onSavePool(): Promise<boolean> {
     return false
   }
 
+  // Invalidate any earlier in-flight catalog GET so stale responses cannot overwrite the saved state.
+  catalogLoadSeq++
   poolSaving.value = true
   try {
     await apiPut('/api/admin/cf-pool', payload)
+    if (unmounted) return true
+    poolDraft.addresses = [...payload.addresses]
     poolDraft.source_url = payload.source_url
+    poolDraft.auto_refresh = payload.auto_refresh
     poolDraft.interval_hours = payload.interval_hours
+    catalog.value.pool = {
+      ...catalog.value.pool,
+      addresses: [...payload.addresses],
+      source_url: payload.source_url,
+      auto_refresh: payload.auto_refresh,
+      interval_hours: payload.interval_hours,
+    }
     poolCleanSnapshot.value = serializePoolState(poolDraft)
     await loadCatalog(true, true)
     showToast('CF 地址池已保存')
     return true
   } catch (err: any) {
-    const msg = err?.message || '保存 CF 地址池失败'
-    poolActionError.value = msg
-    showToast(msg, 'error')
+    if (!unmounted) {
+      const msg = err?.message || '保存 CF 地址池失败'
+      poolActionError.value = msg
+      showToast(msg, 'error')
+    }
     return false
   } finally {
     poolSaving.value = false
@@ -1489,33 +1617,45 @@ async function onSavePool(): Promise<boolean> {
 async function onRefreshPool() {
   if (poolMutationLocked.value) return
   poolActionError.value = ''
-  const sourceTrimmed = poolDraft.source_url.trim()
-  if (!sourceTrimmed) {
-    poolActionError.value = '请先填写可信来源 URL 再执行手动刷新'
-    showToast(poolActionError.value, 'error')
+  poolGuardNotice.value = ''
+
+  // Never implicitly PUT unconfirmed pool edits or unapplied inputs when clicking Manual Refresh!
+  const refreshGuard = evaluateCFPoolRefreshGuard({
+    hasDraftChanges: hasPoolDraftChanges.value,
+    hasUnappliedSingleInput: hasUnappliedSingleInput.value,
+    hasUnappliedBatchInput: hasUnappliedBatchInput.value,
+    savedSourceUrl: catalog.value.pool.source_url,
+    draftSourceUrl: poolDraft.source_url,
+  })
+  if (!refreshGuard.allowed) {
+    if (refreshGuard.hint === 'missing_source_url') {
+      poolActionError.value = refreshGuard.reason
+    } else {
+      poolGuardNotice.value = refreshGuard.reason
+    }
+    showToast(refreshGuard.reason, 'error')
     return
   }
 
-  // If user edited source_url or auto_refresh settings before clicking refresh, persist first so backend refreshes the displayed URL.
-  if (serializePoolState(poolDraft) !== poolCleanSnapshot.value) {
-    const saved = await onSavePool()
-    if (!saved) return
-  }
-
+  // Invalidate any earlier in-flight catalog GET while refresh runs
+  catalogLoadSeq++
   poolRefreshing.value = true
   try {
     await apiPost('/api/admin/cf-pool/refresh')
+    if (unmounted) return
     await loadCatalog(true, true)
     showToast(`手动拉取成功，当前共 ${catalog.value.pool.addresses.length} 个地址`)
   } catch (err: any) {
-    const msg = err?.message || '手动拉取 CF 地址池失败（已保留原有地址列表）'
-    poolActionError.value = msg
-    showToast(msg, 'error')
-    // Re-fetch catalog silently so backend last_error is reflected without wiping local valid list
-    try {
-      await loadCatalog(true, false)
-    } catch {
-      // keep existing state
+    if (!unmounted) {
+      const msg = err?.message || '手动拉取 CF 地址池失败（已保留原有地址列表）'
+      poolActionError.value = msg
+      showToast(msg, 'error')
+      // Re-fetch catalog silently so backend last_error is reflected without wiping local valid list
+      try {
+        await loadCatalog(true, false)
+      } catch {
+        // keep existing state
+      }
     }
   } finally {
     poolRefreshing.value = false
@@ -1596,25 +1736,26 @@ function formatExpiryMs(ms?: number): string {
   return d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
 }
 
-// --- Loaders ---
+// --- Loaders (monotonic sequence guards prevent delayed responses from clobbering newer state) ---
 async function loadCatalog(force = false, forceResetPool = false) {
+  const seq = ++catalogLoadSeq
   catalogError.value = ''
   try {
     const res = await apiGetCached<NodeCatalogResponse>('/api/admin/node-catalog', {
       force,
       onRevalidate: (fresh) => {
-        if (!unmounted) {
+        if (!unmounted && seq === catalogLoadSeq) {
           catalog.value = normalizeNodeCatalogResponse(fresh)
           syncPoolDraftFromServer(false)
         }
       },
     })
-    if (!unmounted) {
+    if (!unmounted && seq === catalogLoadSeq) {
       catalog.value = normalizeNodeCatalogResponse(res)
       syncPoolDraftFromServer(forceResetPool)
     }
   } catch (err: any) {
-    if (!unmounted) {
+    if (!unmounted && seq === catalogLoadSeq) {
       catalogError.value = err?.message || '读取节点目录失败'
     }
   }
@@ -1622,6 +1763,8 @@ async function loadCatalog(force = false, forceResetPool = false) {
 
 async function loadAll(force = false) {
   const seq = ++loadSeq
+  const ibSeq = ++inboundsLoadSeq
+  const catSeq = ++catalogLoadSeq
   if (force || inbounds.value.length === 0) {
     loading.value = true
   }
@@ -1632,13 +1775,15 @@ async function loadAll(force = false) {
     apiGetCached<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds', {
       force,
       onRevalidate: (fresh) => {
-        if (!unmounted) inbounds.value = fresh.inbounds || []
+        if (!unmounted && ibSeq === inboundsLoadSeq) {
+          inbounds.value = fresh.inbounds || []
+        }
       },
     }),
     apiGetCached<NodeCatalogResponse>('/api/admin/node-catalog', {
       force,
       onRevalidate: (fresh) => {
-        if (!unmounted) {
+        if (!unmounted && catSeq === catalogLoadSeq) {
           catalog.value = normalizeNodeCatalogResponse(fresh)
           syncPoolDraftFromServer(false)
         }
@@ -1646,23 +1791,29 @@ async function loadAll(force = false) {
     }),
   ])
 
-  if (unmounted || seq !== loadSeq) return
+  if (unmounted) return
 
-  if (inboundsResult.status === 'fulfilled') {
-    inbounds.value = inboundsResult.value.inbounds || []
-  } else {
-    loadError.value = (inboundsResult.reason as any)?.message || '读取 3x-ui 入站列表失败'
-    showToast(loadError.value, 'error')
+  if (ibSeq === inboundsLoadSeq) {
+    if (inboundsResult.status === 'fulfilled') {
+      inbounds.value = inboundsResult.value.inbounds || []
+    } else {
+      loadError.value = (inboundsResult.reason as any)?.message || '读取 3x-ui 入站列表失败'
+      showToast(loadError.value, 'error')
+    }
   }
 
-  if (catalogResult.status === 'fulfilled') {
-    catalog.value = normalizeNodeCatalogResponse(catalogResult.value)
-    syncPoolDraftFromServer(false)
-  } else {
-    catalogError.value = (catalogResult.reason as any)?.message || '读取节点目录失败'
+  if (catSeq === catalogLoadSeq) {
+    if (catalogResult.status === 'fulfilled') {
+      catalog.value = normalizeNodeCatalogResponse(catalogResult.value)
+      syncPoolDraftFromServer(false)
+    } else {
+      catalogError.value = (catalogResult.reason as any)?.message || '读取节点目录失败'
+    }
   }
 
-  loading.value = false
+  if (seq === loadSeq) {
+    loading.value = false
+  }
 }
 
 // --- Modal 1: Create / Edit 3x-ui Inbound ---

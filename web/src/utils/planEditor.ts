@@ -4,7 +4,9 @@ import type {
   NodeCatalogMode,
   Plan,
   PlanInboundBinding,
+  PlanPreviewResponse,
 } from '../types'
+import { serializeBaseline } from './panelCloseGuard.ts'
 
 export type PlanBindingMode = 'nodes' | 'legacy'
 
@@ -383,4 +385,154 @@ export function formatInboundIdLabels(
     const node = byId.get(id)
     return node?.name ? `#${id} ${node.name}` : `#${id}`
   })
+}
+
+export function buildPlanPreviewSignature(
+  planId: number,
+  payload: PlanSubmitPayload,
+): string {
+  return serializeBaseline({
+    planId,
+    payload,
+  })
+}
+
+export function validatePlanPreviewResponse(
+  raw: unknown,
+): { valid: boolean; data: PlanPreviewResponse | null; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      valid: false,
+      data: null,
+      error: '影响预览返回数据为空或格式异常，无法确认同步影响',
+    }
+  }
+  const obj = raw as Record<string, unknown>
+
+  const affected = obj.affected_users
+  if (typeof affected !== 'number' || !Number.isSafeInteger(affected) || affected < 0) {
+    return {
+      valid: false,
+      data: null,
+      error: '影响预览缺少有效的受影响成员数（affected_users）',
+    }
+  }
+
+  const overQuota = obj.over_quota_users
+  if (typeof overQuota !== 'number' || !Number.isSafeInteger(overQuota) || overQuota < 0) {
+    return {
+      valid: false,
+      data: null,
+      error: '影响预览缺少有效的超额成员数（over_quota_users）',
+    }
+  }
+
+  if (
+    !Array.isArray(obj.added_inbound_ids) ||
+    !obj.added_inbound_ids.every((id) => typeof id === 'number' && Number.isSafeInteger(id) && id >= 1)
+  ) {
+    return {
+      valid: false,
+      data: null,
+      error: '影响预览缺少有效的新增入站列表（added_inbound_ids）',
+    }
+  }
+
+  if (
+    !Array.isArray(obj.removed_inbound_ids) ||
+    !obj.removed_inbound_ids.every((id) => typeof id === 'number' && Number.isSafeInteger(id) && id >= 1)
+  ) {
+    return {
+      valid: false,
+      data: null,
+      error: '影响预览缺少有效的移除入站列表（removed_inbound_ids）',
+    }
+  }
+
+  if (!Array.isArray(obj.warnings) || !obj.warnings.every((w) => typeof w === 'string')) {
+    return {
+      valid: false,
+      data: null,
+      error: '影响预览缺少有效的风险提示列表（warnings）',
+    }
+  }
+
+  return {
+    valid: true,
+    data: {
+      affected_users: affected,
+      over_quota_users: overQuota,
+      added_inbound_ids: [...obj.added_inbound_ids],
+      removed_inbound_ids: [...obj.removed_inbound_ids],
+      warnings: [...obj.warnings],
+    },
+    error: '',
+  }
+}
+
+export interface OriginalPlanSaveGateInput {
+  editingId: number | null
+  saveAsNewOpen: boolean
+  createdWithoutId: boolean
+  previewPending: boolean
+  previewLoading: boolean
+  previewError: string
+  previewData: PlanPreviewResponse | null
+  previewMatchedSignature: string
+  currentSignature: string
+}
+
+export interface OriginalPlanSaveGateResult {
+  allowed: boolean
+  reason: string
+  needsPreviewRefresh: boolean
+}
+
+export function evaluateOriginalPlanSaveGate(
+  input: OriginalPlanSaveGateInput,
+): OriginalPlanSaveGateResult {
+  if (input.saveAsNewOpen) {
+    return {
+      allowed: false,
+      reason: '当前处于另存为新套餐模式，已锁定原套餐，请点击「确认另存为新套餐」或先「退出另存」',
+      needsPreviewRefresh: false,
+    }
+  }
+  if (input.createdWithoutId) {
+    return {
+      allowed: false,
+      reason: '套餐已创建但未返回可靠 ID，请点击右上角 × 关闭后从列表重新进入编辑',
+      needsPreviewRefresh: false,
+    }
+  }
+  if (!input.editingId) {
+    return { allowed: true, reason: '', needsPreviewRefresh: false }
+  }
+  if (input.previewPending || input.previewLoading) {
+    return {
+      allowed: false,
+      reason: '正在计算保存前影响预览，请等待预览完成后再保存并同步',
+      needsPreviewRefresh: input.previewPending && !input.previewLoading,
+    }
+  }
+  if (input.previewError) {
+    return {
+      allowed: false,
+      reason: `保存前影响预览未成功（${input.previewError}），请重试预览后再保存并同步，或改用「另存为新套餐」`,
+      needsPreviewRefresh: false,
+    }
+  }
+  if (
+    !input.previewData ||
+    !input.previewMatchedSignature ||
+    !input.currentSignature ||
+    input.previewMatchedSignature !== input.currentSignature
+  ) {
+    return {
+      allowed: false,
+      reason: '当前修改尚未完成匹配的影响预览，已阻止直接保存并同步，请等待或点击「重新计算」后再试',
+      needsPreviewRefresh: true,
+    }
+  }
+  return { allowed: true, reason: '', needsPreviewRefresh: false }
 }
