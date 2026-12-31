@@ -537,9 +537,11 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 	}
 
 	var savedEntry model.NodeCatalogEntry
+	var prevCatalogVer int64
 	now := m.now()
 
 	catalog, pool, plans, err := m.store.MutateNodeCatalog(ctx, now, true, func(cat *model.NodeCatalog, _ model.CFPool, currentPlans []model.Plan) (bool, error) {
+		prevCatalogVer = cat.Version
 		if mode == model.NodeModeUnconfigured {
 			var refNames []string
 			for _, p := range currentPlans {
@@ -592,7 +594,7 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 	}
 
 	if mode == model.NodeModeUnconfigured {
-		if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeInbound, inboundID); err != nil {
+		if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeInbound, inboundID, prevCatalogVer, catalog.Version); err != nil {
 			m.logger.Warn("refresh plans after node unconfigure failed", "inbound_id", inboundID, "error", err)
 		}
 		var inPtr *xui.Inbound
@@ -605,7 +607,7 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 		return EvaluateNode(inPtr, nil, pool, 0), m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, true)), nil
 	}
 
-	if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeInbound, inboundID); err != nil {
+	if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeInbound, inboundID, prevCatalogVer, catalog.Version); err != nil {
 		m.logger.Warn("refresh plans after node catalog update failed", "inbound_id", inboundID, "error", err)
 	}
 
@@ -677,7 +679,9 @@ func (m *Manager) UpdateCFPool(ctx context.Context, req UpdateCFPoolRequest, inb
 	}
 
 	sourceChanged := false
+	var prevPoolVer int64
 	savedPool, catalog, _, effectiveChanged, err := m.store.MutateCFPool(ctx, m.now(), true, func(existing *model.CFPool, currentCatalog model.NodeCatalog, currentPlans []model.Plan) (bool, error) {
+		prevPoolVer = existing.Version
 		next := *existing
 		prevSourceURL := strings.TrimSpace(existing.SourceURL)
 		sourceChanged = sourceURL != prevSourceURL
@@ -769,7 +773,7 @@ func (m *Manager) UpdateCFPool(ctx context.Context, req UpdateCFPoolRequest, inb
 		if inboundsKnown {
 			refreshInbounds = inbounds
 		}
-		if err := m.refreshPlansScoped(ctx, refreshInbounds, refreshScopeCFPool, 0); err != nil {
+		if err := m.refreshPlansScoped(ctx, refreshInbounds, refreshScopeCFPool, 0, prevPoolVer, savedPool.Version); err != nil {
 			m.logger.Warn("refresh plans after cf pool update failed", "error", err)
 		}
 	}
@@ -964,9 +968,11 @@ func (m *Manager) doRefreshCFPool(ctx context.Context, fetchURL string, fetchSou
 	// never pollute a switched source.
 	var stale bool
 	var capErr error
+	var prevPoolVer int64
 	now := m.now()
 
-	_, _, _, effectiveChanged, dbErr := m.store.MutateCFPool(ctx, now, true, func(latest *model.CFPool, _ model.NodeCatalog, _ []model.Plan) (bool, error) {
+	savedPool, _, _, effectiveChanged, dbErr := m.store.MutateCFPool(ctx, now, true, func(latest *model.CFPool, _ model.NodeCatalog, _ []model.Plan) (bool, error) {
+		prevPoolVer = latest.Version
 		if strings.TrimSpace(latest.SourceURL) != fetchURL || latest.SourceVersion != fetchSourceVersion {
 			stale = true
 			return false, nil
@@ -997,7 +1003,7 @@ func (m *Manager) doRefreshCFPool(ctx context.Context, fetchURL string, fetchSou
 	}
 
 	if effectiveChanged || m.HasPendingPlanProjection(ctx) {
-		if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeCFPool, 0); err != nil {
+		if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeCFPool, 0, prevPoolVer, savedPool.Version); err != nil {
 			m.logger.Warn("refresh plans after cf pool fetch failed", "error", err)
 		}
 	}
@@ -1038,77 +1044,104 @@ func planMatchesScope(p model.Plan, cat model.NodeCatalog, scope refreshScope, s
 	}
 }
 
+func scopeCoversProjectionGap(
+	scope refreshScope,
+	prevVer, newVer int64,
+	cat model.NodeCatalog,
+	pool model.CFPool,
+	state model.PlanProjectionState,
+	lastErr string,
+) bool {
+	if lastErr != "" {
+		return false
+	}
+	switch scope {
+	case refreshScopeInbound:
+		// Inbound-scoped filtering is safe ONLY when the entire unapplied delta is strictly this
+		// single catalog mutation (prevVer -> newVer) with no prior/newer catalog edits and no pool lag.
+		return newVer > 0 &&
+			state.AppliedCatalogVersion >= prevVer &&
+			cat.Version <= newVer &&
+			state.AppliedPoolVersion >= pool.Version
+	case refreshScopeCFPool:
+		// Pool-scoped filtering is safe ONLY when no catalog lag and no prior/newer pool edits exist.
+		return state.AppliedCatalogVersion >= cat.Version &&
+			state.AppliedPoolVersion >= prevVer &&
+			pool.Version <= newVer
+	default:
+		return false
+	}
+}
+
+func isStaleScopedRefresh(scope refreshScope, newVer int64, state model.PlanProjectionState) bool {
+	switch scope {
+	case refreshScopeInbound:
+		return newVer > 0 && newVer < state.AppliedCatalogVersion
+	case refreshScopeCFPool:
+		return newVer < state.AppliedPoolVersion
+	default:
+		return false
+	}
+}
+
 // RefreshReferencingPlans re-materializes inbound_bindings_json for catalog-backed plans
 // without ever modifying plans.node_ids_json, user credentials, UUIDs, sub_tokens, or 3x-ui clients.
 // It fetches 3x-ui inbounds outside any DB lock, then atomically reads the latest catalog, pool,
 // and plans inside a single SQLite transaction, skipping unrelated/unchanged plans and surfacing
 // any projection write failure explicitly for recovery.
 func (m *Manager) RefreshReferencingPlans(ctx context.Context, inbounds []xui.Inbound) error {
-	return m.refreshPlansScoped(ctx, inbounds, refreshScopeAll, 0)
+	return m.refreshPlansScoped(ctx, inbounds, refreshScopeAll, 0, 0, 0)
 }
 
-func (m *Manager) refreshPlansScoped(ctx context.Context, inbounds []xui.Inbound, scope refreshScope, scopeInboundID int) error {
+func (m *Manager) refreshPlansScoped(ctx context.Context, inbounds []xui.Inbound, scope refreshScope, scopeInboundID int, prevVer, newVer int64) error {
 	if m.store == nil {
 		return nil
 	}
 	seq := m.refreshSeq.Add(1)
 
-	// Fast pre-check before any 3x-ui network call: if no catalog plan could possibly be affected,
-	// atomically mark projection state caught up without issuing unnecessary upstream requests.
+	// Fast pre-check before any 3x-ui network call: atomically inspect latest catalog, pool,
+	// projection state, and plans. Skip fetching 3x-ui only when either already caught up,
+	// no catalog-backed plan exists, or this scope provably covers the entire unapplied version gap
+	// and no catalog plan references it.
 	if inbounds == nil {
-		plans, err := m.store.ListPlans(ctx)
-		if err != nil {
-			m.recordProjectionError(ctx, err)
-			return err
-		}
-		cat, err := m.store.GetNodeCatalog(ctx)
-		if err != nil {
-			m.recordProjectionError(ctx, err)
-			return err
-		}
-		state, err := m.store.GetPlanProjectionState(ctx)
-		if err != nil {
-			m.recordProjectionError(ctx, err)
-			return err
-		}
-
-		needCatchUp := strings.TrimSpace(state.LastError) != "" || m.getMemoryProjectionError() != ""
-		hasCandidate := false
-		for _, p := range plans {
-			if len(p.NodeIDs) == 0 {
-				continue
+		needsFetch := false
+		skipped := false
+		_, _, err := m.store.ApplyPlanBindingsProjection(ctx, m.now(), func(latestCat model.NodeCatalog, latestPool model.CFPool, latestState model.PlanProjectionState, rows []store.PlanRowSnapshot) ([]store.PlanProjectionUpdate, bool, error) {
+			lastErr := strings.TrimSpace(latestState.LastError)
+			if lastErr == "" {
+				lastErr = m.getMemoryProjectionError()
 			}
-			if scope == refreshScopeAll || needCatchUp || planMatchesScope(p, cat, scope, scopeInboundID) {
-				hasCandidate = true
-				break
+			alreadyAppliedLatest := latestState.AppliedCatalogVersion >= latestCat.Version &&
+				latestState.AppliedPoolVersion >= latestPool.Version &&
+				lastErr == ""
+			if alreadyAppliedLatest && (seq < m.lastAppliedSeq.Load() || scope != refreshScopeAll) {
+				skipped = true
+				return nil, false, nil
 			}
-		}
 
-		if !hasCandidate {
-			// Verify inside a quick TX so no concurrent plan creation is missed.
-			needsFetch := false
-			_, _, err := m.store.ApplyPlanBindingsProjection(ctx, m.now(), func(latestCat model.NodeCatalog, latestPool model.CFPool, latestState model.PlanProjectionState, rows []store.PlanRowSnapshot) ([]store.PlanProjectionUpdate, bool, error) {
-				catchUp := strings.TrimSpace(latestState.LastError) != "" || m.getMemoryProjectionError() != ""
-				for _, row := range rows {
-					if len(row.Plan.NodeIDs) == 0 {
-						continue
-					}
-					if scope == refreshScopeAll || catchUp || planMatchesScope(row.Plan, latestCat, scope, scopeInboundID) {
-						needsFetch = true
-						return nil, false, nil
-					}
+			fullCheck := !scopeCoversProjectionGap(scope, prevVer, newVer, latestCat, latestPool, latestState, lastErr)
+			for _, row := range rows {
+				if len(row.Plan.NodeIDs) == 0 {
+					continue
 				}
-				return nil, true, nil
-			})
-			if err != nil {
-				m.recordProjectionError(ctx, err)
-				return err
+				if fullCheck || planMatchesScope(row.Plan, latestCat, scope, scopeInboundID) {
+					needsFetch = true
+					return nil, false, nil
+				}
 			}
-			if !needsFetch {
-				m.setMemoryProjectionError("")
-				m.advanceLastAppliedSeq(seq)
-				return nil
-			}
+			return nil, true, nil
+		})
+		if err != nil {
+			m.recordProjectionError(ctx, err)
+			return err
+		}
+		if skipped {
+			return nil
+		}
+		if !needsFetch {
+			m.setMemoryProjectionError("")
+			m.advanceLastAppliedSeq(seq)
+			return nil
 		}
 
 		// Slow upstream 3x-ui call executes strictly outside any DB transaction or lock.
@@ -1146,15 +1179,13 @@ func (m *Manager) refreshPlansScoped(ctx context.Context, inbounds []xui.Inbound
 		alreadyAppliedLatest := state.AppliedCatalogVersion >= cat.Version &&
 			state.AppliedPoolVersion >= pool.Version &&
 			lastErr == ""
-		if alreadyAppliedLatest && seq < m.lastAppliedSeq.Load() {
+		if alreadyAppliedLatest && (seq < m.lastAppliedSeq.Load() || isStaleScopedRefresh(scope, newVer, state)) {
 			// A strictly newer refresh already projected the latest catalog & pool versions;
 			// skip to avoid re-applying older pre-fetched inbounds.
 			return nil, false, nil
 		}
 
-		fullCheck := scope == refreshScopeAll || lastErr != "" ||
-			(scope == refreshScopeInbound && state.AppliedPoolVersion < pool.Version) ||
-			(scope == refreshScopeCFPool && state.AppliedCatalogVersion < cat.Version)
+		fullCheck := !scopeCoversProjectionGap(scope, prevVer, newVer, cat, pool, state, lastErr)
 
 		var updates []store.PlanProjectionUpdate
 		for _, row := range rows {
@@ -1167,7 +1198,7 @@ func (m *Manager) refreshPlansScoped(ctx context.Context, inbounds []xui.Inbound
 			}
 			expanded, expErr := ExpandPlanNodes(p.NodeIDs, cat, pool, inbounds, false)
 			if expErr != nil {
-				continue
+				return nil, false, fmt.Errorf("展开套餐 #%d（%s）节点绑定失败: %w", p.ID, p.Name, expErr)
 			}
 			if bindingsSliceEqual(p.InboundBindings, expanded) {
 				continue

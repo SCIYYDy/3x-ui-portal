@@ -1663,3 +1663,610 @@ func TestScheduledCFPoolRefreshTimeAdvance(t *testing.T) {
 		t.Fatalf("new source after switch must not inherit old backoff: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
 	}
 }
+
+func readPersistedPlanBindingsRaw(t *testing.T, dbPath string, planID int64) ([]int, []model.PlanInboundBinding) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+		t.Fatalf("pragma busy_timeout: %v", err)
+	}
+	var nodeIDsJSON, bindJSON string
+	if err := db.QueryRow(`SELECT node_ids_json, inbound_bindings_json FROM plans WHERE id = ?`, planID).Scan(&nodeIDsJSON, &bindJSON); err != nil {
+		t.Fatalf("query raw plan %d: %v", planID, err)
+	}
+	var nodeIDs []int
+	if err := json.Unmarshal([]byte(nodeIDsJSON), &nodeIDs); err != nil {
+		t.Fatalf("unmarshal node_ids_json for plan %d: %v", planID, err)
+	}
+	var bindings []model.PlanInboundBinding
+	if err := json.Unmarshal([]byte(bindJSON), &bindings); err != nil {
+		t.Fatalf("unmarshal inbound_bindings_json for plan %d: %v", planID, err)
+	}
+	return nodeIDs, bindings
+}
+
+func TestScopedPlanRefreshProjectionConsistency(t *testing.T) {
+	ctx := context.Background()
+
+	seedTwoInboundPlans := func(t *testing.T, inbs []xui.Inbound, xuiURL string) (*store.Store, string, *nodecatalog.Manager, model.Plan, model.Plan, model.Plan) {
+		t.Helper()
+		st, dbPath := openCatalogTestStoreWithPath(t)
+		mgr := nodecatalog.New(st, nil)
+		if xuiURL != "" {
+			settings := store.DefaultSiteSettings()
+			settings.XUI = model.XUIConfig{BaseURL: xuiURL, AuthMode: model.XUIAuthBearer, APIToken: "tok", APIVersion: model.XUIAPIVersionV3}
+			if err := st.SaveSiteSettings(ctx, settings); err != nil {
+				t.Fatalf("SaveSiteSettings: %v", err)
+			}
+		}
+		if _, _, err := mgr.UpsertNode(ctx, 1, nodecatalog.UpsertNodeRequest{
+			Name: "Node-A", Mode: model.NodeModeCFDomain, Host: "a-old.example.com", Port: 443,
+		}, inbs); err != nil {
+			t.Fatalf("seed node A: %v", err)
+		}
+		if _, _, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{
+			Name: "Node-B", Mode: model.NodeModeCFDomain, Host: "b-old.example.com", Port: 443,
+		}, inbs); err != nil {
+			t.Fatalf("seed node B: %v", err)
+		}
+		if _, _, err := mgr.UpsertNode(ctx, 4, nodecatalog.UpsertNodeRequest{
+			Name: "Node-Unrelated", Mode: model.NodeModeDirect, Host: "203.0.113.10", Port: 8443,
+		}, inbs); err != nil {
+			t.Fatalf("seed node C: %v", err)
+		}
+
+		cat, err := st.GetNodeCatalog(ctx)
+		if err != nil {
+			t.Fatalf("GetNodeCatalog: %v", err)
+		}
+		pool, err := st.GetCFPool(ctx)
+		if err != nil {
+			t.Fatalf("GetCFPool: %v", err)
+		}
+		mustExpand := func(ids []int) []model.PlanInboundBinding {
+			b, expErr := nodecatalog.ExpandPlanNodes(ids, cat, pool, inbs, true)
+			if expErr != nil {
+				t.Fatalf("expand %v: %v", ids, expErr)
+			}
+			return b
+		}
+		planA, err := st.CreatePlan(ctx, model.Plan{Name: "Plan-A", NodeIDs: []int{1}, InboundBindings: mustExpand([]int{1})})
+		if err != nil {
+			t.Fatalf("create Plan-A: %v", err)
+		}
+		planB, err := st.CreatePlan(ctx, model.Plan{Name: "Plan-B", NodeIDs: []int{2}, InboundBindings: mustExpand([]int{2})})
+		if err != nil {
+			t.Fatalf("create Plan-B: %v", err)
+		}
+		planC, err := st.CreatePlan(ctx, model.Plan{Name: "Plan-Unrelated", NodeIDs: []int{4}, InboundBindings: mustExpand([]int{4})})
+		if err != nil {
+			t.Fatalf("create Plan-Unrelated: %v", err)
+		}
+		return st, dbPath, mgr, planA, planB, planC
+	}
+
+	t.Run("inbound_A_interrupted_before_refresh_inbound_B_refreshes_first", func(t *testing.T) {
+		inbs := sampleInbounds()
+		xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbs})
+		}))
+		defer xuiTS.Close()
+
+		st, dbPath, mgr, planA, planB, planC := seedTwoInboundPlans(t, inbs, xuiTS.URL)
+		unrelatedUpdatedBefore := planC.UpdatedAt
+
+		// Simulate inbound A edit committed to SQLite, then interrupted before its plan refresh runs.
+		if _, _, _, err := st.MutateNodeCatalog(ctx, time.Now().UTC(), true, func(cat *model.NodeCatalog, _ model.CFPool, _ []model.Plan) (bool, error) {
+			e := cat.Entries[1]
+			e.Host = "a-new.example.com"
+			cat.Entries[1] = e
+			return true, nil
+		}); err != nil {
+			t.Fatalf("commit inbound A edit: %v", err)
+		}
+
+		// Inbound B is edited afterwards and refreshes FIRST.
+		if _, _, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{
+			Name: "Node-B", Mode: model.NodeModeCFDomain, Host: "b-new.example.com", Port: 443,
+		}, inbs); err != nil {
+			t.Fatalf("UpsertNode B: %v", err)
+		}
+
+		// Check persisted DB rows directly (never dynamic API expansion).
+		ps, err := mgr.ProjectionStatus(ctx)
+		if err != nil {
+			t.Fatalf("ProjectionStatus: %v", err)
+		}
+		_, rawBindA := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+		_, rawBindB := readPersistedPlanBindingsRaw(t, dbPath, planB.ID)
+		if len(rawBindB) != 1 || rawBindB[0].PublicHost != "b-new.example.com" {
+			t.Fatalf("Plan-B persisted binding mismatch: %+v", rawBindB)
+		}
+		if !ps.Pending && (len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-new.example.com") {
+			t.Fatalf("ProjectionStatus falsely reported synced (Pending=false, status=%+v) while Plan-A still persisted stale host in SQLite: %+v", ps, rawBindA)
+		}
+
+		// Even if pending, scheduled tick must converge both plans cleanly.
+		mgr.RunScheduledTick(ctx)
+
+		psFinal, err := mgr.ProjectionStatus(ctx)
+		if err != nil {
+			t.Fatalf("ProjectionStatus final: %v", err)
+		}
+		if psFinal.Pending || psFinal.LastError != "" {
+			t.Fatalf("expected clean synced projection after tick, got %+v", psFinal)
+		}
+		_, rawBindA = readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+		_, rawBindB = readPersistedPlanBindingsRaw(t, dbPath, planB.ID)
+		if len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-new.example.com" {
+			t.Fatalf("Plan-A persisted binding still stale after recovery: %+v", rawBindA)
+		}
+		if len(rawBindB) != 1 || rawBindB[0].PublicHost != "b-new.example.com" {
+			t.Fatalf("Plan-B persisted binding mismatch after recovery: %+v", rawBindB)
+		}
+		gotC, err := st.GetPlan(ctx, planC.ID)
+		if err != nil {
+			t.Fatalf("GetPlan unrelated: %v", err)
+		}
+		if !gotC.UpdatedAt.Equal(unrelatedUpdatedBefore) {
+			t.Fatalf("unrelated plan updated_at changed: before=%v after=%v", unrelatedUpdatedBefore, gotC.UpdatedAt)
+		}
+	})
+
+	t.Run("inbound_A_refresh_delayed_inbound_B_refreshes_first_then_A_stale_returns_or_cancels", func(t *testing.T) {
+		for _, cancelA := range []bool{false, true} {
+			name := "stale_response_returns"
+			if cancelA {
+				name = "delayed_refresh_never_returns"
+			}
+			t.Run(name, func(t *testing.T) {
+				inbsOld := sampleInbounds()
+				inbsOld[1].StreamSettings = `{"network":"ws","security":"none","wsSettings":{"path":"/ws-old","host":"ws.example.com"}}`
+
+				inbsFresh := sampleInbounds()
+				inbsFresh[1].StreamSettings = `{"network":"ws","security":"none","wsSettings":{"path":"/ws-fresh","host":"ws.example.com"}}`
+
+				var gateActive atomic.Bool
+				aStarted := make(chan struct{}, 1)
+				releaseA := make(chan struct{})
+
+				xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if gateActive.CompareAndSwap(true, false) {
+						aStarted <- struct{}{}
+						select {
+						case <-releaseA:
+						case <-r.Context().Done():
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbsOld})
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbsFresh})
+				}))
+				defer xuiTS.Close()
+
+				st, dbPath, mgr, planA, planB, planC := seedTwoInboundPlans(t, inbsOld, xuiTS.URL)
+				unrelatedUpdatedBefore := planC.UpdatedAt
+
+				// 1. Commit inbound A edit (a-old -> a-new) and start A's refresh which blocks in-flight with earlier seq.
+				if _, _, _, err := st.MutateNodeCatalog(ctx, time.Now().UTC(), true, func(cat *model.NodeCatalog, _ model.CFPool, _ []model.Plan) (bool, error) {
+					e := cat.Entries[1]
+					e.Host = "a-new.example.com"
+					cat.Entries[1] = e
+					return true, nil
+				}); err != nil {
+					t.Fatalf("commit inbound A edit: %v", err)
+				}
+
+				aCtx, aCancel := context.WithCancel(ctx)
+				defer aCancel()
+				gateActive.Store(true)
+				aDone := make(chan error, 1)
+				go func() {
+					aDone <- mgr.RefreshReferencingPlans(aCtx, nil)
+				}()
+				<-aStarted
+
+				// 2. While A is delayed:
+				//    - Admin concurrently adds node #4 to Plan-A (new node selection must never be overwritten).
+				planA.NodeIDs = []int{1, 4}
+				planA.InboundBindings = append(planA.InboundBindings, model.PlanInboundBinding{
+					InboundID: 4, Remark: "Node-Unrelated", PublicHost: "203.0.113.10", PublicPort: 8443, SNI: "www.example.com",
+				})
+				if _, err := st.UpdatePlan(ctx, planA); err != nil {
+					t.Fatalf("concurrent UpdatePlan Plan-A: %v", err)
+				}
+
+				//    - Inbound B is modified afterwards and refreshes FIRST with newer inbounds (inbsFresh).
+				if _, _, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{
+					Name: "Node-B", Mode: model.NodeModeCFDomain, Host: "b-new.example.com", Port: 443,
+				}, inbsFresh); err != nil {
+					t.Fatalf("UpsertNode B: %v", err)
+				}
+
+				// 3. Either A's old response returns late OR A's refresh hangs/never returns.
+				if cancelA {
+					// While A is still hung (simulating never returning), verify the store is NOT
+					// falsely marked synced with stale Plan-A bindings!
+					psHung, err := mgr.ProjectionStatus(ctx)
+					if err != nil {
+						t.Fatalf("ProjectionStatus while A hung: %v", err)
+					}
+					_, rawBindAHung := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+					if !psHung.Pending && (len(rawBindAHung) != 2 || rawBindAHung[0].PublicHost != "a-new.example.com") {
+						t.Fatalf("while A never returned, ProjectionStatus falsely reported synced (%+v) with stale Plan-A in SQLite: %+v", psHung, rawBindAHung)
+					}
+					// Clean up goroutine for test shutdown (using aCancel only after asserting hung state).
+					aCancel()
+					<-aDone
+				} else {
+					close(releaseA)
+					if err := <-aDone; err != nil {
+						t.Fatalf("delayed refresh A returned unexpected error: %v", err)
+					}
+				}
+
+				// 4. Verify directly from SQLite: never falsely synced with stale host, new node selection preserved,
+				//    older A response did not regress B's fresh WSPath, unrelated plan timestamp untouched!
+				ps, err := mgr.ProjectionStatus(ctx)
+				if err != nil {
+					t.Fatalf("ProjectionStatus: %v", err)
+				}
+				if ps.Pending {
+					mgr.RunScheduledTick(ctx)
+					ps, err = mgr.ProjectionStatus(ctx)
+					if err != nil {
+						t.Fatalf("ProjectionStatus after tick: %v", err)
+					}
+				}
+				if ps.Pending || ps.LastError != "" {
+					t.Fatalf("expected synced projection after settlement/tick, got %+v", ps)
+				}
+
+				nodeIDsA, rawBindA := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+				if len(nodeIDsA) != 2 || nodeIDsA[0] != 1 || nodeIDsA[1] != 4 {
+					t.Fatalf("Plan-A new node selection overwritten: got %v want [1 4]", nodeIDsA)
+				}
+				if len(rawBindA) != 2 || rawBindA[0].PublicHost != "a-new.example.com" || rawBindA[1].PublicHost != "203.0.113.10" {
+					t.Fatalf("Plan-A persisted bindings wrong (stale host or missing node #4): %+v", rawBindA)
+				}
+
+				_, rawBindB := readPersistedPlanBindingsRaw(t, dbPath, planB.ID)
+				if len(rawBindB) != 1 || rawBindB[0].PublicHost != "b-new.example.com" || rawBindB[0].WSPath != "/ws-fresh" {
+					t.Fatalf("Plan-B persisted binding wrong or regressed by stale A: %+v", rawBindB)
+				}
+
+				gotC, err := st.GetPlan(ctx, planC.ID)
+				if err != nil {
+					t.Fatalf("GetPlan unrelated: %v", err)
+				}
+				if !gotC.UpdatedAt.Equal(unrelatedUpdatedBefore) {
+					t.Fatalf("unrelated plan updated_at changed: before=%v after=%v", unrelatedUpdatedBefore, gotC.UpdatedAt)
+				}
+			})
+		}
+	})
+
+	t.Run("unreferenced_inbound_B_fast_path_never_skips_prior_gap", func(t *testing.T) {
+		setupUnusedB := func(t *testing.T, xuiFail *atomic.Bool) (*store.Store, string, *nodecatalog.Manager, []xui.Inbound, model.Plan, model.Plan) {
+			t.Helper()
+			inbs := sampleInbounds()
+			xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if xuiFail.Load() {
+					http.Error(w, "xui unavailable", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbs})
+			}))
+			t.Cleanup(xuiTS.Close)
+
+			st, dbPath := openCatalogTestStoreWithPath(t)
+			mgr := nodecatalog.New(st, nil)
+			settings := store.DefaultSiteSettings()
+			settings.XUI = model.XUIConfig{BaseURL: xuiTS.URL, AuthMode: model.XUIAuthBearer, APIToken: "tok", APIVersion: model.XUIAPIVersionV3}
+			if err := st.SaveSiteSettings(ctx, settings); err != nil {
+				t.Fatalf("SaveSiteSettings: %v", err)
+			}
+
+			// Inbound #1 referenced by Plan-A; Inbound #2 UNREFERENCED; Inbound #4 referenced by unrelated Plan-C.
+			if _, _, err := mgr.UpsertNode(ctx, 1, nodecatalog.UpsertNodeRequest{
+				Name: "Node-A", Mode: model.NodeModeCFDomain, Host: "a-old.example.com", Port: 443,
+			}, inbs); err != nil {
+				t.Fatalf("seed node A: %v", err)
+			}
+			if _, _, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{
+				Name: "Node-B-Unused", Mode: model.NodeModeCFDomain, Host: "b-unused.example.com", Port: 443,
+			}, inbs); err != nil {
+				t.Fatalf("seed node B: %v", err)
+			}
+			if _, _, err := mgr.UpsertNode(ctx, 4, nodecatalog.UpsertNodeRequest{
+				Name: "Node-Unrelated", Mode: model.NodeModeDirect, Host: "203.0.113.10", Port: 8443,
+			}, inbs); err != nil {
+				t.Fatalf("seed node C: %v", err)
+			}
+
+			cat, _ := st.GetNodeCatalog(ctx)
+			pool, _ := st.GetCFPool(ctx)
+			bA, _ := nodecatalog.ExpandPlanNodes([]int{1}, cat, pool, inbs, true)
+			bC, _ := nodecatalog.ExpandPlanNodes([]int{4}, cat, pool, inbs, true)
+			planA, err := st.CreatePlan(ctx, model.Plan{Name: "Plan-A", NodeIDs: []int{1}, InboundBindings: bA})
+			if err != nil {
+				t.Fatalf("create Plan-A: %v", err)
+			}
+			planC, err := st.CreatePlan(ctx, model.Plan{Name: "Plan-Unrelated", NodeIDs: []int{4}, InboundBindings: bC})
+			if err != nil {
+				t.Fatalf("create Plan-Unrelated: %v", err)
+			}
+			return st, dbPath, mgr, inbs, planA, planC
+		}
+
+		t.Run("unconfigure_nil_inbounds_xui_down_stays_pending_and_tick_recovers", func(t *testing.T) {
+			var xuiFail atomic.Bool
+			st, dbPath, mgr, _, planA, planC := setupUnusedB(t, &xuiFail)
+			unrelatedUpdatedBefore := planC.UpdatedAt
+
+			if _, _, _, err := st.MutateNodeCatalog(ctx, time.Now().UTC(), true, func(cat *model.NodeCatalog, _ model.CFPool, _ []model.Plan) (bool, error) {
+				e := cat.Entries[1]
+				e.Host = "a-v2.example.com"
+				cat.Entries[1] = e
+				return true, nil
+			}); err != nil {
+				t.Fatalf("commit A v2: %v", err)
+			}
+
+			xuiFail.Store(true)
+			_, pvUnconf, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{Mode: model.NodeModeUnconfigured}, nil)
+			if err != nil {
+				t.Fatalf("unconfigure unreferenced B: %v", err)
+			}
+			psDown, err := mgr.ProjectionStatus(ctx)
+			if err != nil {
+				t.Fatalf("ProjectionStatus while xui down: %v", err)
+			}
+			_, rawBindA := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+			if !psDown.Pending || !pvUnconf.ProjectionPending {
+				t.Fatalf("unreferenced B fast path (inbounds==nil) falsely marked projection synced while Plan-A still holds %+v (status=%+v poolView=%+v)", rawBindA, psDown, pvUnconf)
+			}
+
+			// Restore 3x-ui and recover via scheduled tick.
+			xuiFail.Store(false)
+			mgr.RunScheduledTick(ctx)
+
+			psRec, err := mgr.ProjectionStatus(ctx)
+			if err != nil {
+				t.Fatalf("ProjectionStatus after tick: %v", err)
+			}
+			if psRec.Pending || psRec.LastError != "" {
+				t.Fatalf("expected projection recovered after tick, got %+v", psRec)
+			}
+			_, rawBindA = readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+			if len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-v2.example.com" {
+				t.Fatalf("Plan-A persisted binding not recovered to a-v2.example.com: %+v", rawBindA)
+			}
+			if gotC, _ := st.GetPlan(ctx, planC.ID); !gotC.UpdatedAt.Equal(unrelatedUpdatedBefore) {
+				t.Fatalf("unrelated plan updated_at changed: before=%v after=%v", unrelatedUpdatedBefore, gotC.UpdatedAt)
+			}
+		})
+
+		t.Run("unconfigure_nil_inbounds_xui_healthy_updates_plan_A", func(t *testing.T) {
+			var xuiFail atomic.Bool
+			st, dbPath, mgr, _, planA, planC := setupUnusedB(t, &xuiFail)
+			unrelatedUpdatedBefore := planC.UpdatedAt
+
+			if _, _, _, err := st.MutateNodeCatalog(ctx, time.Now().UTC(), true, func(cat *model.NodeCatalog, _ model.CFPool, _ []model.Plan) (bool, error) {
+				e := cat.Entries[1]
+				e.Host = "a-v2.example.com"
+				cat.Entries[1] = e
+				return true, nil
+			}); err != nil {
+				t.Fatalf("commit A v2: %v", err)
+			}
+
+			if _, _, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{Mode: model.NodeModeUnconfigured}, nil); err != nil {
+				t.Fatalf("unconfigure unreferenced B: %v", err)
+			}
+			ps, _ := mgr.ProjectionStatus(ctx)
+			_, rawBindA := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+			if !ps.Pending && (len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-v2.example.com") {
+				t.Fatalf("unreferenced B fast path (healthy xui) falsely marked synced while Plan-A still holds %+v (status=%+v)", rawBindA, ps)
+			}
+			if len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-v2.example.com" {
+				t.Fatalf("Plan-A expected a-v2.example.com in SQLite, got %+v", rawBindA)
+			}
+			if gotC, _ := st.GetPlan(ctx, planC.ID); !gotC.UpdatedAt.Equal(unrelatedUpdatedBefore) {
+				t.Fatalf("unrelated plan updated_at changed: before=%v after=%v", unrelatedUpdatedBefore, gotC.UpdatedAt)
+			}
+		})
+
+		t.Run("upsert_unreferenced_B_with_inbounds_updates_plan_A", func(t *testing.T) {
+			var xuiFail atomic.Bool
+			st, dbPath, mgr, inbs, planA, planC := setupUnusedB(t, &xuiFail)
+			unrelatedUpdatedBefore := planC.UpdatedAt
+
+			if _, _, _, err := st.MutateNodeCatalog(ctx, time.Now().UTC(), true, func(cat *model.NodeCatalog, _ model.CFPool, _ []model.Plan) (bool, error) {
+				e := cat.Entries[1]
+				e.Host = "a-v3.example.com"
+				cat.Entries[1] = e
+				return true, nil
+			}); err != nil {
+				t.Fatalf("commit A v3: %v", err)
+			}
+			if _, _, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{
+				Name: "Node-B-Unused", Mode: model.NodeModeCFDomain, Host: "b-unused-v2.example.com", Port: 443,
+			}, inbs); err != nil {
+				t.Fatalf("UpsertNode unreferenced B with inbounds: %v", err)
+			}
+			ps, _ := mgr.ProjectionStatus(ctx)
+			_, rawBindA := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+			if !ps.Pending && (len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-v3.example.com") {
+				t.Fatalf("unreferenced B UpsertNode falsely marked synced while Plan-A still persisted %+v (status=%+v)", rawBindA, ps)
+			}
+			if len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-v3.example.com" {
+				t.Fatalf("Plan-A expected a-v3.example.com in SQLite, got %+v", rawBindA)
+			}
+			if gotC, _ := st.GetPlan(ctx, planC.ID); !gotC.UpdatedAt.Equal(unrelatedUpdatedBefore) {
+				t.Fatalf("unrelated plan updated_at changed: before=%v after=%v", unrelatedUpdatedBefore, gotC.UpdatedAt)
+			}
+		})
+
+		t.Run("unreferenced_cf_pool_fast_path_inbounds_nil_updates_plan_A", func(t *testing.T) {
+			var xuiFail atomic.Bool
+			st, dbPath, mgr, _, planA, planC := setupUnusedB(t, &xuiFail)
+			unrelatedUpdatedBefore := planC.UpdatedAt
+
+			if _, _, _, err := st.MutateNodeCatalog(ctx, time.Now().UTC(), true, func(cat *model.NodeCatalog, _ model.CFPool, _ []model.Plan) (bool, error) {
+				e := cat.Entries[1]
+				e.Host = "a-v4.example.com"
+				cat.Entries[1] = e
+				return true, nil
+			}); err != nil {
+				t.Fatalf("commit A v4: %v", err)
+			}
+			if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+				Addresses:     []string{"198.51.100.8"},
+				IntervalHours: 6,
+			}, nil, false); err != nil {
+				t.Fatalf("UpdateCFPool with no cf_pool plans: %v", err)
+			}
+			ps, _ := mgr.ProjectionStatus(ctx)
+			_, rawBindA := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+			if !ps.Pending && (len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-v4.example.com") {
+				t.Fatalf("unreferenced CF pool fast path falsely marked synced while Plan-A still persisted %+v (status=%+v)", rawBindA, ps)
+			}
+			if len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-v4.example.com" {
+				t.Fatalf("Plan-A expected a-v4.example.com in SQLite after CF pool refresh, got %+v", rawBindA)
+			}
+			if gotC, _ := st.GetPlan(ctx, planC.ID); !gotC.UpdatedAt.Equal(unrelatedUpdatedBefore) {
+				t.Fatalf("unrelated plan updated_at changed: before=%v after=%v", unrelatedUpdatedBefore, gotC.UpdatedAt)
+			}
+		})
+
+		t.Run("clean_unreferenced_fast_path_skips_xui_call_when_no_prior_gap", func(t *testing.T) {
+			inbs := sampleInbounds()
+			var xuiCalls atomic.Int32
+			xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				xuiCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbs})
+			}))
+			defer xuiTS.Close()
+
+			st, _ := openCatalogTestStoreWithPath(t)
+			mgr := nodecatalog.New(st, nil)
+			settings := store.DefaultSiteSettings()
+			settings.XUI = model.XUIConfig{BaseURL: xuiTS.URL, AuthMode: model.XUIAuthBearer, APIToken: "tok", APIVersion: model.XUIAPIVersionV3}
+			if err := st.SaveSiteSettings(ctx, settings); err != nil {
+				t.Fatalf("SaveSiteSettings: %v", err)
+			}
+
+			_, _, _ = mgr.UpsertNode(ctx, 1, nodecatalog.UpsertNodeRequest{Name: "Node-A", Mode: model.NodeModeCFDomain, Host: "a-old.example.com", Port: 443}, inbs)
+			_, _, _ = mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{Name: "Node-B-Unused", Mode: model.NodeModeCFDomain, Host: "b-unused.example.com", Port: 443}, inbs)
+			cat, _ := st.GetNodeCatalog(ctx)
+			pool, _ := st.GetCFPool(ctx)
+			bA, _ := nodecatalog.ExpandPlanNodes([]int{1}, cat, pool, inbs, true)
+			planA, _ := st.CreatePlan(ctx, model.Plan{Name: "Plan-A", NodeIDs: []int{1}, InboundBindings: bA})
+			aUpdatedBefore := planA.UpdatedAt
+
+			// No prior gap exists -> unconfiguring unreferenced B with nil inbounds and updating unused CF pool
+			// must stay on the fast path with 0 upstream 3x-ui requests and untouched Plan-A timestamp.
+			if _, _, err := mgr.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{Mode: model.NodeModeUnconfigured}, nil); err != nil {
+				t.Fatalf("unconfigure unreferenced B: %v", err)
+			}
+			if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{Addresses: []string{"198.51.100.9"}, IntervalHours: 6}, nil, false); err != nil {
+				t.Fatalf("update unused CF pool: %v", err)
+			}
+			if gotCalls := xuiCalls.Load(); gotCalls != 0 {
+				t.Fatalf("expected clean unreferenced fast path to make 0 3x-ui calls, got %d", gotCalls)
+			}
+			if ps, err := mgr.ProjectionStatus(ctx); err != nil || ps.Pending {
+				t.Fatalf("expected synced projection after clean fast path, got %+v err=%v", ps, err)
+			}
+			if gotA, _ := st.GetPlan(ctx, planA.ID); !gotA.UpdatedAt.Equal(aUpdatedBefore) {
+				t.Fatalf("Plan-A updated_at must stay untouched on clean unreferenced fast path")
+			}
+		})
+	})
+
+	t.Run("expand_plan_nodes_error_must_not_silently_mark_projection_complete", func(t *testing.T) {
+		inbs := sampleInbounds()
+		xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbs})
+		}))
+		defer xuiTS.Close()
+
+		st, dbPath, mgr, planA, _, planC := seedTwoInboundPlans(t, inbs, xuiTS.URL)
+		unrelatedUpdatedBefore := planC.UpdatedAt
+
+		// Seed a plan with invalid node_ids containing 0 so ExpandPlanNodes(..., false) returns an error.
+		badPlan, err := st.CreatePlan(ctx, model.Plan{
+			Name:    "Plan-InvalidNodeID",
+			NodeIDs: []int{1, 0},
+			InboundBindings: []model.PlanInboundBinding{
+				{InboundID: 1, Remark: "Node-A", PublicHost: "a-old.example.com", PublicPort: 443, SNI: "a-old.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("create invalid plan: %v", err)
+		}
+
+		_, pv, err := mgr.UpsertNode(ctx, 1, nodecatalog.UpsertNodeRequest{
+			Name: "Node-A", Mode: model.NodeModeCFDomain, Host: "a-new.example.com", Port: 443,
+		}, inbs)
+		if err != nil {
+			t.Fatalf("UpsertNode A: %v", err)
+		}
+
+		ps, err := mgr.ProjectionStatus(ctx)
+		if err != nil {
+			t.Fatalf("ProjectionStatus: %v", err)
+		}
+		if !ps.Pending || ps.LastError == "" || !pv.ProjectionPending || pv.ProjectionError == "" {
+			t.Fatalf("ExpandPlanNodes error was silently marked globally synced! status=%+v poolView=%+v", ps, pv)
+		}
+		if ps.AppliedCatalogVersion >= ps.TargetCatalogVersion {
+			t.Fatalf("AppliedCatalogVersion must not advance on ExpandPlanNodes error: status=%+v", ps)
+		}
+		if err := mgr.RefreshReferencingPlans(ctx, inbs); err == nil {
+			t.Fatalf("RefreshReferencingPlans must return error while invalid plan node_ids exists")
+		}
+
+		// Repair invalid node_ids and verify scheduled tick recovers cleanly.
+		badPlan.NodeIDs = []int{1}
+		if _, err := st.UpdatePlan(ctx, badPlan); err != nil {
+			t.Fatalf("repair badPlan: %v", err)
+		}
+		mgr.RunScheduledTick(ctx)
+
+		psAfter, err := mgr.ProjectionStatus(ctx)
+		if err != nil {
+			t.Fatalf("ProjectionStatus after repair: %v", err)
+		}
+		if psAfter.Pending || psAfter.LastError != "" {
+			t.Fatalf("expected projection recovered after repairing invalid plan, got %+v", psAfter)
+		}
+		_, rawBindA := readPersistedPlanBindingsRaw(t, dbPath, planA.ID)
+		_, rawBindBad := readPersistedPlanBindingsRaw(t, dbPath, badPlan.ID)
+		if len(rawBindA) != 1 || rawBindA[0].PublicHost != "a-new.example.com" {
+			t.Fatalf("Plan-A not recovered after repair: %+v", rawBindA)
+		}
+		if len(rawBindBad) != 1 || rawBindBad[0].PublicHost != "a-new.example.com" {
+			t.Fatalf("repaired plan not updated to a-new.example.com: %+v", rawBindBad)
+		}
+		gotC, err := st.GetPlan(ctx, planC.ID)
+		if err != nil {
+			t.Fatalf("GetPlan unrelated: %v", err)
+		}
+		if !gotC.UpdatedAt.Equal(unrelatedUpdatedBefore) {
+			t.Fatalf("unrelated plan updated_at changed: before=%v after=%v", unrelatedUpdatedBefore, gotC.UpdatedAt)
+		}
+	})
+}
