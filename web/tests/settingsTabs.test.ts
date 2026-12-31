@@ -8,6 +8,7 @@ import {
   DEFAULT_SETTINGS_TAB,
   SETTINGS_FIELD_TAB_MAP,
   SETTINGS_TABS,
+  cloneSiteSettings,
   computeDirtySettingsTabs,
   computeSettingsTabErrorCounts,
   createSettingsTabSnapshots,
@@ -16,6 +17,9 @@ import {
   inferServerSettingsErrorLocation,
   locateFirstSettingsValidationError,
   parseSettingsTab,
+  patchPersistedRulesetInBaseline,
+  serializeSettingsForm,
+  shouldApplyPutResponseToForm,
 } from '../src/utils/settingsTabs.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -200,8 +204,61 @@ test('inferServerSettingsErrorLocation maps backend 400 errors to the right tab 
   assert.equal(SETTINGS_FIELD_TAB_MAP.traffic_nic_factor, 'monitor')
 })
 
-test('AdminSettingsTab static audit: reuses .tabs/.tab-btn, keeps hidden file inputs mounted, and preserves PanelModal close guard', () => {
+test('patchPersistedRulesetInBaseline reflects server-persisted ruleset mutations without clobbering unrelated drafts', () => {
+  const baseline = makeSampleSettings()
+  baseline.clash_rulesets.push({
+    name: 'proxy',
+    behavior: 'domain',
+    target: '🚀 节点选择',
+    upstream_url: 'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/proxy.txt',
+    source: 'url',
+    enabled: true,
+  })
+  const form = cloneSiteSettings(baseline)
+
+  // User edits basic tab first (dirtyTabs = ['basic'])
+  form.site_name = 'Unsaved Draft'
+  let nextBase = patchPersistedRulesetInBaseline(baseline, {
+    type: 'source',
+    name: 'proxy',
+    source: 'uploaded',
+  })
+  assert.ok(nextBase)
+  form.clash_rulesets[1].source = 'uploaded'
+
+  // Unsaved basic draft stays dirty; rules tab is NOT falsely marked dirty
+  assert.deepEqual(
+    computeDirtySettingsTabs(form, createSettingsTabSnapshots(nextBase)),
+    ['basic'],
+  )
+
+  // Deleting a server-persisted ruleset removes only that entry from baseline; basic draft remains dirty
+  nextBase = patchPersistedRulesetInBaseline(nextBase, { type: 'delete', name: 'proxy' })
+  assert.ok(nextBase)
+  form.clash_rulesets = form.clash_rulesets.filter((r) => r.name !== 'proxy')
+  assert.deepEqual(
+    computeDirtySettingsTabs(form, createSettingsTabSnapshots(nextBase)),
+    ['basic'],
+  )
+
+  // Reverting basic draft restores clean state across all tabs
+  form.site_name = baseline.site_name
+  assert.deepEqual(computeDirtySettingsTabs(form, createSettingsTabSnapshots(nextBase)), [])
+})
+
+test('shouldApplyPutResponseToForm allows applying response only when live form matches submitted snapshot', () => {
+  const form = makeSampleSettings()
+  const submitted = serializeSettingsForm(form)
+  assert.equal(shouldApplyPutResponseToForm(submitted, serializeSettingsForm(form)), true)
+  assert.equal(shouldApplyPutResponseToForm('', submitted), false)
+
+  form.probe_interval_seconds = 77
+  assert.equal(shouldApplyPutResponseToForm(submitted, serializeSettingsForm(form)), false)
+})
+
+test('AdminSettingsTab & CSS static audit: scoped styles, aligned 2-col cards, mutation locks, and no stale wasClean/idx', () => {
   const sfc = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminSettingsTab.vue'), 'utf8')
+  const css = fs.readFileSync(path.join(WEB_SRC_DIR, 'styles/main.css'), 'utf8')
 
   // Uses .tabs and .tab-btn with proper ARIA tablist/tab/tabpanel semantics
   assert.ok(sfc.includes('class="tabs settings-tabs"'), 'must reuse .tabs class')
@@ -211,7 +268,7 @@ test('AdminSettingsTab static audit: reuses .tabs/.tab-btn, keeps hidden file in
   assert.ok(sfc.includes('role="tabpanel"'), 'must expose role="tabpanel"')
   assert.ok(sfc.includes('@keydown="onTabKeydown'), 'must wire keyboard tab navigation')
 
-  // All 4 panels exist and use v-show + hidden so only one panel is visible at a time
+  // All 4 panels exist, carry settings-tab-panel, and use v-show + hidden so only one panel is visible at a time
   for (const key of ['basic', 'monitor', 'clash', 'rules']) {
     assert.ok(sfc.includes(`id="settings-panel-${key}"`), `missing panel for ${key}`)
     assert.ok(sfc.includes(`v-show="activeTab === '${key}'"`), `panel ${key} must show only when active`)
@@ -227,4 +284,27 @@ test('AdminSettingsTab static audit: reuses .tabs/.tab-btn, keeps hidden file in
   // PanelModal close guard remains intact
   assert.ok(sfc.includes('<PanelModal'), 'must preserve PanelModal for add ruleset modal')
   assert.ok(sfc.includes(':dirty="isAddRulesetDirty"'), 'must preserve dirty guard on add ruleset modal')
+
+  // In-flight write locks, baseline-aware ruleset mutations, no stale wasClean or stale delete idx
+  assert.ok(sfc.includes('isSettingsMutationLocked'), 'must define unified settings mutation lock')
+  assert.ok(
+    sfc.includes('<fieldset class="panel-form-fieldset" :disabled="isSettingsMutationLocked">'),
+    'must lock form controls during conflicting in-flight writes while keeping tabs switchable',
+  )
+  assert.equal(sfc.includes('const wasClean'), false, 'must not rely on stale pre-request wasClean flag')
+  assert.ok(sfc.includes('shouldApplyPutResponseToForm('), 'must guard PUT response overwrite')
+  assert.ok(sfc.includes('patchPersistedRulesetInBaseline('), 'must patch baseline surgically on ruleset ops')
+  assert.equal(sfc.includes('onDeleteRuleset(rs, idx)'), false, 'must not delete ruleset using stale loop idx')
+
+  // Save-scope hint must accurately clarify save + auto-save on sync without claiming all ruleset actions are instant
+  assert.equal(sfc.includes('规则集操作即时生效'), false, 'must not claim all ruleset operations take effect immediately')
+  assert.ok(sfc.includes('同步规则集会自动先保存'), 'must clarify that ruleset sync auto-saves pending edits')
+
+  // CSS scoping: .tab-btn:focus-visible must be scoped to .settings-tabs, and 2-col card top alignment fixed
+  assert.equal(/^\.tab-btn:focus-visible\b/m.test(css), false, 'must not modify global .tab-btn:focus-visible')
+  assert.ok(css.includes('.settings-tabs .tab-btn:focus-visible'), 'must scope focus-visible to .settings-tabs')
+  assert.ok(
+    css.includes('.settings-tab-panel .grid-2 > .card + .card'),
+    'must reset second card top margin inside settings .grid-2',
+  )
 })

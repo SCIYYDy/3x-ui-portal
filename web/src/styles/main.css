@@ -1133,12 +1133,6 @@ a:hover {
   color: var(--accent);
 }
 
-.tab-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-  border-radius: 6px 6px 0 0;
-}
-
 .tab-btn.active {
   color: var(--accent);
   border-bottom-color: var(--accent);
@@ -1173,6 +1167,16 @@ a:hover {
   gap: 6px;
   padding: 11px 14px 9px;
   flex-shrink: 0;
+}
+
+.settings-tabs .tab-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px 6px 0 0;
+}
+
+.settings-tab-panel .grid-2 > .card + .card {
+  margin-top: 0;
 }
 
 .settings-tab-dirty-dot {

@@ -1,4 +1,4 @@
-import type { ClashRuleValidationError, SiteSettings } from '../types'
+import type { ClashRuleValidationError, ClashRulesetSource, SiteSettings } from '../types'
 
 export type SettingsTabKey = 'basic' | 'monitor' | 'clash' | 'rules'
 
@@ -138,6 +138,59 @@ export function serializeSettingsTabSlice(form: SiteSettings, tab: SettingsTabKe
         clash_rulesets: (form.clash_rulesets || []).map((rs) => ({ ...rs })),
       })
   }
+}
+
+export function serializeSettingsForm(form: SiteSettings): string {
+  const { site_logo_url: _siteLogoURL, ...rest } = form
+  return JSON.stringify({
+    ...rest,
+    xui: { ...form.xui },
+    clash_rulesets: (form.clash_rulesets || []).map((rs) => ({ ...rs })),
+  })
+}
+
+export function cloneSiteSettings(settings: SiteSettings): SiteSettings {
+  return {
+    ...settings,
+    xui: { ...settings.xui },
+    clash_rulesets: (settings.clash_rulesets || []).map((rs) => ({ ...rs })),
+  }
+}
+
+export type PersistedRulesetBaselineMutation =
+  | { type: 'source'; name: string; source: ClashRulesetSource }
+  | { type: 'delete'; name: string }
+
+/**
+ * Surgically reflects a server-persisted ruleset change into the clean settings baseline
+ * without marking unrelated unsaved drafts as clean or clean tabs as dirty.
+ */
+export function patchPersistedRulesetInBaseline(
+  baseline: SiteSettings | null,
+  mutation: PersistedRulesetBaselineMutation,
+): SiteSettings | null {
+  if (!baseline) return null
+  const next = cloneSiteSettings(baseline)
+  if (mutation.type === 'source') {
+    const item = next.clash_rulesets.find((rs) => rs.name === mutation.name)
+    if (item) {
+      item.source = mutation.source
+    }
+  } else if (mutation.type === 'delete') {
+    next.clash_rulesets = next.clash_rulesets.filter((rs) => rs.name !== mutation.name)
+  }
+  return next
+}
+
+/**
+ * Defense-in-depth check before applying a PUT /api/admin/settings response over live form state:
+ * only overwrite the form when it has not diverged from what was submitted.
+ */
+export function shouldApplyPutResponseToForm(
+  submittedSnapshot: string,
+  currentSnapshot: string,
+): boolean {
+  return submittedSnapshot !== '' && submittedSnapshot === currentSnapshot
 }
 
 export function createSettingsTabSnapshots(form: SiteSettings): Record<SettingsTabKey, string> {

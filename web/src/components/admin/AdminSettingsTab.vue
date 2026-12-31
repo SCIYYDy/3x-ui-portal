@@ -41,13 +41,13 @@
     <div class="status-bar-card">
       <div class="status-bar-left">
         <strong style="font-size: 14px;">系统设置</strong>
-        <span class="status-bar-meta">保存将统一提交各标签页修改；图标上传与规则集操作即时生效</span>
+        <span class="status-bar-meta">「保存设置」统一提交全部分组修改；同步规则集会自动先保存未提交修改，图标上传即时生效</span>
         <span v-if="isDirty" class="badge badge-warning">未保存：{{ dirtyTabLabels }}</span>
         <span v-if="totalErrorCount > 0" class="badge badge-danger">{{ totalErrorCount }} 项待修正</span>
         <span v-if="activeBackgroundTaskText" class="badge badge-info">{{ activeBackgroundTaskText }}</span>
       </div>
       <div class="status-bar-actions">
-        <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="onSave">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="isSettingsMutationLocked" @click="onSave">
           {{ saving ? '保存中...' : '保存设置' }}
         </button>
       </div>
@@ -74,16 +74,18 @@
       <!-- 分组 1：基础设置（3x-ui 连接 + 门户与订阅外观） -->
       <section
         id="settings-panel-basic"
+        class="settings-tab-panel"
         role="tabpanel"
         aria-labelledby="settings-tab-basic"
         :hidden="activeTab !== 'basic'"
         v-show="activeTab === 'basic'"
       >
+        <fieldset class="panel-form-fieldset" :disabled="isSettingsMutationLocked">
         <div class="grid-2">
           <div class="card">
             <div class="card-header">
               <h3 class="card-title">3x-ui 连接</h3>
-              <button type="button" class="btn btn-sm" :disabled="testing" @click="onTest">
+              <button type="button" class="btn btn-sm" :disabled="testing || isSettingsMutationLocked" @click="onTest">
                 {{ testing ? '测试中...' : '测试连通并拉取入站' }}
               </button>
             </div>
@@ -259,16 +261,19 @@
             </table>
           </div>
         </div>
+        </fieldset>
       </section>
 
       <!-- 分组 2：设备监控（HWID 设备管控与节点探活 + 网卡流量监控设置） -->
       <section
         id="settings-panel-monitor"
+        class="settings-tab-panel"
         role="tabpanel"
         aria-labelledby="settings-tab-monitor"
         :hidden="activeTab !== 'monitor'"
         v-show="activeTab === 'monitor'"
       >
+        <fieldset class="panel-form-fieldset" :disabled="isSettingsMutationLocked">
         <div class="grid-2">
           <div class="card">
             <div class="card-header">
@@ -381,16 +386,19 @@
             </div>
           </div>
         </div>
+        </fieldset>
       </section>
 
       <!-- 分组 3：Clash 参数（自动测速与传输优化） -->
       <section
         id="settings-panel-clash"
+        class="settings-tab-panel"
         role="tabpanel"
         aria-labelledby="settings-tab-clash"
         :hidden="activeTab !== 'clash'"
         v-show="activeTab === 'clash'"
       >
+        <fieldset class="panel-form-fieldset" :disabled="isSettingsMutationLocked">
         <div class="card">
           <div class="card-header">
             <h3 class="card-title">Clash 订阅参数与自动测速（auto）策略组</h3>
@@ -470,16 +478,19 @@
             </label>
           </div>
         </div>
+        </fieldset>
       </section>
 
       <!-- 分组 4：分流规则（按真实生效优先级从上到下排布） -->
       <section
         id="settings-panel-rules"
+        class="settings-tab-panel"
         role="tabpanel"
         aria-labelledby="settings-tab-rules"
         :hidden="activeTab !== 'rules'"
         v-show="activeTab === 'rules'"
       >
+        <fieldset class="panel-form-fieldset" :disabled="isSettingsMutationLocked">
         <div class="card">
           <div class="card-header" style="flex-wrap: wrap; gap: 8px;">
             <div>
@@ -495,11 +506,17 @@
               </div>
             </div>
             <div class="btn-group">
-              <button type="button" class="btn btn-sm" :disabled="rulesetsLoading" @click="loadRulesets(true)">
+              <button type="button" class="btn btn-sm" :disabled="rulesetsLoading || isSettingsMutationLocked" @click="loadRulesets(true)">
                 {{ rulesetsLoading ? '刷新中...' : '刷新状态' }}
               </button>
-              <button type="button" class="btn btn-sm" @click="restoreDefaultFiveRulesets">恢复默认 5 套</button>
-              <button type="button" class="btn btn-primary btn-sm" :disabled="syncingAll" @click="onSyncAllRulesets">
+              <button type="button" class="btn btn-sm" :disabled="isSettingsMutationLocked" @click="restoreDefaultFiveRulesets">恢复默认 5 套</button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="isSettingsMutationLocked"
+                title="将先自动保存全部分组的未提交修改，再执行全量同步"
+                @click="onSyncAllRulesets"
+              >
                 {{ syncingAll ? '同步中...' : '立即全量同步' }}
               </button>
             </div>
@@ -674,7 +691,7 @@
                   支持自由增删、启停、调整匹配顺序及自定义目标策略组；仅「已启用且已缓存就绪」的规则集写入订阅 YAML。
                 </div>
               </div>
-              <button type="button" class="btn btn-outline-primary btn-sm" @click="openAddRulesetModal">
+              <button type="button" class="btn btn-outline-primary btn-sm" :disabled="isSettingsMutationLocked" @click="openAddRulesetModal">
                 + 添加托管规则集
               </button>
             </div>
@@ -803,7 +820,8 @@
                         <button
                           type="button"
                           class="btn btn-sm"
-                          :disabled="syncingName === rs.name || rs.source === 'uploaded'"
+                          :disabled="isSettingsMutationLocked || rs.source === 'uploaded'"
+                          title="将先自动保存全部分组的未提交修改，再同步该规则集"
                           @click="onSyncOneRuleset(rs.name)"
                         >
                           {{ syncingName === rs.name ? '同步中...' : '同步' }}
@@ -811,7 +829,7 @@
                         <button
                           type="button"
                           class="btn btn-sm"
-                          :disabled="uploadingName === rs.name"
+                          :disabled="isSettingsMutationLocked"
                           @click="triggerUpload(rs.name)"
                         >
                           {{ uploadingName === rs.name ? '上传中...' : '上传覆盖' }}
@@ -820,7 +838,7 @@
                           v-if="rs.source === 'uploaded'"
                           type="button"
                           class="btn btn-sm"
-                          :disabled="restoringName === rs.name"
+                          :disabled="isSettingsMutationLocked"
                           @click="onRestoreRuleset(rs.name)"
                         >
                           {{ restoringName === rs.name ? '恢复中...' : '恢复地址同步' }}
@@ -828,8 +846,8 @@
                         <button
                           type="button"
                           class="btn btn-soft-danger btn-sm"
-                          :disabled="deletingName === rs.name"
-                          @click="onDeleteRuleset(rs, idx)"
+                          :disabled="isSettingsMutationLocked"
+                          @click="onDeleteRuleset(rs)"
                         >
                           {{ deletingName === rs.name ? '删除中...' : '删除' }}
                         </button>
@@ -863,6 +881,7 @@
             </div>
           </div>
         </div>
+        </fieldset>
       </section>
     </template>
 
@@ -871,12 +890,14 @@
       :visible="addRulesetModal.visible"
       :title="addRulesetModal.editingIndex !== null ? '编辑已添加的托管规则集' : '添加托管规则集'"
       :dirty="isAddRulesetDirty"
+      :busy="isSettingsMutationLocked"
       :saved-message="addRulesetModal.savedMessage"
       box-style="max-width: 520px;"
       test-id="admin-settings-add-ruleset-modal"
       @close="closeAddRulesetModal"
     >
       <form @submit.prevent="confirmAddRuleset">
+        <fieldset class="panel-form-fieldset" :disabled="isSettingsMutationLocked">
           <div class="grid-2" style="gap: 10px;">
             <div class="form-group">
               <label class="form-label">标识名（小写字母/数字/-/_）</label>
@@ -938,10 +959,11 @@
           </label>
 
           <div class="btn-group" style="justify-content: flex-end;">
-            <button type="submit" class="btn btn-primary">
+            <button type="submit" class="btn btn-primary" :disabled="isSettingsMutationLocked">
               {{ addRulesetModal.editingIndex !== null ? '保存修改' : '确认添加' }}
             </button>
           </div>
+        </fieldset>
         </form>
     </PanelModal>
   </div>
@@ -991,6 +1013,7 @@ import {
   DEFAULT_SETTINGS_TAB,
   SETTINGS_TABS,
   type SettingsTabKey,
+  cloneSiteSettings,
   computeDirtySettingsTabs,
   computeSettingsTabErrorCounts,
   createSettingsTabSnapshots,
@@ -999,6 +1022,9 @@ import {
   inferServerSettingsErrorLocation,
   locateFirstSettingsValidationError,
   parseSettingsTab,
+  patchPersistedRulesetInBaseline,
+  serializeSettingsForm,
+  shouldApplyPutResponseToForm,
 } from '../../utils/settingsTabs'
 
 const route = useRoute()
@@ -1058,6 +1084,8 @@ watch(
   },
 )
 
+const pendingFocusField = ref('')
+
 function focusSettingsField(field?: string) {
   if (!field || typeof document === 'undefined') return
   const normalized = field.replace(/\./g, '-')
@@ -1067,6 +1095,15 @@ function focusSettingsField(field?: string) {
     el.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
   el.focus({ preventScroll: true })
+}
+
+function scheduleFocusSettingsField(field?: string) {
+  if (!field) return
+  if (isSettingsMutationLocked.value) {
+    pendingFocusField.value = field
+    return
+  }
+  void nextTick(() => focusSettingsField(field))
 }
 
 const DEFAULT_RULESET_PREFIX = 'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/'
@@ -1113,6 +1150,7 @@ const siteLogoDeleting = ref(false)
 const siteLogoInputRef = ref<HTMLInputElement | null>(null)
 
 let unmounted = false
+const cleanSettingsBaseline = ref<SiteSettings | null>(null)
 const cleanSnapshot = ref('')
 const cleanTabSnapshots = ref<Partial<Record<SettingsTabKey, string>>>({})
 
@@ -1156,18 +1194,45 @@ const form = reactive<SiteSettings>({
 })
 
 function serializeForm(): string {
-  const { site_logo_url: _siteLogoURL, ...rest } = form
-  return JSON.stringify({
-    ...rest,
-    xui: { ...form.xui },
-    clash_rulesets: form.clash_rulesets.map((rs) => ({ ...rs })),
-  })
+  return serializeSettingsForm(form)
+}
+
+function syncCleanSnapshotsFromBaseline() {
+  if (!cleanSettingsBaseline.value) {
+    cleanSnapshot.value = ''
+    cleanTabSnapshots.value = {}
+    return
+  }
+  cleanSnapshot.value = serializeSettingsForm(cleanSettingsBaseline.value)
+  cleanTabSnapshots.value = createSettingsTabSnapshots(cleanSettingsBaseline.value)
+}
+
+function setCleanBaseline(settings: SiteSettings) {
+  cleanSettingsBaseline.value = cloneSiteSettings(settings)
+  syncCleanSnapshotsFromBaseline()
 }
 
 function markFormClean() {
-  cleanSnapshot.value = serializeForm()
-  cleanTabSnapshots.value = createSettingsTabSnapshots(form)
+  setCleanBaseline(form)
 }
+
+const isSettingsMutationLocked = computed(
+  () =>
+    saving.value ||
+    syncingAll.value ||
+    Boolean(syncingName.value) ||
+    Boolean(uploadingName.value) ||
+    Boolean(restoringName.value) ||
+    Boolean(deletingName.value),
+)
+
+watch(isSettingsMutationLocked, (locked) => {
+  if (!locked && pendingFocusField.value) {
+    const field = pendingFocusField.value
+    pendingFocusField.value = ''
+    void nextTick(() => focusSettingsField(field))
+  }
+})
 
 const isDirty = computed(() => cleanSnapshot.value !== '' && serializeForm() !== cleanSnapshot.value)
 const dirtyTabs = computed<SettingsTabKey[]>(() =>
@@ -1177,6 +1242,7 @@ const dirtyTabSet = computed(() => new Set<SettingsTabKey>(dirtyTabs.value))
 const dirtyTabLabels = computed(() => dirtyTabs.value.map((k) => getSettingsTabLabel(k)).join('、'))
 
 const activeBackgroundTaskText = computed(() => {
+  if (saving.value) return '正在保存设置...'
   if (siteLogoUploading.value) return '正在上传图标...'
   if (siteLogoDeleting.value) return '正在恢复默认图标...'
   if (uploadingName.value) return `正在上传规则集 ${uploadingName.value}...`
@@ -1316,6 +1382,14 @@ function rulesetStatusOf(name: string): ClashRulesetStatus | undefined {
   return rulesetStatuses.value.find((item) => item.name === name)
 }
 
+function normalizeRulesetsFromResponse(res: AdminSettingsResponse): ClashRulesetConfig[] {
+  return (res.settings.clash_rulesets || []).map((item) => ({
+    ...item,
+    enabled: item.enabled !== false,
+    target: item.target || (item.name === 'proxy' ? selectGroupName.value : 'DIRECT'),
+  }))
+}
+
 function applySettingsResponse(res: AdminSettingsResponse) {
   if (res.valid_rule_targets && res.valid_rule_targets.length > 0) {
     serverRuleTargets.value = res.valid_rule_targets.map((t) => ({ ...t }))
@@ -1324,22 +1398,42 @@ function applySettingsResponse(res: AdminSettingsResponse) {
 
   Object.assign(form, res.settings)
   Object.assign(form.xui, res.settings.xui)
-  form.clash_rulesets = (res.settings.clash_rulesets || []).map((item) => ({
-    ...item,
-    enabled: item.enabled !== false,
-    target: item.target || (item.name === 'proxy' ? selectGroupName.value : 'DIRECT'),
-  }))
+  form.clash_rulesets = normalizeRulesetsFromResponse(res)
   apiTokenSet.value = res.api_token_set
   xuiPasswordSet.value = res.xui_password_set
-  const nextLogoUrl = res.settings.site_logo_url || ''
-  siteLogoUrl.value = nextLogoUrl
-  authState.siteLogoUrl = nextLogoUrl
-  applySiteFavicon(nextLogoUrl)
+  if (!siteLogoUploading.value && !siteLogoDeleting.value) {
+    const nextLogoUrl = res.settings.site_logo_url || ''
+    siteLogoUrl.value = nextLogoUrl
+    authState.siteLogoUrl = nextLogoUrl
+    applySiteFavicon(nextLogoUrl)
+  } else {
+    form.site_logo_url = siteLogoUrl.value
+  }
   serverRuleErrors.value = []
   for (const k of Object.keys(serverFieldErrors)) {
     delete serverFieldErrors[k]
   }
   markFormClean()
+}
+
+function applySettingsResponseBaselineOnly(res: AdminSettingsResponse) {
+  if (res.valid_rule_targets && res.valid_rule_targets.length > 0) {
+    serverRuleTargets.value = res.valid_rule_targets.map((t) => ({ ...t }))
+  }
+  savedAutoGroupName.value = (res.settings.clash_auto_group_name || '').trim() || 'auto'
+  apiTokenSet.value = res.api_token_set
+  xuiPasswordSet.value = res.xui_password_set
+  if (!siteLogoUploading.value && !siteLogoDeleting.value) {
+    const nextLogoUrl = res.settings.site_logo_url || ''
+    siteLogoUrl.value = nextLogoUrl
+    authState.siteLogoUrl = nextLogoUrl
+    applySiteFavicon(nextLogoUrl)
+  }
+  setCleanBaseline({
+    ...res.settings,
+    xui: { ...res.settings.xui },
+    clash_rulesets: normalizeRulesetsFromResponse(res),
+  })
 }
 
 if (cachedSettings) {
@@ -1348,14 +1442,20 @@ if (cachedSettings) {
 
 function applyRulesetsStatus(res: AdminRulesetsResponse, syncSourceIntoForm: boolean) {
   rulesetStatuses.value = res.rulesets || []
-  if (syncSourceIntoForm && !isDirty.value) {
+  if (syncSourceIntoForm && !isSettingsMutationLocked.value && cleanSettingsBaseline.value) {
+    let baselineChanged = false
     for (const st of rulesetStatuses.value) {
+      const baseItem = cleanSettingsBaseline.value.clash_rulesets.find((c) => c.name === st.name)
       const cfgItem = form.clash_rulesets.find((c) => c.name === st.name)
-      if (cfgItem) {
+      if (baseItem && cfgItem && cfgItem.source === baseItem.source && baseItem.source !== st.source) {
         cfgItem.source = st.source
+        baseItem.source = st.source
+        baselineChanged = true
       }
     }
-    markFormClean()
+    if (baselineChanged) {
+      syncCleanSnapshotsFromBaseline()
+    }
   }
 }
 
@@ -1391,10 +1491,10 @@ async function load() {
           if (fresh.valid_rule_targets && fresh.valid_rule_targets.length > 0) {
             serverRuleTargets.value = fresh.valid_rule_targets.map((t) => ({ ...t }))
           }
-          // Dirty-state protection: never clobber unsaved local edits during background SWR refresh!
-          if (!isDirty.value) {
+          // Dirty-state & in-flight mutation protection: never clobber unsaved local edits during background SWR refresh!
+          if (!isDirty.value && !isSettingsMutationLocked.value) {
             applySettingsResponse(fresh)
-          } else {
+          } else if (!siteLogoUploading.value && !siteLogoDeleting.value) {
             const nextLogoUrl = fresh.settings.site_logo_url || ''
             siteLogoUrl.value = nextLogoUrl
             authState.siteLogoUrl = nextLogoUrl
@@ -1410,7 +1510,7 @@ async function load() {
       }).catch(() => null),
     ])
     if (unmounted) return
-    if (!isDirty.value || !cleanSnapshot.value) {
+    if ((!isDirty.value && !isSettingsMutationLocked.value) || !cleanSnapshot.value) {
       applySettingsResponse(settingsRes)
     }
     if (rulesetsRes) {
@@ -1583,6 +1683,7 @@ function moveRuleset(idx: number, delta: number) {
 }
 
 function openAddRulesetModal() {
+  if (isSettingsMutationLocked.value) return
   addRulesetModal.editingIndex = null
   addRulesetModal.savedMessage = ''
   addRulesetModal.name = ''
@@ -1596,6 +1697,7 @@ function openAddRulesetModal() {
 }
 
 function confirmAddRuleset() {
+  if (isSettingsMutationLocked.value) return
   addRulesetModal.savedMessage = ''
   const name = addRulesetModal.name.trim().toLowerCase()
   if (!RULESET_NAME_RE.test(name)) {
@@ -1643,6 +1745,7 @@ function confirmAddRuleset() {
 }
 
 function restoreDefaultFiveRulesets() {
+  if (isSettingsMutationLocked.value) return
   const defaults = defaultRulesets(selectGroupName.value)
   const customOnly = form.clash_rulesets.filter((rs) => !DEFAULT_CANONICAL_NAMES.has(rs.name.toLowerCase()))
   const msg =
@@ -1669,12 +1772,17 @@ async function persistSettingsSilently(): Promise<AdminSettingsResponse | null> 
   if (located) {
     selectTab(located.tab)
     showToast(`【${getSettingsTabLabel(located.tab)}】${located.message}`, 'error')
-    void nextTick(() => focusSettingsField(located.field))
+    scheduleFocusSettingsField(located.field)
     return null
   }
+  const submittedSnapshot = serializeForm()
   try {
     const res = await apiPut<AdminSettingsResponse>('/api/admin/settings', form)
-    applySettingsResponse(res)
+    if (shouldApplyPutResponseToForm(submittedSnapshot, serializeForm())) {
+      applySettingsResponse(res)
+    } else {
+      applySettingsResponseBaselineOnly(res)
+    }
     setApiCacheData('/api/admin/settings', res)
     const nextSiteName = (res.settings.site_name || '').trim() || 'Portal'
     authState.siteName = nextSiteName
@@ -1693,7 +1801,7 @@ async function persistSettingsSilently(): Promise<AdminSettingsResponse | null> 
         serverFieldErrors.clash_auto_url = err?.message || 'auto 测速 URL 格式无效，仅支持 http 或 https 协议'
       }
       selectTab(loc.tab)
-      void nextTick(() => focusSettingsField(loc.field))
+      scheduleFocusSettingsField(loc.field)
       if (err && typeof err === 'object') {
         err.__settingsErrorTab = loc.tab
       }
@@ -1703,6 +1811,7 @@ async function persistSettingsSilently(): Promise<AdminSettingsResponse | null> 
 }
 
 async function onSave() {
+  if (isSettingsMutationLocked.value) return
   saving.value = true
   try {
     const res = await persistSettingsSilently()
@@ -1754,10 +1863,13 @@ function resetDefaultRulesetURLs() {
 }
 
 async function onSyncAllRulesets() {
+  if (isSettingsMutationLocked.value) return
   syncingAll.value = true
+  let savedSettings = false
   try {
     const saved = await persistSettingsSilently()
     if (!saved) return
+    savedSettings = true
     const res = await apiPost<{
       summary?: { synced?: string[]; skipped?: string[]; failed?: Record<string, string> }
       rulesets?: ClashRulesetStatus[]
@@ -1773,14 +1885,19 @@ async function onSyncAllRulesets() {
       showToast(`规则集同步成功（共 ${syncedCount} 个）`)
     }
   } catch (err: any) {
-    showToast(err?.message || '规则集同步失败', 'error')
-    await loadRulesets(true)
+    const errTab = err?.__settingsErrorTab as SettingsTabKey | undefined
+    const prefix = errTab ? `【${getSettingsTabLabel(errTab)}】` : ''
+    showToast(`${prefix}${err?.message || '规则集同步失败'}`, 'error')
+    if (savedSettings) {
+      await loadRulesets(true)
+    }
   } finally {
     syncingAll.value = false
   }
 }
 
 async function onSyncOneRuleset(name: string) {
+  if (isSettingsMutationLocked.value) return
   syncingName.value = name
   try {
     const saved = await persistSettingsSilently()
@@ -1794,13 +1911,16 @@ async function onSyncOneRuleset(name: string) {
     if (err?.data?.rulesets) {
       rulesetStatuses.value = err.data.rulesets
     }
-    showToast(err?.message || `规则集 ${name} 同步失败`, 'error')
+    const errTab = err?.__settingsErrorTab as SettingsTabKey | undefined
+    const prefix = errTab ? `【${getSettingsTabLabel(errTab)}】` : ''
+    showToast(`${prefix}${err?.message || `规则集 ${name} 同步失败`}`, 'error')
   } finally {
     syncingName.value = ''
   }
 }
 
 function triggerUpload(name: string) {
+  if (isSettingsMutationLocked.value) return
   pendingUploadTarget.value = name
   if (uploadInputRef.value) {
     uploadInputRef.value.value = ''
@@ -1809,6 +1929,7 @@ function triggerUpload(name: string) {
 }
 
 async function onUploadFileSelected(ev: Event) {
+  if (isSettingsMutationLocked.value) return
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   const name = pendingUploadTarget.value
@@ -1821,7 +1942,6 @@ async function onUploadFileSelected(ev: Event) {
       const saved = await persistSettingsSilently()
       if (!saved) return
     }
-    const wasClean = !isDirty.value
     const fd = new FormData()
     fd.append('file', file)
     const res = await apiUpload<{ rulesets?: ClashRulesetStatus[] }>(`/api/admin/rulesets/${name}/upload`, fd)
@@ -1830,12 +1950,17 @@ async function onUploadFileSelected(ev: Event) {
     }
     const cfgItem = form.clash_rulesets.find((c) => c.name === name)
     if (cfgItem) cfgItem.source = 'uploaded'
-    if (wasClean) {
-      markFormClean()
-    }
+    cleanSettingsBaseline.value = patchPersistedRulesetInBaseline(cleanSettingsBaseline.value, {
+      type: 'source',
+      name,
+      source: 'uploaded',
+    })
+    syncCleanSnapshotsFromBaseline()
     showToast(`规则集 ${name} 已上传覆盖（不再被定时同步覆盖）`)
   } catch (err: any) {
-    showToast(err?.message || `上传规则集 ${name} 失败`, 'error')
+    const errTab = err?.__settingsErrorTab as SettingsTabKey | undefined
+    const prefix = errTab ? `【${getSettingsTabLabel(errTab)}】` : ''
+    showToast(`${prefix}${err?.message || `上传规则集 ${name} 失败`}`, 'error')
   } finally {
     uploadingName.value = ''
     pendingUploadTarget.value = ''
@@ -1843,9 +1968,9 @@ async function onUploadFileSelected(ev: Event) {
 }
 
 async function onRestoreRuleset(name: string) {
+  if (isSettingsMutationLocked.value) return
   restoringName.value = name
   try {
-    const wasClean = !isDirty.value
     const res = await apiPost<{ rulesets?: ClashRulesetStatus[]; sync_error?: string }>(
       `/api/admin/rulesets/${name}/restore`,
       { sync: true },
@@ -1855,9 +1980,12 @@ async function onRestoreRuleset(name: string) {
     }
     const cfgItem = form.clash_rulesets.find((c) => c.name === name)
     if (cfgItem) cfgItem.source = 'url'
-    if (wasClean) {
-      markFormClean()
-    }
+    cleanSettingsBaseline.value = patchPersistedRulesetInBaseline(cleanSettingsBaseline.value, {
+      type: 'source',
+      name,
+      source: 'url',
+    })
+    syncCleanSnapshotsFromBaseline()
     if (res.sync_error) {
       showToast(`已切回地址同步，但立即拉取失败：${res.sync_error}`, 'error')
     } else {
@@ -1870,38 +1998,49 @@ async function onRestoreRuleset(name: string) {
   }
 }
 
-async function onDeleteRuleset(rs: ClashRulesetConfig, idx: number) {
-  if (!window.confirm(`确定删除规则集「${rs.name}」吗？将同时清理该规则集的本地缓存文件。`)) return
+async function onDeleteRuleset(rs: ClashRulesetConfig) {
+  if (isSettingsMutationLocked.value) return
+  const name = rs.name
+  if (!window.confirm(`确定删除规则集「${name}」吗？将同时清理该规则集的本地缓存文件。`)) return
+  if (isSettingsMutationLocked.value) return
 
-  const existsOnServer = rulesetStatuses.value.some((s) => s.name === rs.name)
+  const existsOnServer = rulesetStatuses.value.some((s) => s.name === name)
   if (!existsOnServer) {
-    form.clash_rulesets.splice(idx, 1)
-    showToast(`已移除未保存的规则集「${rs.name}」`)
+    const localIdx = form.clash_rulesets.findIndex((c) => c.name === name)
+    if (localIdx >= 0) {
+      form.clash_rulesets.splice(localIdx, 1)
+    }
+    showToast(`已移除未保存的规则集「${name}」`)
     return
   }
 
-  deletingName.value = rs.name
+  deletingName.value = name
   try {
-    const wasClean = !isDirty.value
-    const res = await apiDelete<{ rulesets?: ClashRulesetStatus[] }>(`/api/admin/rulesets/${rs.name}`)
-    form.clash_rulesets.splice(idx, 1)
+    const res = await apiDelete<{ rulesets?: ClashRulesetStatus[] }>(`/api/admin/rulesets/${name}`)
+    const currentIdx = form.clash_rulesets.findIndex((c) => c.name === name)
+    if (currentIdx >= 0) {
+      form.clash_rulesets.splice(currentIdx, 1)
+    }
     if (res.rulesets) {
       rulesetStatuses.value = res.rulesets
     } else {
-      rulesetStatuses.value = rulesetStatuses.value.filter((s) => s.name !== rs.name)
+      rulesetStatuses.value = rulesetStatuses.value.filter((s) => s.name !== name)
     }
-    if (wasClean) {
-      markFormClean()
-    }
-    showToast(`已删除规则集「${rs.name}」并清理缓存`)
+    cleanSettingsBaseline.value = patchPersistedRulesetInBaseline(cleanSettingsBaseline.value, {
+      type: 'delete',
+      name,
+    })
+    syncCleanSnapshotsFromBaseline()
+    showToast(`已删除规则集「${name}」并清理缓存`)
   } catch (err: any) {
-    showToast(err?.message || `删除规则集 ${rs.name} 失败`, 'error')
+    showToast(err?.message || `删除规则集 ${name} 失败`, 'error')
   } finally {
     deletingName.value = ''
   }
 }
 
 function triggerSiteLogoUpload() {
+  if (siteLogoUploading.value || siteLogoDeleting.value || isSettingsMutationLocked.value) return
   if (siteLogoInputRef.value) {
     siteLogoInputRef.value.value = ''
     siteLogoInputRef.value.click()
@@ -1909,6 +2048,7 @@ function triggerSiteLogoUpload() {
 }
 
 async function onSiteLogoSelected(ev: Event) {
+  if (siteLogoUploading.value || siteLogoDeleting.value || isSettingsMutationLocked.value) return
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
@@ -1945,7 +2085,7 @@ async function onSiteLogoSelected(ev: Event) {
 }
 
 async function onDeleteSiteLogo() {
-  if (!siteLogoUrl.value) return
+  if (!siteLogoUrl.value || siteLogoUploading.value || siteLogoDeleting.value || isSettingsMutationLocked.value) return
   siteLogoDeleting.value = true
   try {
     await apiDelete<{ site_logo_url: string }>('/api/admin/site-logo')
@@ -1962,6 +2102,7 @@ async function onDeleteSiteLogo() {
 }
 
 async function onTest() {
+  if (testing.value || isSettingsMutationLocked.value) return
   testing.value = true
   try {
     const res = await apiPost<{
