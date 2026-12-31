@@ -769,11 +769,8 @@ func (s *Server) handleAdminDeleteXUIInbound(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if cat, catErr := s.store.GetNodeCatalog(r.Context()); catErr == nil {
-		if _, hasEntry := cat.Entries[inboundID]; hasEntry {
-			delete(cat.Entries, inboundID)
-			_ = s.store.SaveNodeCatalog(r.Context(), cat)
-		}
+	if _, catErr := s.store.DeleteNodeCatalogEntry(r.Context(), inboundID); catErr != nil {
+		s.logger.Warn("delete node catalog entry for deleted inbound failed", "inbound_id", inboundID, "error", catErr)
 	}
 
 	cleanedNames := make([]string, 0, len(referencingPlans))
@@ -852,12 +849,27 @@ func (s *Server) handleAdminTriggerProbe(w http.ResponseWriter, r *http.Request)
 // --- Plans ---
 
 func (s *Server) handleAdminListPlans(w http.ResponseWriter, r *http.Request) {
+	var cachedInbounds []xui.Inbound
+	var hasCachedInbounds bool
+	if s.nodeCatalog != nil {
+		loaded, inbs, known, _, _, bootErr := s.nodeCatalog.EnsureBootstrappedWithLoader(r.Context(), s.fetchXUIInboundsForCatalog)
+		if bootErr != nil {
+			s.logger.Warn("legacy node catalog bootstrap during list plans failed", "error", bootErr)
+		} else if loaded && known {
+			cachedInbounds = inbs
+			hasCachedInbounds = true
+		}
+	}
 	list, err := s.store.ListPlans(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取套餐失败")
 		return
 	}
-	list = s.resolvePlansForAdminList(r.Context(), list)
+	if hasCachedInbounds {
+		list = s.resolvePlansForAdminListWithInbounds(r.Context(), list, cachedInbounds, true)
+	} else {
+		list = s.resolvePlansForAdminList(r.Context(), list)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"plans": list})
 }
 

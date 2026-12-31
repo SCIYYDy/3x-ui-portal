@@ -835,6 +835,311 @@ CREATE TABLE plans (
 	wg.Wait()
 }
 
+func TestParallelFirstLoadPlansAndNodeCatalogBootstrapConsistency(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "parallel_first_load.db")
+
+	// Seed an 83da61a legacy DB without plans.node_ids_json.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	legacySchema := `
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at DATETIME NOT NULL);
+CREATE TABLE plans (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	traffic_limit_gb REAL NOT NULL DEFAULT 0,
+	traffic_rate_x10 INTEGER NOT NULL DEFAULT 10,
+	valid_days INTEGER NOT NULL DEFAULT 0,
+	device_limit INTEGER NOT NULL DEFAULT 0,
+	reset_cycle TEXT NOT NULL DEFAULT 'monthly',
+	inbound_bindings_json TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);`
+	if _, err := rawDB.Exec(legacySchema); err != nil {
+		t.Fatalf("create legacy schema: %v", err)
+	}
+
+	plan6Bindings := []model.PlanInboundBinding{
+		{InboundID: 1, Remark: "gRPC-CF-01", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+		{InboundID: 1, Remark: "gRPC-CF-02", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+		{InboundID: 1, Remark: "gRPC-CF-03", PublicHost: "198.51.100.3", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+		{InboundID: 2, Remark: "WS-CF-01", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", WSPath: "/ws-path", TLSOverride: "tls"},
+		{InboundID: 2, Remark: "WS-CF-02", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", WSPath: "/ws-path", TLSOverride: "tls"},
+		{InboundID: 2, Remark: "WS-CF-03", PublicHost: "198.51.100.3", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", WSPath: "/ws-path", TLSOverride: "tls"},
+	}
+	plan7Bindings := append(append([]model.PlanInboundBinding{}, plan6Bindings...), model.PlanInboundBinding{
+		InboundID: 4, Remark: "REALITY-Direct", PublicHost: "203.0.113.10", PublicPort: 8443, SNI: "www.example.com", Flow: "xtls-rprx-vision",
+	})
+	interleavedBindings := []model.PlanInboundBinding{
+		{InboundID: 1, Remark: "Mix-1", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+		{InboundID: 2, Remark: "Mix-2", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "ws.example.com", WSHost: "ws.example.com", WSPath: "/ws-path", TLSOverride: "tls"},
+		{InboundID: 1, Remark: "Mix-3", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+	}
+	b6, _ := json.Marshal(plan6Bindings)
+	b7, _ := json.Marshal(plan7Bindings)
+	bMix, _ := json.Marshal(interleavedBindings)
+	for _, row := range []struct {
+		name string
+		json string
+	}{
+		{"Legacy-Plan-6", string(b6)},
+		{"Legacy-Plan-7", string(b7)},
+		{"Legacy-Interleaved", string(bMix)},
+	} {
+		if _, err := rawDB.Exec(`INSERT INTO plans(name, traffic_limit_gb, valid_days, device_limit, reset_cycle, inbound_bindings_json, created_at, updated_at) VALUES(?, 100, 30, 3, 'monthly', ?, ?, ?)`,
+			row.name, row.json, nowStr, nowStr); err != nil {
+			t.Fatalf("insert legacy plan %s: %v", row.name, err)
+		}
+	}
+	_ = rawDB.Close()
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Wrap mock XUI with a controllable gate on /panel/api/inbounds/list so parallel first-load overlaps deterministically.
+	mockXUI := newNodeCatalogSimXUI()
+	var gateOn atomic.Bool
+	var listCalls atomic.Int32
+	listStarted := make(chan struct{})
+	releaseList := make(chan struct{})
+	var listSignaled atomic.Bool
+
+	xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/panel/api/inbounds/list" && r.Method == http.MethodGet && gateOn.Load() {
+			listCalls.Add(1)
+			if listSignaled.CompareAndSwap(false, true) {
+				close(listStarted)
+			}
+			<-releaseList
+		}
+		mockXUI.ServeHTTP(w, r)
+	}))
+	defer xuiTS.Close()
+
+	cfg := config.Config{DataDir: tmpDir, DBPath: dbPath, DownloadsDir: filepath.Join(tmpDir, "downloads"), SyncInterval: time.Minute, ProbeInterval: time.Minute}
+	authMgr := auth.NewManager("parallel-firstload-secret", false)
+	sy := syncer.New(st, time.Minute, nil)
+	pr := probe.New(st, time.Minute, nil)
+	srv := server.New(cfg, st, authMgr, sy, pr, nil)
+	portalTS := httptest.NewServer(srv)
+	defer portalTS.Close()
+
+	adminCli := newHTTPClient(t)
+	resp, raw := doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/setup", map[string]any{
+		"site_name": "First Load Sim", "username": "admin", "password": "AdminPass123",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup admin: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, portalTS.URL+"/api/admin/settings", model.SiteSettings{
+		SiteName: "First Load Sim", PublicBaseURL: portalTS.URL,
+		XUI: model.XUIConfig{BaseURL: xuiTS.URL, AuthMode: model.XUIAuthBearer, APIToken: mockXUI.token, APIVersion: model.XUIAPIVersionV3},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save settings: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// Register member on Legacy-Plan-7 BEFORE first admin load and capture pre-migration subscriptions!
+	plansBefore, _ := st.ListPlans(context.Background())
+	var plan6ID, plan7ID int64
+	for _, p := range plansBefore {
+		if p.Name == "Legacy-Plan-6" {
+			plan6ID = p.ID
+		}
+		if p.Name == "Legacy-Plan-7" {
+			plan7ID = p.ID
+		}
+	}
+	resp, _ = doJSONReq(t, adminCli, http.MethodPost, portalTS.URL+"/api/admin/invites", map[string]any{
+		"code": "FIRSTLOAD-7", "plan_id": plan7ID, "max_uses": 1,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create invite: %d", resp.StatusCode)
+	}
+	memCli := newHTTPClient(t)
+	resp, raw = doJSONReq(t, memCli, http.MethodPost, portalTS.URL+"/api/auth/register", map[string]any{
+		"invite_code": "FIRSTLOAD-7", "username": "firstload_u7", "password": "MemberPass123",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register member: %d %s", resp.StatusCode, string(raw))
+	}
+	var reg struct {
+		User model.User `json:"user"`
+	}
+	_ = json.Unmarshal(raw, &reg)
+
+	getRaw := func(u string) string {
+		r, err := http.Get(u)
+		if err != nil {
+			t.Fatalf("GET %s: %v", u, err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", u, r.StatusCode, string(b))
+		}
+		return string(b)
+	}
+	clashBefore := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=clash")
+	v2rayBefore := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=v2ray")
+
+	// Confirm still unbootstrapped before admin UI first load.
+	if done, _ := st.IsNodeCatalogBootstrapped(context.Background()); done {
+		t.Fatalf("expected unbootstrapped before admin first load")
+	}
+
+	// Simulate a mid-bootstrap DB failure on the first attempt -> verify complete atomic rollback
+	// and unchanged subscriptions before retrying parallel first load!
+	rawTrigDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open trigger sqlite: %v", err)
+	}
+	if _, err := rawTrigDB.Exec(`PRAGMA busy_timeout = 5000;`); err != nil {
+		t.Fatalf("pragma: %v", err)
+	}
+	if _, err := rawTrigDB.Exec(`
+		CREATE TRIGGER fail_http_bootstrap_plan7 BEFORE UPDATE ON plans
+		WHEN NEW.id = ` + itoa64(plan7ID) + `
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated mid-bootstrap failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	respFail, _ := doJSONReq(t, adminCli, http.MethodGet, portalTS.URL+"/api/admin/node-catalog", nil)
+	if respFail.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on simulated mid-bootstrap DB failure, got %d", respFail.StatusCode)
+	}
+	if done, _ := st.IsNodeCatalogBootstrapped(context.Background()); done {
+		t.Fatalf("failed bootstrap must not set bootstrapped marker")
+	}
+	if cat, _ := st.GetNodeCatalog(context.Background()); len(cat.Entries) != 0 {
+		t.Fatalf("failed bootstrap must roll back catalog, got %+v", cat.Entries)
+	}
+	if pool, _ := st.GetCFPool(context.Background()); len(pool.EffectiveAddresses()) != 0 {
+		t.Fatalf("failed bootstrap must roll back pool, got %+v", pool)
+	}
+	if clashMid := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=clash"); clashMid != clashBefore {
+		t.Fatalf("Clash subscription changed after rolled-back bootstrap")
+	}
+	if _, err := rawTrigDB.Exec(`DROP TRIGGER fail_http_bootstrap_plan7;`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	_ = rawTrigDB.Close()
+
+	// Simulate frontend first load firing GET /api/admin/plans and GET /api/admin/node-catalog IN PARALLEL!
+	gateOn.Store(true)
+	type httpRes struct {
+		status int
+		body   []byte
+	}
+	plansResCh := make(chan httpRes, 1)
+	catalogResCh := make(chan httpRes, 1)
+
+	startBarrier := make(chan struct{})
+	go func() {
+		<-startBarrier
+		r, b := doJSONReq(t, adminCli, http.MethodGet, portalTS.URL+"/api/admin/plans", nil)
+		plansResCh <- httpRes{status: r.StatusCode, body: b}
+	}()
+	go func() {
+		<-startBarrier
+		r, b := doJSONReq(t, adminCli, http.MethodGet, portalTS.URL+"/api/admin/node-catalog", nil)
+		catalogResCh <- httpRes{status: r.StatusCode, body: b}
+	}()
+	close(startBarrier)
+
+	// Wait until leader hits 3x-ui list inbounds, give follower a brief moment to join the singleflight, then release.
+	<-listStarted
+	time.Sleep(25 * time.Millisecond)
+	close(releaseList)
+
+	plansRes := <-plansResCh
+	catalogRes := <-catalogResCh
+	gateOn.Store(false)
+
+	if plansRes.status != http.StatusOK {
+		t.Fatalf("parallel GET /api/admin/plans failed (%d): %s", plansRes.status, string(plansRes.body))
+	}
+	if catalogRes.status != http.StatusOK {
+		t.Fatalf("parallel GET /api/admin/node-catalog failed (%d): %s", catalogRes.status, string(catalogRes.body))
+	}
+	if calls := listCalls.Load(); calls < 1 || calls > 2 {
+		t.Fatalf("expected 1..2 3x-ui inbound fetches during parallel first load, got %d", calls)
+	}
+
+	var plansOut struct {
+		Plans []model.Plan `json:"plans"`
+	}
+	if err := json.Unmarshal(plansRes.body, &plansOut); err != nil {
+		t.Fatalf("unmarshal plans: %v", err)
+	}
+	var loadedPlan6 model.Plan
+	for _, p := range plansOut.Plans {
+		switch p.Name {
+		case "Legacy-Plan-6":
+			loadedPlan6 = p
+			if len(p.NodeIDs) != 2 || p.NodeIDs[0] != 1 || p.NodeIDs[1] != 2 {
+				t.Fatalf("parallel first-load GET /plans returned stale Legacy-Plan-6 node_ids=%v, want [1 2]", p.NodeIDs)
+			}
+		case "Legacy-Plan-7":
+			if len(p.NodeIDs) != 3 || p.NodeIDs[2] != 4 {
+				t.Fatalf("parallel first-load GET /plans returned stale Legacy-Plan-7 node_ids=%v, want [1 2 4]", p.NodeIDs)
+			}
+		case "Legacy-Interleaved":
+			if len(p.NodeIDs) != 0 || len(p.InboundBindings) != 3 {
+				t.Fatalf("Legacy-Interleaved must stay untouched: %+v", p)
+			}
+		}
+	}
+
+	var snap nodecatalog.CatalogSnapshot
+	if err := json.Unmarshal(catalogRes.body, &snap); err != nil {
+		t.Fatalf("unmarshal catalog: %v", err)
+	}
+	if len(snap.Pool.Addresses) != 3 || snap.Pool.RefCount != 2 {
+		t.Fatalf("unexpected catalog snapshot on parallel first load: %+v", snap.Pool)
+	}
+
+	// Simulate UI editing Legacy-Plan-6 quota using the EXACT plan returned by first-load GET /api/admin/plans:
+	// because GET /plans returned migrated node_ids=[1,2], saving keeps it migrated!
+	resp, raw = doJSONReq(t, adminCli, http.MethodPut, portalTS.URL+"/api/admin/plans/"+itoa64(plan6ID), map[string]any{
+		"name":             loadedPlan6.Name,
+		"description":      "updated quota",
+		"traffic_limit_gb": 200,
+		"valid_days":       loadedPlan6.ValidDays,
+		"device_limit":     loadedPlan6.DeviceLimit,
+		"reset_cycle":      loadedPlan6.ResetCycle,
+		"node_ids":         loadedPlan6.NodeIDs,
+		"inbound_bindings": loadedPlan6.InboundBindings,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("UI save after parallel first load failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	afterSave, _ := st.GetPlan(context.Background(), plan6ID)
+	if len(afterSave.NodeIDs) != 2 || afterSave.NodeIDs[0] != 1 || afterSave.NodeIDs[1] != 2 || afterSave.TrafficLimitGB != 200 {
+		t.Fatalf("UI save regressed migrated plan back to legacy! got %+v", afterSave)
+	}
+
+	// Verify Clash & V2Ray subscriptions remain byte-for-byte identical after parallel first-load bootstrap!
+	clashAfter := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=clash")
+	v2rayAfter := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=v2ray")
+	if clashBefore != clashAfter {
+		t.Fatalf("Clash subscription changed after parallel first-load bootstrap")
+	}
+	if v2rayBefore != v2rayAfter {
+		t.Fatalf("V2Ray subscription changed after parallel first-load bootstrap")
+	}
+}
+
 func itoa64(v int64) string {
 	return strings.TrimSpace(string(mustJSON(v)))
 }

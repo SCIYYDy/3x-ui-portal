@@ -67,11 +67,14 @@ type NodeCatalogEntry struct {
 
 // NodeCatalog is the persisted map of reusable node configs keyed by 3x-ui inbound ID.
 type NodeCatalog struct {
+	Version int64                    `json:"version,omitempty"`
 	Entries map[int]NodeCatalogEntry `json:"entries"`
 }
 
 // CFPool is the persisted configuration and runtime status of the single shared Cloudflare address pool.
 type CFPool struct {
+	Version         int64      `json:"version,omitempty"`
+	SourceVersion   int64      `json:"source_version,omitempty"`
 	ManualAddresses []string   `json:"manual_addresses"`
 	RemoteAddresses []string   `json:"remote_addresses"`
 	SourceURL       string     `json:"source_url"`
@@ -80,6 +83,15 @@ type CFPool struct {
 	LastSuccessAt   *time.Time `json:"last_success_at,omitempty"`
 	LastError       string     `json:"last_error,omitempty"`
 	UpdatedAt       time.Time  `json:"updated_at,omitempty"`
+}
+
+// PlanProjectionState records the latest catalog/pool versions projected into plans.inbound_bindings_json
+// and surfaces any recoverable projection failure.
+type PlanProjectionState struct {
+	AppliedCatalogVersion int64     `json:"applied_catalog_version"`
+	AppliedPoolVersion    int64     `json:"applied_pool_version"`
+	LastError             string    `json:"last_error,omitempty"`
+	UpdatedAt             time.Time `json:"updated_at,omitempty"`
 }
 
 // EffectiveAddresses returns the deduplicated merged list of active CF pool addresses

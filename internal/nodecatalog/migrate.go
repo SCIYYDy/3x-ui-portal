@@ -369,239 +369,212 @@ func bindingsEquivalent(orig, expanded []model.PlanInboundBinding, inMap map[int
 // catalog entries from existing unambiguous legacy plans, attaching node_ids ONLY to plans whose
 // expanded output matches the original configuration 100% identically (name, config, and order).
 // Conflicting or ambiguous plans are left completely untouched in legacy mode.
+// All reads, backup snapshot, pool, catalog, plan updates, projection state, and completion marker
+// execute in a single atomic SQLite transaction so any mid-way failure rolls back cleanly and retries safely.
 func BootstrapFromLegacy(ctx context.Context, st *store.Store, inbounds []xui.Inbound, settings model.SiteSettings) (MigrationReport, error) {
-	var rep MigrationReport
 	if st == nil || len(inbounds) == 0 {
-		return rep, nil
-	}
-	done, err := st.IsNodeCatalogBootstrapped(ctx)
-	if err != nil || done {
-		return rep, err
+		return MigrationReport{}, nil
 	}
 
-	catalog, err := st.GetNodeCatalog(ctx)
-	if err != nil {
-		return rep, err
-	}
-	pool, err := st.GetCFPool(ctx)
-	if err != nil {
-		return rep, err
-	}
-	// Never overwrite existing catalog or pool configurations.
-	if len(catalog.Entries) > 0 || len(pool.EffectiveAddresses()) > 0 || pool.SourceURL != "" {
-		_ = st.MarkNodeCatalogBootstrapped(ctx)
-		return rep, nil
-	}
-
-	plans, err := st.ListPlans(ctx)
-	if err != nil {
-		return rep, err
-	}
-	var legacyPlans []model.Plan
-	for _, p := range plans {
-		if len(p.NodeIDs) == 0 && len(p.InboundBindings) > 0 {
-			legacyPlans = append(legacyPlans, p)
-		}
-	}
-	if len(legacyPlans) == 0 {
-		return rep, nil
-	}
-
-	rep.Ran = true
-	inMap := make(map[int]xui.Inbound, len(inbounds))
-	for _, in := range inbounds {
-		inMap[in.ID] = in
-	}
-
-	// Step 1 & 2: Group bindings per plan and detect any cross-plan conflicts per InboundID.
-	planGroups := make(map[int64][]legacyInboundGroup, len(legacyPlans))
-	consistentGroups := make(map[int][]model.PlanInboundBinding)
-	conflictingInbounds := make(map[int]bool)
-
-	for _, p := range legacyPlans {
-		groups, contiguous := splitContiguousInboundGroups(p.InboundBindings)
-		if !contiguous {
-			rep.SkippedPlanIDs = append(rep.SkippedPlanIDs, p.ID)
-			rep.ConflictReasons = append(rep.ConflictReasons, "套餐 "+p.Name+" 包含交错排列的入站顺序，保留旧版配置不强制合并")
-			continue
-		}
-		planGroups[p.ID] = groups
-		for _, g := range groups {
-			if conflictingInbounds[g.InboundID] {
-				continue
-			}
-			prev, exists := consistentGroups[g.InboundID]
-			if !exists {
-				consistentGroups[g.InboundID] = g.Bindings
-			} else if !sameBindingGroup(prev, g.Bindings) {
-				conflictingInbounds[g.InboundID] = true
-				delete(consistentGroups, g.InboundID)
-				rep.ConflictReasons = append(rep.ConflictReasons, "同一入站跨套餐存在冲突配置，已保留旧版配置不强制合并")
-			}
-		}
-	}
-
-	// Step 3: Extract unambiguous default CF pool from multi-entry CF-capable inbounds only.
-	multiCandidates := make(map[int]*cfPoolCandidate)
-	distinctPoolKeys := make(map[string][]string)
-	for inboundID, bindings := range consistentGroups {
-		if len(bindings) < 2 {
-			continue
-		}
-		in, ok := inMap[inboundID]
-		if !ok || !in.Enable {
-			continue
-		}
-		cand, ok := analyzeMultiEntryCFGroup(in, bindings)
-		if !ok {
-			continue
-		}
-		multiCandidates[inboundID] = cand
-		distinctPoolKeys[cand.AddrKey] = cand.Addresses
-	}
-
-	var extractedPoolAddrs []string
-	if len(distinctPoolKeys) == 1 {
-		for _, addrs := range distinctPoolKeys {
-			extractedPoolAddrs = addrs
-		}
-	} else if len(distinctPoolKeys) > 1 {
-		rep.ConflictReasons = append(rep.ConflictReasons, "检测到多组不一致的 CF 地址列表，已跳过自动合并以防丢失旧配置")
-	}
-
-	// Step 4: Build candidate catalog entries.
 	now := time.Now().UTC()
-	nextPool := store.DefaultCFPool()
-	if len(extractedPoolAddrs) > 0 {
-		nextPool.ManualAddresses = append([]string(nil), extractedPoolAddrs...)
-	}
-	nextCatalog := model.NodeCatalog{
-		Entries: make(map[int]model.NodeCatalogEntry),
-	}
+	var computedReport MigrationReport
 
-	for inboundID, bindings := range consistentGroups {
-		in, ok := inMap[inboundID]
-		if !ok || !in.Enable {
-			continue
+	err := st.RunLegacyBootstrapAtomic(ctx, now, func(bootstrapped bool, catalog model.NodeCatalog, pool model.CFPool, plans []model.Plan) (store.LegacyBootstrapMutation, error) {
+		var mut store.LegacyBootstrapMutation
+		rep := MigrationReport{}
+		computedReport = rep
+
+		if bootstrapped {
+			return mut, nil
 		}
-		if len(bindings) >= 2 {
-			if len(extractedPoolAddrs) == 0 {
+		// Never overwrite existing catalog or pool configurations.
+		if len(catalog.Entries) > 0 || len(pool.EffectiveAddresses()) > 0 || pool.SourceURL != "" {
+			mut.MarkDone = true
+			return mut, nil
+		}
+
+		var legacyPlans []model.Plan
+		for _, p := range plans {
+			if len(p.NodeIDs) == 0 && len(p.InboundBindings) > 0 {
+				legacyPlans = append(legacyPlans, p)
+			}
+		}
+		if len(legacyPlans) == 0 {
+			return mut, nil
+		}
+
+		rep.Ran = true
+		inMap := make(map[int]xui.Inbound, len(inbounds))
+		for _, in := range inbounds {
+			inMap[in.ID] = in
+		}
+
+		// Step 1 & 2: Group bindings per plan and detect any cross-plan conflicts per InboundID.
+		planGroups := make(map[int64][]legacyInboundGroup, len(legacyPlans))
+		consistentGroups := make(map[int][]model.PlanInboundBinding)
+		conflictingInbounds := make(map[int]bool)
+
+		for _, p := range legacyPlans {
+			groups, contiguous := splitContiguousInboundGroups(p.InboundBindings)
+			if !contiguous {
+				rep.SkippedPlanIDs = append(rep.SkippedPlanIDs, p.ID)
+				rep.ConflictReasons = append(rep.ConflictReasons, "套餐 "+p.Name+" 包含交错排列的入站顺序，保留旧版配置不强制合并")
 				continue
 			}
-			cand, ok := multiCandidates[inboundID]
+			planGroups[p.ID] = groups
+			for _, g := range groups {
+				if conflictingInbounds[g.InboundID] {
+					continue
+				}
+				prev, exists := consistentGroups[g.InboundID]
+				if !exists {
+					consistentGroups[g.InboundID] = g.Bindings
+				} else if !sameBindingGroup(prev, g.Bindings) {
+					conflictingInbounds[g.InboundID] = true
+					delete(consistentGroups, g.InboundID)
+					rep.ConflictReasons = append(rep.ConflictReasons, "同一入站跨套餐存在冲突配置，已保留旧版配置不强制合并")
+				}
+			}
+		}
+
+		// Step 3: Extract unambiguous default CF pool from multi-entry CF-capable inbounds only.
+		multiCandidates := make(map[int]*cfPoolCandidate)
+		distinctPoolKeys := make(map[string][]string)
+		for inboundID, bindings := range consistentGroups {
+			if len(bindings) < 2 {
+				continue
+			}
+			in, ok := inMap[inboundID]
+			if !ok || !in.Enable {
+				continue
+			}
+			cand, ok := analyzeMultiEntryCFGroup(in, bindings)
 			if !ok {
 				continue
 			}
-			entry := model.NodeCatalogEntry{
-				InboundID:      inboundID,
-				Name:           cand.BaseName,
-				Mode:           model.NodeModeCFPool,
-				Host:           cand.BusinessDomain,
-				Port:           cand.Port,
-				Overrides:      cand.Overrides,
-				AddressRemarks: cand.AddressRemarks,
-				UpdatedAt:      now,
-			}
-			if norm, err := ValidateAndNormalizeEntry(in, entry); err == nil {
-				nextCatalog.Entries[inboundID] = norm
-				rep.ExtractedNodeIDs = append(rep.ExtractedNodeIDs, inboundID)
-			}
-			continue
+			multiCandidates[inboundID] = cand
+			distinctPoolKeys[cand.AddrKey] = cand.Addresses
 		}
-		if len(bindings) == 1 {
-			if entry, ok := analyzeSingleEntryGroup(in, bindings[0]); ok {
-				entry.UpdatedAt = now
-				nextCatalog.Entries[inboundID] = entry
-				rep.ExtractedNodeIDs = append(rep.ExtractedNodeIDs, inboundID)
-			}
-		}
-	}
 
-	// Step 5: Exact round-trip equivalence verification for every candidate plan.
-	type planMigration struct {
-		planID   int64
-		nodeIDs  []int
-		bindings []model.PlanInboundBinding
-	}
-	var verifiedMigrations []planMigration
-
-	for _, p := range legacyPlans {
-		groups, ok := planGroups[p.ID]
-		if !ok {
-			continue
-		}
-		nodeIDs := make([]int, 0, len(groups))
-		allExtracted := true
-		for _, g := range groups {
-			if _, exists := nextCatalog.Entries[g.InboundID]; !exists {
-				allExtracted = false
-				break
+		var extractedPoolAddrs []string
+		if len(distinctPoolKeys) == 1 {
+			for _, addrs := range distinctPoolKeys {
+				extractedPoolAddrs = addrs
 			}
-			nodeIDs = append(nodeIDs, g.InboundID)
+		} else if len(distinctPoolKeys) > 1 {
+			rep.ConflictReasons = append(rep.ConflictReasons, "检测到多组不一致的 CF 地址列表，已跳过自动合并以防丢失旧配置")
 		}
-		if !allExtracted {
-			rep.SkippedPlanIDs = append(rep.SkippedPlanIDs, p.ID)
-			continue
-		}
-		expanded, err := ExpandPlanNodes(nodeIDs, nextCatalog, nextPool, inbounds, true)
-		if err != nil || !bindingsEquivalent(p.InboundBindings, expanded, inMap, settings) {
-			rep.SkippedPlanIDs = append(rep.SkippedPlanIDs, p.ID)
-			continue
-		}
-		verifiedMigrations = append(verifiedMigrations, planMigration{
-			planID:   p.ID,
-			nodeIDs:  nodeIDs,
-			bindings: p.InboundBindings, // Keep exact original bindings untouched
-		})
-	}
 
-	// Save backup snapshot before mutating any plan, then persist pool/catalog/node_ids.
-	if len(verifiedMigrations) > 0 || len(nextCatalog.Entries) > 0 || len(extractedPoolAddrs) > 0 {
-		if err := st.SaveLegacyPlansBackupOnce(ctx, plans); err != nil {
-			return rep, err
+		// Step 4: Build candidate catalog entries.
+		nextPool := store.DefaultCFPool()
+		if len(extractedPoolAddrs) > 0 {
+			nextPool.ManualAddresses = append([]string(nil), extractedPoolAddrs...)
 		}
-	}
-	if len(extractedPoolAddrs) > 0 {
-		if err := st.SaveCFPool(ctx, nextPool); err != nil {
-			return rep, err
+		nextCatalog := model.NodeCatalog{
+			Entries: make(map[int]model.NodeCatalogEntry),
 		}
-		rep.ExtractedPoolCount = len(extractedPoolAddrs)
-	}
-	if len(nextCatalog.Entries) > 0 {
-		if err := st.SaveNodeCatalog(ctx, nextCatalog); err != nil {
-			return rep, err
-		}
-	}
-	for _, m := range verifiedMigrations {
-		if err := st.UpdatePlanNodeBindings(ctx, m.planID, m.nodeIDs, m.bindings); err != nil {
-			return rep, err
-		}
-		rep.MigratedPlanIDs = append(rep.MigratedPlanIDs, m.planID)
-	}
 
-	if err := st.MarkNodeCatalogBootstrapped(ctx); err != nil {
-		return rep, err
+		for inboundID, bindings := range consistentGroups {
+			in, ok := inMap[inboundID]
+			if !ok || !in.Enable {
+				continue
+			}
+			if len(bindings) >= 2 {
+				if len(extractedPoolAddrs) == 0 {
+					continue
+				}
+				cand, ok := multiCandidates[inboundID]
+				if !ok {
+					continue
+				}
+				entry := model.NodeCatalogEntry{
+					InboundID:      inboundID,
+					Name:           cand.BaseName,
+					Mode:           model.NodeModeCFPool,
+					Host:           cand.BusinessDomain,
+					Port:           cand.Port,
+					Overrides:      cand.Overrides,
+					AddressRemarks: cand.AddressRemarks,
+					UpdatedAt:      now,
+				}
+				if norm, err := ValidateAndNormalizeEntry(in, entry); err == nil {
+					nextCatalog.Entries[inboundID] = norm
+					rep.ExtractedNodeIDs = append(rep.ExtractedNodeIDs, inboundID)
+				}
+				continue
+			}
+			if len(bindings) == 1 {
+				if entry, ok := analyzeSingleEntryGroup(in, bindings[0]); ok {
+					entry.UpdatedAt = now
+					nextCatalog.Entries[inboundID] = entry
+					rep.ExtractedNodeIDs = append(rep.ExtractedNodeIDs, inboundID)
+				}
+			}
+		}
+
+		// Step 5: Exact round-trip equivalence verification for every candidate plan.
+		var verifiedMigrations []store.LegacyBootstrapPlanUpdate
+		for _, p := range legacyPlans {
+			groups, ok := planGroups[p.ID]
+			if !ok {
+				continue
+			}
+			nodeIDs := make([]int, 0, len(groups))
+			allExtracted := true
+			for _, g := range groups {
+				if _, exists := nextCatalog.Entries[g.InboundID]; !exists {
+					allExtracted = false
+					break
+				}
+				nodeIDs = append(nodeIDs, g.InboundID)
+			}
+			if !allExtracted {
+				rep.SkippedPlanIDs = append(rep.SkippedPlanIDs, p.ID)
+				continue
+			}
+			expanded, err := ExpandPlanNodes(nodeIDs, nextCatalog, nextPool, inbounds, true)
+			if err != nil || !bindingsEquivalent(p.InboundBindings, expanded, inMap, settings) {
+				rep.SkippedPlanIDs = append(rep.SkippedPlanIDs, p.ID)
+				continue
+			}
+			verifiedMigrations = append(verifiedMigrations, store.LegacyBootstrapPlanUpdate{
+				PlanID:   p.ID,
+				NodeIDs:  nodeIDs,
+				Bindings: p.InboundBindings, // Keep exact original bindings untouched
+			})
+			rep.MigratedPlanIDs = append(rep.MigratedPlanIDs, p.ID)
+		}
+
+		if len(verifiedMigrations) > 0 || len(nextCatalog.Entries) > 0 || len(extractedPoolAddrs) > 0 {
+			mut.SaveBackup = true
+			mut.BackupPlans = plans
+		}
+		if len(extractedPoolAddrs) > 0 {
+			mut.SavePool = true
+			mut.Pool = nextPool
+			rep.ExtractedPoolCount = len(extractedPoolAddrs)
+		}
+		if len(nextCatalog.Entries) > 0 {
+			mut.SaveCatalog = true
+			mut.Catalog = nextCatalog
+		}
+		mut.PlanUpdates = verifiedMigrations
+		mut.MarkDone = true
+
+		computedReport = rep
+		return mut, nil
+	})
+	if err != nil {
+		return MigrationReport{}, err
 	}
-	return rep, nil
+	return computedReport, nil
 }
 
-// RollbackLegacyMigration restores backed-up legacy plans to pure legacy bindings mode (node_ids=[]),
-// providing a verified lossless fallback path if needed.
+// RollbackLegacyMigration atomically restores backed-up legacy plans to pure legacy bindings mode
+// (node_ids=[]), providing a verified lossless fallback path if needed.
 func RollbackLegacyMigration(ctx context.Context, st *store.Store) error {
 	if st == nil {
 		return nil
 	}
-	snap, ok, err := st.GetLegacyPlansBackup(ctx)
-	if err != nil || !ok {
-		return err
-	}
-	for _, oldPlan := range snap.Plans {
-		if err := st.UpdatePlanNodeBindings(ctx, oldPlan.ID, []int{}, oldPlan.InboundBindings); err != nil {
-			if err == store.ErrNotFound {
-				continue
-			}
-			return err
-		}
-	}
-	return nil
+	return st.RollbackLegacyPlansAtomic(ctx, time.Now().UTC())
 }

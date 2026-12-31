@@ -38,17 +38,29 @@ func (s *Server) fetchXUIInboundsForCatalog(ctx context.Context) ([]xui.Inbound,
 }
 
 func (s *Server) handleAdminGetNodeCatalog(w http.ResponseWriter, r *http.Request) {
-	inbounds, inboundsKnown, settings, err := s.fetchXUIInboundsForCatalog(r.Context())
-	if err != nil {
-		if errors.Is(err, errXUIUpstream) {
-			writeError(w, http.StatusBadGateway, strings.TrimPrefix(err.Error(), errXUIUpstream.Error()+": "))
+	loaded, inbounds, inboundsKnown, _, _, bootErr := s.nodeCatalog.EnsureBootstrappedWithLoader(r.Context(), s.fetchXUIInboundsForCatalog)
+	if bootErr != nil {
+		if errors.Is(bootErr, errXUIUpstream) {
+			writeError(w, http.StatusBadGateway, strings.TrimPrefix(bootErr.Error(), errXUIUpstream.Error()+": "))
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "读取站点配置失败")
+		writeError(w, http.StatusInternalServerError, "读取节点目录失败: "+bootErr.Error())
 		return
 	}
+	if !loaded {
+		var err error
+		inbounds, inboundsKnown, _, err = s.fetchXUIInboundsForCatalog(r.Context())
+		if err != nil {
+			if errors.Is(err, errXUIUpstream) {
+				writeError(w, http.StatusBadGateway, strings.TrimPrefix(err.Error(), errXUIUpstream.Error()+": "))
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "读取站点配置失败")
+			return
+		}
+	}
 
-	snap, err := s.nodeCatalog.GetSnapshot(r.Context(), inbounds, inboundsKnown, settings)
+	snap, err := s.nodeCatalog.BuildCurrentSnapshot(r.Context(), inbounds, inboundsKnown)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取节点目录失败: "+err.Error())
 		return
@@ -131,6 +143,8 @@ func (s *Server) handleAdminRefreshCFPool(w http.ResponseWriter, r *http.Request
 		switch {
 		case errors.Is(err, nodecatalog.ErrRateLimited):
 			status = http.StatusTooManyRequests
+		case errors.Is(err, nodecatalog.ErrCFPoolSourceChanged):
+			status = http.StatusConflict
 		case errors.Is(err, nodecatalog.ErrInvalidSourceURL),
 			errors.Is(err, nodecatalog.ErrSourceHTTPSRequired),
 			errors.Is(err, nodecatalog.ErrSourceCredsForbidden),
@@ -150,7 +164,8 @@ func (s *Server) handleAdminRefreshCFPool(w http.ResponseWriter, r *http.Request
 }
 
 // resolvePlanBindingsFromRequest resolves either catalog node_ids or legacy inbound_bindings
-// for POST /api/admin/plans, PUT /api/admin/plans/{id}, and POST /api/admin/plans/{id}/preview.
+// for POST /api/admin/plans, PUT /api/admin/plans/{id}, and read-only POST /api/admin/plans/{id}/preview.
+// It is strictly read-only and must never trigger legacy bootstrap or any database write.
 func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPlanRequest, existing *model.Plan) ([]int, []model.PlanInboundBinding, error) {
 	// Case 1: node_ids explicitly provided and non-empty -> authoritative catalog expansion.
 	if req.NodeIDs != nil && len(*req.NodeIDs) > 0 {
@@ -231,6 +246,10 @@ func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPl
 // resolvePlansForAdminList attaches live expanded bindings for catalog-backed plans (len(NodeIDs) > 0)
 // while returning legacy plans' stored inbound_bindings completely untouched for safe editing.
 func (s *Server) resolvePlansForAdminList(ctx context.Context, plans []model.Plan) []model.Plan {
+	return s.resolvePlansForAdminListWithInbounds(ctx, plans, nil, false)
+}
+
+func (s *Server) resolvePlansForAdminListWithInbounds(ctx context.Context, plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool) []model.Plan {
 	hasNodePlans := false
 	for _, p := range plans {
 		if len(p.NodeIDs) > 0 {
@@ -241,9 +260,12 @@ func (s *Server) resolvePlansForAdminList(ctx context.Context, plans []model.Pla
 	if !hasNodePlans {
 		return plans
 	}
-	inbounds, inboundsKnown, _, err := s.fetchXUIInboundsForCatalog(ctx)
-	if err != nil || !inboundsKnown {
-		return plans
+	if !inboundsKnown {
+		var err error
+		inbounds, inboundsKnown, _, err = s.fetchXUIInboundsForCatalog(ctx)
+		if err != nil || !inboundsKnown {
+			return plans
+		}
 	}
 	out := make([]model.Plan, len(plans))
 	for i, p := range plans {

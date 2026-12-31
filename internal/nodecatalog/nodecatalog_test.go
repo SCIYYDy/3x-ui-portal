@@ -2,7 +2,10 @@ package nodecatalog_test
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
@@ -659,4 +664,1002 @@ func TestLegacyMigrationLosslessExtractionConflictSafetyAndRollback(t *testing.T
 			}
 		}
 	})
+}
+
+func openCatalogTestStoreWithPath(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "catalog_test.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st, dbPath
+}
+
+func execCatalogSQL(t *testing.T, dbPath, query string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+		t.Fatalf("pragma busy_timeout: %v", err)
+	}
+	if _, err := db.Exec(query); err != nil {
+		t.Fatalf("exec sql %q: %v", query, err)
+	}
+}
+
+func TestCFPoolSlowRefreshConcurrentAdminEditsAndSourceSwitch(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		urlA = "https://source-a.example.com/cf-ips.txt"
+		urlB = "https://source-b.example.com/cf-ips.txt"
+	)
+
+	t.Run("same_source_slow_success_and_failure_preserve_admin_edits_nonblocking", func(t *testing.T) {
+		for _, failRefresh := range []bool{false, true} {
+			name := "success"
+			if failRefresh {
+				name = "failure"
+			}
+			t.Run(name, func(t *testing.T) {
+				st := openCatalogTestStore(t)
+				mgr := nodecatalog.New(st, nil)
+				mgr.SetMinRefreshInterval(0)
+
+				t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+				curNow := t0
+				var nowMu sync.Mutex
+				mgr.SetNowFunc(func() time.Time {
+					nowMu.Lock()
+					defer nowMu.Unlock()
+					return curNow
+				})
+
+				// Seed initial pool with URL_A and a prior remote address so failure rollback is also verified.
+				if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+					ManualAddresses: &[]string{"198.51.100.1"},
+					SourceURL:       urlA,
+					AutoRefresh:     true,
+					IntervalHours:   6,
+				}, nil, false); err != nil {
+					t.Fatalf("seed pool: %v", err)
+				}
+
+				reqStarted := make(chan struct{})
+				releaseResp := make(chan struct{})
+				mgr.SetHTTPClient(&http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						close(reqStarted)
+						<-releaseResp
+						if failRefresh {
+							return makeHTTPResp(http.StatusInternalServerError, "upstream fail", nil), nil
+						}
+						return makeHTTPResp(http.StatusOK, "203.0.113.50\n", nil), nil
+					}),
+				})
+
+				refreshDone := make(chan error, 1)
+				go func() {
+					_, err := mgr.RefreshCFPool(ctx, true, nil)
+					refreshDone <- err
+				}()
+
+				<-reqStarted
+
+				// While remote HTTP request is blocked, admin edits MUST NOT block or regress!
+				nowMu.Lock()
+				curNow = t0.Add(2 * time.Second)
+				nowMu.Unlock()
+
+				adminDone := make(chan error, 1)
+				go func() {
+					_, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+						ManualAddresses: &[]string{"198.51.100.1", "198.51.100.9"},
+						SourceURL:       urlA,
+						AutoRefresh:     false,
+						IntervalHours:   12,
+					}, nil, false)
+					adminDone <- err
+				}()
+
+				select {
+				case err := <-adminDone:
+					if err != nil {
+						t.Fatalf("admin UpdateCFPool during slow refresh failed: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("admin UpdateCFPool blocked while remote CF refresh was in flight")
+				}
+
+				nowMu.Lock()
+				curNow = t0.Add(5 * time.Second)
+				nowMu.Unlock()
+				close(releaseResp)
+
+				refErr := <-refreshDone
+				if failRefresh && refErr == nil {
+					t.Fatalf("expected refresh error")
+				}
+				if !failRefresh && refErr != nil {
+					t.Fatalf("expected refresh success, got %v", refErr)
+				}
+
+				got, err := st.GetCFPool(ctx)
+				if err != nil {
+					t.Fatalf("GetCFPool: %v", err)
+				}
+				if got.AutoRefresh {
+					t.Fatalf("slow refresh clobbered admin auto_refresh=false")
+				}
+				if got.IntervalHours != 12 {
+					t.Fatalf("slow refresh clobbered admin interval_hours=12, got %d", got.IntervalHours)
+				}
+				if len(got.ManualAddresses) != 2 || got.ManualAddresses[1] != "198.51.100.9" {
+					t.Fatalf("slow refresh clobbered admin manual_addresses, got %v", got.ManualAddresses)
+				}
+				if failRefresh {
+					if got.LastError == "" {
+						t.Fatalf("expected last_error recorded on failure")
+					}
+					if len(got.RemoteAddresses) != 0 {
+						t.Fatalf("expected no remote addresses on failed initial fetch, got %v", got.RemoteAddresses)
+					}
+				} else {
+					if got.LastError != "" || got.LastSuccessAt == nil {
+						t.Fatalf("expected clean success timestamp after slow refresh, got err=%q ts=%v", got.LastError, got.LastSuccessAt)
+					}
+					if len(got.RemoteAddresses) != 1 || got.RemoteAddresses[0] != "203.0.113.50" {
+						t.Fatalf("expected remote address 203.0.113.50 merged with admin edits, got %v", got.RemoteAddresses)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("switch_source_new_succeeds_late_old_success_or_failure_ignored", func(t *testing.T) {
+		for _, oldFails := range []bool{false, true} {
+			name := "late_old_success"
+			if oldFails {
+				name = "late_old_failure"
+			}
+			t.Run(name, func(t *testing.T) {
+				st := openCatalogTestStore(t)
+				mgr := nodecatalog.New(st, nil)
+				mgr.SetMinRefreshInterval(30 * time.Second) // also proves source switch doesn't falsely rate-limit new source
+
+				t1 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+				t2 := t1.Add(3 * time.Second)
+				t3 := t1.Add(8 * time.Second)
+				curNow := t1
+				var nowMu sync.Mutex
+				mgr.SetNowFunc(func() time.Time {
+					nowMu.Lock()
+					defer nowMu.Unlock()
+					return curNow
+				})
+
+				if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+					ManualAddresses: &[]string{"198.51.100.1"},
+					SourceURL:       urlA,
+					AutoRefresh:     true,
+					IntervalHours:   6,
+				}, nil, false); err != nil {
+					t.Fatalf("seed urlA: %v", err)
+				}
+
+				oldStarted := make(chan struct{})
+				releaseOld := make(chan struct{})
+				var urlBHits atomic.Int32
+				mgr.SetHTTPClient(&http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						switch r.URL.String() {
+						case urlA:
+							close(oldStarted)
+							<-releaseOld
+							if oldFails {
+								return makeHTTPResp(http.StatusBadGateway, "old source down", nil), nil
+							}
+							return makeHTTPResp(http.StatusOK, "203.0.113.11\n", nil), nil
+						case urlB:
+							urlBHits.Add(1)
+							return makeHTTPResp(http.StatusOK, "203.0.113.88\n", nil), nil
+						default:
+							return makeHTTPResp(http.StatusNotFound, "unknown", nil), nil
+						}
+					}),
+				})
+
+				oldDone := make(chan error, 1)
+				go func() {
+					_, err := mgr.RefreshCFPool(ctx, true, nil)
+					oldDone <- err
+				}()
+				<-oldStarted
+
+				// Switch to URL_B while URL_A is still in flight.
+				nowMu.Lock()
+				curNow = t2
+				nowMu.Unlock()
+
+				pvSwitch, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+					ManualAddresses: &[]string{"198.51.100.1", "198.51.100.2"},
+					SourceURL:       urlB,
+					AutoRefresh:     false,
+					IntervalHours:   6,
+				}, nil, false)
+				if err != nil {
+					t.Fatalf("switch to urlB: %v", err)
+				}
+				if pvSwitch.LastSuccessAt != "" || pvSwitch.LastError != "" {
+					t.Fatalf("expected source switch to clear last_success_at and last_error, got %+v", pvSwitch)
+				}
+
+				// Immediately trigger refresh for URL_B while URL_A is STILL blocked!
+				// Must NOT coalesce onto URL_A or block on URL_A.
+				newDone := make(chan struct {
+					pv  nodecatalog.PoolView
+					err error
+				}, 1)
+				go func() {
+					pv, rErr := mgr.RefreshCFPool(ctx, true, nil)
+					newDone <- struct {
+						pv  nodecatalog.PoolView
+						err error
+					}{pv, rErr}
+				}()
+
+				select {
+				case res := <-newDone:
+					if res.err != nil {
+						t.Fatalf("new source urlB refresh failed: %v", res.err)
+					}
+					if urlBHits.Load() != 1 {
+						t.Fatalf("expected urlB fetched once, got %d", urlBHits.Load())
+					}
+					if len(res.pv.SourceAddresses) != 1 || res.pv.SourceAddresses[0] != "203.0.113.88" {
+						t.Fatalf("expected urlB address 203.0.113.88, got %+v", res.pv)
+					}
+					if res.pv.LastSuccessAt != t2.Format("2006-01-02T15:04:05Z") {
+						t.Fatalf("expected urlB last_success_at=%s, got %q", t2.Format("2006-01-02T15:04:05Z"), res.pv.LastSuccessAt)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("new source urlB refresh blocked on old source urlA singleflight")
+				}
+
+				// Now let slow old source URL_A finish late at t3!
+				nowMu.Lock()
+				curNow = t3
+				nowMu.Unlock()
+				close(releaseOld)
+				oldErr := <-oldDone
+				if oldFails {
+					if oldErr == nil {
+						t.Fatalf("expected late old failure to return error to old caller")
+					}
+				} else {
+					if !errors.Is(oldErr, nodecatalog.ErrCFPoolSourceChanged) {
+						t.Fatalf("expected ErrCFPoolSourceChanged for late old success, got %v", oldErr)
+					}
+				}
+
+				// Verify URL_B state is 100% unpolluted (content, error, timestamp, manual addresses, auto_refresh).
+				finalPool, err := st.GetCFPool(ctx)
+				if err != nil {
+					t.Fatalf("GetCFPool: %v", err)
+				}
+				if finalPool.SourceURL != urlB || finalPool.AutoRefresh || finalPool.LastError != "" {
+					t.Fatalf("old source polluted new source config/error: %+v", finalPool)
+				}
+				if len(finalPool.RemoteAddresses) != 1 || finalPool.RemoteAddresses[0] != "203.0.113.88" {
+					t.Fatalf("old source polluted new source remote addresses: %v", finalPool.RemoteAddresses)
+				}
+				if finalPool.LastSuccessAt == nil || !finalPool.LastSuccessAt.Equal(t2) {
+					t.Fatalf("old source polluted new source last_success_at: got %v want %v", finalPool.LastSuccessAt, t2)
+				}
+				if len(finalPool.ManualAddresses) != 2 {
+					t.Fatalf("old source polluted manual addresses: %v", finalPool.ManualAddresses)
+				}
+			})
+		}
+	})
+
+	t.Run("switch_source_new_fails_late_old_success_must_not_supply_content_or_timestamp", func(t *testing.T) {
+		st := openCatalogTestStore(t)
+		mgr := nodecatalog.New(st, nil)
+		mgr.SetMinRefreshInterval(0)
+
+		t1 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+		mgr.SetNowFunc(func() time.Time { return t1 })
+
+		if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+			ManualAddresses: &[]string{"198.51.100.1"},
+			SourceURL:       urlA,
+			AutoRefresh:     true,
+			IntervalHours:   6,
+		}, nil, false); err != nil {
+			t.Fatalf("seed urlA: %v", err)
+		}
+
+		oldStarted := make(chan struct{})
+		releaseOld := make(chan struct{})
+		mgr.SetHTTPClient(&http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() == urlA {
+					close(oldStarted)
+					<-releaseOld
+					return makeHTTPResp(http.StatusOK, "203.0.113.11\n", nil), nil
+				}
+				return makeHTTPResp(http.StatusInternalServerError, "urlB down", nil), nil
+			}),
+		})
+
+		oldDone := make(chan error, 1)
+		go func() {
+			_, err := mgr.RefreshCFPool(ctx, true, nil)
+			oldDone <- err
+		}()
+		<-oldStarted
+
+		if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+			ManualAddresses: &[]string{"198.51.100.1"},
+			SourceURL:       urlB,
+			AutoRefresh:     false,
+			IntervalHours:   6,
+		}, nil, false); err != nil {
+			t.Fatalf("switch to urlB: %v", err)
+		}
+
+		pvB, errB := mgr.RefreshCFPool(ctx, true, nil)
+		if errB == nil || pvB.LastError == "" || pvB.LastSuccessAt != "" {
+			t.Fatalf("expected urlB refresh failure without last_success_at, err=%v pv=%+v", errB, pvB)
+		}
+
+		close(releaseOld)
+		if errA := <-oldDone; !errors.Is(errA, nodecatalog.ErrCFPoolSourceChanged) {
+			t.Fatalf("expected ErrCFPoolSourceChanged, got %v", errA)
+		}
+
+		finalPool, _ := st.GetCFPool(ctx)
+		if finalPool.SourceURL != urlB || len(finalPool.RemoteAddresses) != 0 || finalPool.LastSuccessAt != nil || finalPool.LastError != pvB.LastError {
+			t.Fatalf("late old success polluted failed new source: %+v", finalPool)
+		}
+	})
+
+	t.Run("clear_source_while_refresh_in_flight_ignores_late_success_and_error", func(t *testing.T) {
+		for _, oldFails := range []bool{false, true} {
+			st := openCatalogTestStore(t)
+			mgr := nodecatalog.New(st, nil)
+			mgr.SetMinRefreshInterval(0)
+
+			if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+				ManualAddresses: &[]string{"198.51.100.1"},
+				SourceURL:       urlA,
+				AutoRefresh:     true,
+				IntervalHours:   6,
+			}, nil, false); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+
+			oldStarted := make(chan struct{})
+			releaseOld := make(chan struct{})
+			mgr.SetHTTPClient(&http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					close(oldStarted)
+					<-releaseOld
+					if oldFails {
+						return makeHTTPResp(http.StatusInternalServerError, "err", nil), nil
+					}
+					return makeHTTPResp(http.StatusOK, "203.0.113.11\n", nil), nil
+				}),
+			})
+
+			oldDone := make(chan error, 1)
+			go func() {
+				_, err := mgr.RefreshCFPool(ctx, true, nil)
+				oldDone <- err
+			}()
+			<-oldStarted
+
+			if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+				ManualAddresses: &[]string{"198.51.100.1", "198.51.100.3"},
+				SourceURL:       "",
+				AutoRefresh:     false,
+				IntervalHours:   6,
+			}, nil, false); err != nil {
+				t.Fatalf("clear source: %v", err)
+			}
+
+			close(releaseOld)
+			<-oldDone
+
+			got, _ := st.GetCFPool(ctx)
+			if got.SourceURL != "" || len(got.RemoteAddresses) != 0 || got.LastSuccessAt != nil || got.LastError != "" || len(got.ManualAddresses) != 2 {
+				t.Fatalf("cleared source polluted by late response (oldFails=%v): %+v", oldFails, got)
+			}
+		}
+	})
+}
+
+func TestConcurrentUpsertNodeNeverLosesOtherInbounds(t *testing.T) {
+	ctx := context.Background()
+	st := openCatalogTestStore(t)
+	mgr := nodecatalog.New(st, nil)
+	inbs := sampleInbounds()
+
+	if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		Addresses:     []string{"198.51.100.1", "198.51.100.2"},
+		IntervalHours: 6,
+	}, inbs, true); err != nil {
+		t.Fatalf("seed pool: %v", err)
+	}
+
+	reqs := map[int]nodecatalog.UpsertNodeRequest{
+		1: {Name: "gRPC-CF", Mode: model.NodeModeCFPool, Host: "grpc.example.com", Port: 443},
+		2: {Name: "WS-CF", Mode: model.NodeModeCFPool, Host: "ws.example.com", Port: 443},
+		3: {Name: "XHTTP-Domain", Mode: model.NodeModeCFDomain, Host: "xhttp.example.com", Port: 443},
+		4: {Name: "REALITY-Direct", Mode: model.NodeModeDirect, Host: "203.0.113.10", Port: 0},
+		5: {Name: "SS-Direct", Mode: model.NodeModeDirect, Host: "203.0.113.11", Port: 0},
+	}
+
+	for round := 0; round < 3; round++ {
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for id, req := range reqs {
+			inID, r := id, req
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, _, err := mgr.UpsertNode(ctx, inID, r, inbs); err != nil {
+					t.Errorf("round %d UpsertNode(%d): %v", round, inID, err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		cat, err := st.GetNodeCatalog(ctx)
+		if err != nil {
+			t.Fatalf("GetNodeCatalog: %v", err)
+		}
+		if len(cat.Entries) != len(reqs) {
+			t.Fatalf("round %d lost concurrent UpsertNode writes: got %d entries, want %d", round, len(cat.Entries), len(reqs))
+		}
+		for id, r := range reqs {
+			e, ok := cat.Entries[id]
+			if !ok || e.Name != r.Name || e.Mode != r.Mode {
+				t.Fatalf("round %d entry #%d mismatch: got %+v", round, id, e)
+			}
+		}
+	}
+}
+
+func TestRefreshReferencingPlansConcurrentPlanEditsAndProjectionRecovery(t *testing.T) {
+	ctx := context.Background()
+	inbs := sampleInbounds()
+
+	t.Run("concurrent_plan_edits_during_slow_xui_never_regress_and_unrelated_plans_untouched", func(t *testing.T) {
+		st, _ := openCatalogTestStoreWithPath(t)
+		mgr := nodecatalog.New(st, nil)
+
+		xuiStarted := make(chan struct{})
+		releaseXUI := make(chan struct{})
+		var gateActive atomic.Bool
+		var signaled atomic.Bool
+
+		xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/panel/api/inbounds/list" {
+				if gateActive.Load() && signaled.CompareAndSwap(false, true) {
+					close(xuiStarted)
+					<-releaseXUI
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbs})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer xuiTS.Close()
+
+		settings := store.DefaultSiteSettings()
+		settings.XUI = model.XUIConfig{
+			BaseURL:    xuiTS.URL,
+			AuthMode:   model.XUIAuthBearer,
+			APIToken:   "tok",
+			APIVersion: model.XUIAPIVersionV3,
+		}
+		if err := st.SaveSiteSettings(ctx, settings); err != nil {
+			t.Fatalf("save settings: %v", err)
+		}
+
+		// Seed 3-IP CF pool + nodes #1 (cf_pool), #2 (cf_pool), #4 (direct).
+		if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+			Addresses:     []string{"198.51.100.1", "198.51.100.2", "198.51.100.3"},
+			IntervalHours: 6,
+		}, inbs, true); err != nil {
+			t.Fatalf("seed pool: %v", err)
+		}
+		for _, item := range []struct {
+			id  int
+			req nodecatalog.UpsertNodeRequest
+		}{
+			{1, nodecatalog.UpsertNodeRequest{Name: "gRPC-CF", Mode: model.NodeModeCFPool, Host: "grpc.example.com", Port: 443}},
+			{2, nodecatalog.UpsertNodeRequest{Name: "WS-CF", Mode: model.NodeModeCFPool, Host: "ws.example.com", Port: 443}},
+			{4, nodecatalog.UpsertNodeRequest{Name: "REALITY-Direct", Mode: model.NodeModeDirect, Host: "203.0.113.10", Port: 8443}},
+		} {
+			if _, _, err := mgr.UpsertNode(ctx, item.id, item.req, inbs); err != nil {
+				t.Fatalf("upsert #%d: %v", item.id, err)
+			}
+		}
+
+		cat, _ := st.GetNodeCatalog(ctx)
+		pool, _ := st.GetCFPool(ctx)
+		mustExpand := func(ids []int) []model.PlanInboundBinding {
+			b, err := nodecatalog.ExpandPlanNodes(ids, cat, pool, inbs, true)
+			if err != nil {
+				t.Fatalf("expand %v: %v", ids, err)
+			}
+			return b
+		}
+
+		pAdd, _ := st.CreatePlan(ctx, model.Plan{Name: "Plan-AddNode", NodeIDs: []int{1, 2}, InboundBindings: mustExpand([]int{1, 2})})
+		pRem, _ := st.CreatePlan(ctx, model.Plan{Name: "Plan-RemoveNode", NodeIDs: []int{1, 2}, InboundBindings: mustExpand([]int{1, 2})})
+		pDetach, _ := st.CreatePlan(ctx, model.Plan{Name: "Plan-DetachLegacy", NodeIDs: []int{1}, InboundBindings: mustExpand([]int{1})})
+		pDel, _ := st.CreatePlan(ctx, model.Plan{Name: "Plan-DeleteDuringRefresh", NodeIDs: []int{1}, InboundBindings: mustExpand([]int{1})})
+		pDirect, _ := st.CreatePlan(ctx, model.Plan{Name: "Plan-UnrelatedDirect", NodeIDs: []int{4}, InboundBindings: mustExpand([]int{4})})
+		pStale, _ := st.CreatePlan(ctx, model.Plan{Name: "Plan-StaleCF", NodeIDs: []int{1}, InboundBindings: mustExpand([]int{1})})
+
+		directUpdatedBefore := pDirect.UpdatedAt
+
+		// Update CF pool to 4 IPs in store directly, then run slow RefreshReferencingPlans(ctx, nil).
+		pool.ManualAddresses = append(pool.ManualAddresses, "198.51.100.4")
+		if err := st.SaveCFPool(ctx, pool); err != nil {
+			t.Fatalf("save updated pool: %v", err)
+		}
+
+		gateActive.Store(true)
+		refreshDone := make(chan error, 1)
+		go func() {
+			refreshDone <- mgr.RefreshReferencingPlans(ctx, nil)
+		}()
+
+		<-xuiStarted
+
+		// While RefreshReferencingPlans is blocked waiting on 3x-ui network:
+		// 1) Admin adds node #4 to Plan-AddNode ([1,2] -> [1,2,4]).
+		pAdd.NodeIDs = []int{1, 2, 4}
+		pAdd.InboundBindings = mustExpand([]int{1, 2, 4}) // expanded with older 3-IP pool (7 rows)
+		if _, err := st.UpdatePlan(ctx, pAdd); err != nil {
+			t.Fatalf("concurrent update pAdd: %v", err)
+		}
+		// 2) Admin removes node #2 from Plan-RemoveNode ([1,2] -> [1]).
+		pRem.NodeIDs = []int{1}
+		pRem.InboundBindings = mustExpand([]int{1})
+		if _, err := st.UpdatePlan(ctx, pRem); err != nil {
+			t.Fatalf("concurrent update pRem: %v", err)
+		}
+		// 3) Admin migrates Plan-DetachLegacy OFF catalog (node_ids=[] with custom legacy binding).
+		customLegacy := []model.PlanInboundBinding{
+			{InboundID: 4, Remark: "Custom-Legacy-Only", PublicHost: "203.0.113.99", PublicPort: 8443},
+		}
+		pDetach.NodeIDs = []int{}
+		pDetach.InboundBindings = customLegacy
+		if _, err := st.UpdatePlan(ctx, pDetach); err != nil {
+			t.Fatalf("concurrent update pDetach: %v", err)
+		}
+		// 4) Admin deletes Plan-DeleteDuringRefresh concurrently (must not abort refreshing other plans).
+		if err := st.DeletePlan(ctx, pDel.ID); err != nil {
+			t.Fatalf("concurrent delete pDel: %v", err)
+		}
+
+		close(releaseXUI)
+		if err := <-refreshDone; err != nil {
+			t.Fatalf("RefreshReferencingPlans: %v", err)
+		}
+
+		// Verify concurrent plan node selections did NOT regress, and projected bindings reflect 4-IP pool!
+		gotAdd, _ := st.GetPlan(ctx, pAdd.ID)
+		if len(gotAdd.NodeIDs) != 3 || gotAdd.NodeIDs[0] != 1 || gotAdd.NodeIDs[1] != 2 || gotAdd.NodeIDs[2] != 4 {
+			t.Fatalf("Plan-AddNode node_ids regressed: got %v want [1 2 4]", gotAdd.NodeIDs)
+		}
+		if len(gotAdd.InboundBindings) != 9 { // 4 + 4 + 1
+			t.Fatalf("Plan-AddNode bindings not projected to 9 (4+4+1), got %d", len(gotAdd.InboundBindings))
+		}
+
+		gotRem, _ := st.GetPlan(ctx, pRem.ID)
+		if len(gotRem.NodeIDs) != 1 || gotRem.NodeIDs[0] != 1 {
+			t.Fatalf("Plan-RemoveNode node_ids regressed: got %v want [1]", gotRem.NodeIDs)
+		}
+		if len(gotRem.InboundBindings) != 4 {
+			t.Fatalf("Plan-RemoveNode bindings not projected to 4, got %d", len(gotRem.InboundBindings))
+		}
+
+		gotDetach, _ := st.GetPlan(ctx, pDetach.ID)
+		if len(gotDetach.NodeIDs) != 0 || len(gotDetach.InboundBindings) != 1 || gotDetach.InboundBindings[0].Remark != "Custom-Legacy-Only" {
+			t.Fatalf("Plan-DetachLegacy was reverted back into catalog! got %+v", gotDetach)
+		}
+
+		// Unrelated direct plan must NOT be rewritten or have its updated_at bumped!
+		gotDirect, _ := st.GetPlan(ctx, pDirect.ID)
+		if !gotDirect.UpdatedAt.Equal(directUpdatedBefore) {
+			t.Fatalf("unrelated direct plan was needlessly touched: before=%v after=%v", directUpdatedBefore, gotDirect.UpdatedAt)
+		}
+
+		gotStale, _ := st.GetPlan(ctx, pStale.ID)
+		if len(gotStale.NodeIDs) != 1 || len(gotStale.InboundBindings) != 4 {
+			t.Fatalf("Plan-StaleCF expected 4 bindings, got %+v", gotStale)
+		}
+
+		// Repeated no-op refresh must NOT touch updated_at on any already-synced plan.
+		staleUpdatedAfter := gotStale.UpdatedAt
+		addUpdatedAfter := gotAdd.UpdatedAt
+		gateActive.Store(false)
+		if err := mgr.RefreshReferencingPlans(ctx, inbs); err != nil {
+			t.Fatalf("second no-op RefreshReferencingPlans: %v", err)
+		}
+		if g, _ := st.GetPlan(ctx, pStale.ID); !g.UpdatedAt.Equal(staleUpdatedAfter) {
+			t.Fatalf("no-op refresh needlessly bumped Plan-StaleCF updated_at")
+		}
+		if g, _ := st.GetPlan(ctx, pAdd.ID); !g.UpdatedAt.Equal(addUpdatedAfter) {
+			t.Fatalf("no-op refresh needlessly bumped Plan-AddNode updated_at")
+		}
+	})
+
+	t.Run("projection_write_failure_is_explicit_atomic_and_recoverable", func(t *testing.T) {
+		st, dbPath := openCatalogTestStoreWithPath(t)
+		mgr := nodecatalog.New(st, nil)
+
+		xuiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbs})
+		}))
+		defer xuiTS.Close()
+
+		settings := store.DefaultSiteSettings()
+		settings.XUI = model.XUIConfig{BaseURL: xuiTS.URL, AuthMode: model.XUIAuthBearer, APIToken: "tok", APIVersion: model.XUIAPIVersionV3}
+		_ = st.SaveSiteSettings(ctx, settings)
+
+		_, _ = mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+			Addresses:     []string{"198.51.100.1", "198.51.100.2"},
+			IntervalHours: 6,
+		}, inbs, true)
+		_, _, _ = mgr.UpsertNode(ctx, 1, nodecatalog.UpsertNodeRequest{Name: "gRPC-CF", Mode: model.NodeModeCFPool, Host: "grpc.example.com", Port: 443}, inbs)
+		_, _, _ = mgr.UpsertNode(ctx, 4, nodecatalog.UpsertNodeRequest{Name: "REALITY-Direct", Mode: model.NodeModeDirect, Host: "203.0.113.10", Port: 8443}, inbs)
+
+		cat, _ := st.GetNodeCatalog(ctx)
+		pool, _ := st.GetCFPool(ctx)
+		bCF, _ := nodecatalog.ExpandPlanNodes([]int{1}, cat, pool, inbs, true)
+		bDir, _ := nodecatalog.ExpandPlanNodes([]int{4}, cat, pool, inbs, true)
+
+		pCF1, _ := st.CreatePlan(ctx, model.Plan{Name: "CF-Plan-1", NodeIDs: []int{1}, InboundBindings: bCF})
+		pCF2, _ := st.CreatePlan(ctx, model.Plan{Name: "CF-Plan-2", NodeIDs: []int{1}, InboundBindings: bCF})
+		pDir, _ := st.CreatePlan(ctx, model.Plan{Name: "Direct-Plan", NodeIDs: []int{4}, InboundBindings: bDir})
+		dirUpdatedBefore := pDir.UpdatedAt
+
+		// Inject failure on updating the second CF plan so projection fails mid-way.
+		execCatalogSQL(t, dbPath, fmt.Sprintf(`
+			CREATE TRIGGER fail_proj_second BEFORE UPDATE ON plans
+			WHEN NEW.id = %d
+			BEGIN
+				SELECT RAISE(ABORT, 'simulated projection write failure');
+			END;
+		`, pCF2.ID))
+
+		pv, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+			Addresses:     []string{"198.51.100.1", "198.51.100.2", "198.51.100.3"},
+			IntervalHours: 6,
+		}, inbs, true)
+		if err != nil {
+			t.Fatalf("UpdateCFPool itself should commit pool config: %v", err)
+		}
+		if !pv.ProjectionPending || pv.ProjectionError == "" {
+			t.Fatalf("expected PoolView to explicitly surface pending projection failure, got %+v", pv)
+		}
+		ps, err := mgr.ProjectionStatus(ctx)
+		if err != nil || !ps.Pending || ps.LastError == "" {
+			t.Fatalf("expected ProjectionStatus pending with error, got %+v err=%v", ps, err)
+		}
+
+		// Atomic rollback: neither pCF1 nor pCF2 should be half-updated!
+		g1, _ := st.GetPlan(ctx, pCF1.ID)
+		g2, _ := st.GetPlan(ctx, pCF2.ID)
+		if len(g1.InboundBindings) != 2 || len(g2.InboundBindings) != 2 {
+			t.Fatalf("expected atomic rollback on projection failure, got pCF1=%d pCF2=%d", len(g1.InboundBindings), len(g2.InboundBindings))
+		}
+		if err := mgr.RefreshReferencingPlans(ctx, inbs); err == nil {
+			t.Fatalf("expected explicit error from RefreshReferencingPlans while fault active")
+		}
+
+		// Clear fault and recover via scheduled tick (or RefreshReferencingPlans)!
+		execCatalogSQL(t, dbPath, `DROP TRIGGER fail_proj_second;`)
+		mgr.RunScheduledTick(ctx)
+
+		psAfter, _ := mgr.ProjectionStatus(ctx)
+		if psAfter.Pending || psAfter.LastError != "" {
+			t.Fatalf("expected projection recovered cleanly, got %+v", psAfter)
+		}
+		g1, _ = st.GetPlan(ctx, pCF1.ID)
+		g2, _ = st.GetPlan(ctx, pCF2.ID)
+		gDir, _ := st.GetPlan(ctx, pDir.ID)
+		if len(g1.InboundBindings) != 3 || len(g2.InboundBindings) != 3 {
+			t.Fatalf("expected both CF plans recovered to 3 bindings, got pCF1=%d pCF2=%d", len(g1.InboundBindings), len(g2.InboundBindings))
+		}
+		if !gDir.UpdatedAt.Equal(dirUpdatedBefore) {
+			t.Fatalf("unrelated direct plan must remain untouched during recovery")
+		}
+	})
+}
+
+func TestBootstrapFromLegacyMidwayFailureAtomicRollbackAndRetry(t *testing.T) {
+	ctx := context.Background()
+	inbs := sampleInbounds()
+	settings := store.DefaultSiteSettings()
+
+	for _, failPoint := range []string{"second_plan", "done_marker"} {
+		t.Run("fail_at_"+failPoint, func(t *testing.T) {
+			st, dbPath := openCatalogTestStoreWithPath(t)
+
+			cf1 := []model.PlanInboundBinding{
+				{InboundID: 1, Remark: "gRPC-CF-01", PublicHost: "198.51.100.1", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+				{InboundID: 1, Remark: "gRPC-CF-02", PublicHost: "198.51.100.2", PublicPort: 443, SNI: "grpc.example.com", TLSOverride: "tls", GRPCServiceName: "grpc-svc"},
+			}
+			direct4 := model.PlanInboundBinding{
+				InboundID: 4, Remark: "REALITY-Direct", PublicHost: "203.0.113.10", PublicPort: 8443, SNI: "www.example.com", Flow: "xtls-rprx-vision",
+			}
+
+			p1, err := st.CreatePlan(ctx, model.Plan{Name: "Legacy-1", InboundBindings: cf1})
+			if err != nil {
+				t.Fatalf("create p1: %v", err)
+			}
+			p2, err := st.CreatePlan(ctx, model.Plan{Name: "Legacy-2", InboundBindings: append(append([]model.PlanInboundBinding{}, cf1...), direct4)})
+			if err != nil {
+				t.Fatalf("create p2: %v", err)
+			}
+
+			if failPoint == "second_plan" {
+				execCatalogSQL(t, dbPath, fmt.Sprintf(`
+					CREATE TRIGGER fail_bootstrap_mid BEFORE UPDATE ON plans
+					WHEN NEW.id = %d
+					BEGIN
+						SELECT RAISE(ABORT, 'simulated failure on second plan');
+					END;
+				`, p2.ID))
+			} else {
+				execCatalogSQL(t, dbPath, `
+					CREATE TRIGGER fail_bootstrap_mid BEFORE INSERT ON settings
+					WHEN NEW.key = 'migration.node_catalog_bootstrapped_v1'
+					BEGIN
+						SELECT RAISE(ABORT, 'simulated failure on done marker');
+					END;
+				`)
+			}
+
+			if _, err := nodecatalog.BootstrapFromLegacy(ctx, st, inbs, settings); err == nil {
+				t.Fatalf("expected BootstrapFromLegacy to fail at %s", failPoint)
+			}
+
+			// Verify complete rollback: no backup, no pool, no catalog, no done flag, no migrated plan!
+			if done, _ := st.IsNodeCatalogBootstrapped(ctx); done {
+				t.Fatalf("bootstrapped flag must remain false after failure")
+			}
+			if _, ok, _ := st.GetLegacyPlansBackup(ctx); ok {
+				t.Fatalf("backup snapshot must roll back on failure")
+			}
+			if pool, _ := st.GetCFPool(ctx); len(pool.EffectiveAddresses()) != 0 {
+				t.Fatalf("pool must roll back on failure, got %v", pool.EffectiveAddresses())
+			}
+			if cat, _ := st.GetNodeCatalog(ctx); len(cat.Entries) != 0 {
+				t.Fatalf("catalog must roll back on failure, got %+v", cat.Entries)
+			}
+			for _, id := range []int64{p1.ID, p2.ID} {
+				got, _ := st.GetPlan(ctx, id)
+				if len(got.NodeIDs) != 0 {
+					t.Fatalf("plan %d must roll back to node_ids=[], got %v", id, got.NodeIDs)
+				}
+			}
+
+			// Clear failure and retry -> must NOT skip and must migrate BOTH plans completely!
+			execCatalogSQL(t, dbPath, `DROP TRIGGER fail_bootstrap_mid;`)
+			rep, err := nodecatalog.BootstrapFromLegacy(ctx, st, inbs, settings)
+			if err != nil {
+				t.Fatalf("retry BootstrapFromLegacy failed: %v", err)
+			}
+			if !rep.Ran || rep.ExtractedPoolCount != 2 || len(rep.MigratedPlanIDs) != 2 {
+				t.Fatalf("unexpected retry migration report: %+v", rep)
+			}
+			if done, _ := st.IsNodeCatalogBootstrapped(ctx); !done {
+				t.Fatalf("expected bootstrapped=true after retry")
+			}
+			g1, _ := st.GetPlan(ctx, p1.ID)
+			g2, _ := st.GetPlan(ctx, p2.ID)
+			if len(g1.NodeIDs) != 1 || g1.NodeIDs[0] != 1 || len(g2.NodeIDs) != 2 || g2.NodeIDs[1] != 4 {
+				t.Fatalf("unexpected plans after retry: p1=%v p2=%v", g1.NodeIDs, g2.NodeIDs)
+			}
+		})
+	}
+}
+
+func TestScheduledCFPoolRefreshTimeAdvance(t *testing.T) {
+	ctx := context.Background()
+	st := openCatalogTestStore(t)
+	mgr := nodecatalog.New(st, nil)
+	mgr.SetMinRefreshInterval(30 * time.Second)
+
+	curNow := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	setNow := func(tm time.Time) {
+		nowMu.Lock()
+		curNow = tm
+		nowMu.Unlock()
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(d)
+		nowMu.Unlock()
+	}
+	mgr.SetNowFunc(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	})
+
+	var fetchCount atomic.Int32
+	var respMode atomic.Int32 // 0=ok v1, 1=ok v2, 2=HTTP 500, 3=ok v3
+	mgr.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			fetchCount.Add(1)
+			switch respMode.Load() {
+			case 0:
+				return makeHTTPResp(http.StatusOK, "203.0.113.10\n", nil), nil
+			case 1:
+				return makeHTTPResp(http.StatusOK, "203.0.113.20\n", nil), nil
+			case 2:
+				return makeHTTPResp(http.StatusInternalServerError, "upstream fail", nil), nil
+			default:
+				return makeHTTPResp(http.StatusOK, "203.0.113.30\n", nil), nil
+			}
+		}),
+	})
+
+	// 1. Auto-refresh disabled by default -> advancing 24h triggers 0 fetches.
+	if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		ManualAddresses: &[]string{"198.51.100.1"},
+		SourceURL:       "https://sched.example.com/ips.txt",
+		AutoRefresh:     false,
+		IntervalHours:   6,
+	}, nil, false); err != nil {
+		t.Fatalf("seed disabled pool: %v", err)
+	}
+	advance(24 * time.Hour)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || ran || fetchCount.Load() != 0 {
+		t.Fatalf("disabled auto_refresh must not trigger: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+
+	// 2. Enable auto_refresh with 6h interval and nil LastSuccessAt -> immediately due!
+	if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		ManualAddresses: &[]string{"198.51.100.1"},
+		SourceURL:       "https://sched.example.com/ips.txt",
+		AutoRefresh:     true,
+		IntervalHours:   6,
+	}, nil, false); err != nil {
+		t.Fatalf("enable auto_refresh: %v", err)
+	}
+	respMode.Store(0)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || !ran || fetchCount.Load() != 1 {
+		t.Fatalf("initial due refresh failed: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+	p1, _ := st.GetCFPool(ctx)
+	if len(p1.RemoteAddresses) != 1 || p1.RemoteAddresses[0] != "203.0.113.10" || p1.LastSuccessAt == nil {
+		t.Fatalf("unexpected pool after initial auto refresh: %+v", p1)
+	}
+
+	// 3. Not due yet (+5h59m59s) -> must NOT fetch.
+	advance(6*time.Hour - time.Second)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || ran || fetchCount.Load() != 1 {
+		t.Fatalf("not-due refresh must skip: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+
+	// 4. Exactly due (+1s => 6h00m00s) -> triggers fetch #2!
+	advance(time.Second)
+	respMode.Store(1)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || !ran || fetchCount.Load() != 2 {
+		t.Fatalf("due refresh at +6h failed: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+	p2, _ := st.GetCFPool(ctx)
+	if len(p2.RemoteAddresses) != 1 || p2.RemoteAddresses[0] != "203.0.113.20" || p2.LastError != "" {
+		t.Fatalf("unexpected pool after 6h refresh: %+v", p2)
+	}
+	lastGoodTime := *p2.LastSuccessAt
+
+	// 5. Next due (+6h), upstream fails (HTTP 500) -> preserves previous remote address & last_success_at, sets last_error.
+	advance(6 * time.Hour)
+	respMode.Store(2)
+	if ran, err := mgr.RefreshIfDue(ctx); err == nil || !ran || fetchCount.Load() != 3 {
+		t.Fatalf("expected due failure attempt #3: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+	pFail, _ := st.GetCFPool(ctx)
+	if len(pFail.RemoteAddresses) != 1 || pFail.RemoteAddresses[0] != "203.0.113.20" ||
+		pFail.LastSuccessAt == nil || !pFail.LastSuccessAt.Equal(lastGoodTime) || pFail.LastError == "" {
+		t.Fatalf("failed scheduled refresh did not preserve last good state: %+v", pFail)
+	}
+
+	// 6. Failure retry backoff (15m): +5m and +14m59s must NOT retry!
+	advance(5 * time.Minute)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || ran || fetchCount.Load() != 3 {
+		t.Fatalf("expected backoff skip at +5m: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+	advance(10*time.Minute - time.Second)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || ran || fetchCount.Load() != 3 {
+		t.Fatalf("expected backoff skip at +14m59s: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+
+	// 7. Backoff elapsed (+1s => +15m): retries and succeeds (fetch #4), clears last_error and advances last_success_at!
+	advance(time.Second)
+	respMode.Store(3)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || !ran || fetchCount.Load() != 4 {
+		t.Fatalf("expected retry success after 15m backoff: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+	pRec, _ := st.GetCFPool(ctx)
+	if len(pRec.RemoteAddresses) != 1 || pRec.RemoteAddresses[0] != "203.0.113.30" || pRec.LastError != "" ||
+		pRec.LastSuccessAt == nil || !pRec.LastSuccessAt.After(lastGoodTime) {
+		t.Fatalf("unexpected pool after backoff recovery: %+v", pRec)
+	}
+
+	// 8. Not due after recovery (+5h59m) -> skips.
+	advance(5*time.Hour + 59*time.Minute)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || ran || fetchCount.Load() != 4 {
+		t.Fatalf("expected skip before next 6h window: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+
+	// 9. Disable auto_refresh while overdue (+12h) -> must NOT trigger.
+	if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		ManualAddresses: &[]string{"198.51.100.1"},
+		SourceURL:       "https://sched.example.com/ips.txt",
+		AutoRefresh:     false,
+		IntervalHours:   6,
+	}, nil, false); err != nil {
+		t.Fatalf("disable auto_refresh: %v", err)
+	}
+	advance(12 * time.Hour)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || ran || fetchCount.Load() != 4 {
+		t.Fatalf("disabled overdue pool must not refresh: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+
+	// 10. Re-enable auto_refresh -> already overdue (>6h), triggers immediately (fetch #5)!
+	if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		ManualAddresses: &[]string{"198.51.100.1"},
+		SourceURL:       "https://sched.example.com/ips.txt",
+		AutoRefresh:     true,
+		IntervalHours:   6,
+	}, nil, false); err != nil {
+		t.Fatalf("re-enable auto_refresh: %v", err)
+	}
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || !ran || fetchCount.Load() != 5 {
+		t.Fatalf("re-enabled overdue pool should refresh immediately: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+
+	// 11. Fail once, then switch source URL during backoff -> backoff & last_success_at clear, next tick fetches new URL immediately!
+	setNow(curNow.Add(6 * time.Hour))
+	respMode.Store(2)
+	if ran, err := mgr.RefreshIfDue(ctx); err == nil || !ran || fetchCount.Load() != 6 {
+		t.Fatalf("expected failure fetch #6: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
+	if _, err := mgr.UpdateCFPool(ctx, nodecatalog.UpdateCFPoolRequest{
+		ManualAddresses: &[]string{"198.51.100.1"},
+		SourceURL:       "https://sched-v2.example.com/ips.txt",
+		AutoRefresh:     true,
+		IntervalHours:   6,
+	}, nil, false); err != nil {
+		t.Fatalf("switch source during backoff: %v", err)
+	}
+	advance(time.Minute) // still < 15m old backoff, but source changed!
+	respMode.Store(3)
+	if ran, err := mgr.RefreshIfDue(ctx); err != nil || !ran || fetchCount.Load() != 7 {
+		t.Fatalf("new source after switch must not inherit old backoff: ran=%v err=%v fetches=%d", ran, err, fetchCount.Load())
+	}
 }

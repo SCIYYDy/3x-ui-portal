@@ -34,16 +34,18 @@ type NodeView struct {
 
 // PoolView matches the GET /api/admin/node-catalog pool contract (plus non-breaking breakdown fields).
 type PoolView struct {
-	Addresses       []string `json:"addresses"`
-	SourceURL       string   `json:"source_url"`
-	AutoRefresh     bool     `json:"auto_refresh"`
-	IntervalHours   int      `json:"interval_hours"`
-	LastSuccessAt   string   `json:"last_success_at,omitempty"`
-	LastError       string   `json:"last_error,omitempty"`
-	RefCount        int      `json:"ref_count"`
-	ManualAddresses []string `json:"manual_addresses"`
-	SourceAddresses []string `json:"source_addresses"`
-	PlanRefCount    int      `json:"plan_ref_count"`
+	Addresses         []string `json:"addresses"`
+	SourceURL         string   `json:"source_url"`
+	AutoRefresh       bool     `json:"auto_refresh"`
+	IntervalHours     int      `json:"interval_hours"`
+	LastSuccessAt     string   `json:"last_success_at,omitempty"`
+	LastError         string   `json:"last_error,omitempty"`
+	RefCount          int      `json:"ref_count"`
+	ManualAddresses   []string `json:"manual_addresses"`
+	SourceAddresses   []string `json:"source_addresses"`
+	PlanRefCount      int      `json:"plan_ref_count"`
+	ProjectionPending bool     `json:"projection_pending,omitempty"`
+	ProjectionError   string   `json:"projection_error,omitempty"`
 }
 
 // CatalogSnapshot is the full GET /api/admin/node-catalog response payload.

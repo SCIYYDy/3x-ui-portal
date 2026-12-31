@@ -32,6 +32,7 @@ var (
 	ErrTooManyRedirects       = errors.New("远端来源重定向次数过多，已保留上次可用版本")
 	ErrRateLimited            = errors.New("刷新过于频繁，请稍后再试")
 	ErrPoolReferenced         = errors.New("当前 CF 地址池正被节点配置引用，无法清空")
+	ErrCFPoolSourceChanged    = errors.New("远端来源在刷新期间已变更，已忽略旧来源结果")
 )
 
 func isBlockedIP(ip net.IP) bool {
