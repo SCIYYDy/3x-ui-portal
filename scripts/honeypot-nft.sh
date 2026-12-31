@@ -5,8 +5,9 @@
 # Security Architecture:
 #   - All packet filtering, port-scan trapping, and dynamic IP banning run in
 #     the host Linux kernel via an isolated nftables table (`inet xui_honeypot`).
-#   - 3x-ui-portal stays non-root (UID 10001) with ZERO firewall privileges and
-#     only reads the atomically exported JSON snapshot (`honeypot-status.json`).
+#   - 3x-ui-portal runs as non-root (UID 10001), requires no extra privileges
+#     for the honeypot, performs zero firewall write operations, and only reads
+#     the atomically exported JSON snapshot (`honeypot-status.json`).
 #   - Pre-flight port safety checks prevent SSH/3x-ui self-lockout.
 #
 # Subcommands:

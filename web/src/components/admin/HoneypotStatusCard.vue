@@ -21,10 +21,10 @@
             <span>隔离表 <code class="mono">{{ status.nft_table }}</code></span>
             <span v-if="status.host_hostname"> · 宿主机 <code class="mono">{{ status.host_hostname }}</code></span>
             <span v-if="status.generated_at"> · 最近快照：{{ formatTimeShort(status.generated_at) }}</span>
-            <span> · 门户零防火墙权限（仅只读展示）</span>
+            <span> · 仅只读展示（不操作宿主机防火墙）</span>
           </template>
           <template v-else>
-            端口扫描拦截与封禁由宿主机 Linux 内核 <code class="mono">nftables</code> 执行，本门户保持非 root（UID 10001）零防火墙写权限，仅读取只读快照 JSON
+            端口扫描拦截与封禁由宿主机 Linux 内核 <code class="mono">nftables</code> 执行，本门户以非 root（UID 10001）运行、不对防火墙执行任何写操作，蜜罐卡片无需额外权限，仅读取只读快照 JSON
           </template>
         </div>
       </div>
@@ -47,7 +47,7 @@
         <div class="honeypot-guide-head">
           <div class="honeypot-guide-title">宿主机端口扫描蜜罐尚未启用</div>
           <p class="honeypot-guide-desc">
-            为遵守最小权限原则，<code>3x-ui-portal</code> 不具备宿主机防火墙修改权限（无 <code>CAP_NET_ADMIN</code>）。
+            为遵守最小权限原则，蜜罐功能不向 <code>3x-ui-portal</code> 申请任何额外权限（门户以非 root UID 10001 运行，也不执行任何宿主机防火墙写入操作）。
             请在宿主机终端运行仓库内置交互式脚本
             <a :href="status.setup_guide.script_url" target="_blank" rel="noopener noreferrer" class="mono">
               {{ status.setup_guide.script_repo_path }}

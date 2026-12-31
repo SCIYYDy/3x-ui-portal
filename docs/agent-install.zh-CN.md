@@ -298,6 +298,7 @@ git clone https://github.com/SCIYYDy/3x-ui-portal.git .
   - 若 `3x-ui` 也在 Docker 中运行，建议将 `3x-ui-portal` 加入同一自定义桥接网络，直接填写 `http://<xui容器名>:<端口><子路径>`。
   - 若 `3x-ui` 运行在宿主机且监听 `127.0.0.1`，可在不改动 `3x-ui` 的前提下为 `3x-ui-portal` 配置 `network_mode: host` 并设 `PORTAL_LISTEN=127.0.0.1:8080`（同时移除 `ports:` 映射）。
   - 若 `3x-ui` 在宿主机监听 `0.0.0.0`，则可保留桥接模式并添加 `extra_hosts: ["host.docker.internal:host-gateway"]`。
+- **L3 Conntrack 能力提示**（仅当用户明确要求在 Docker 中开启 `network_mode: host` + L3 宿主机连接记账时）：因官方镜像默认以非 root `USER portal`（`10001`）启动，单配 `cap_add: [NET_ADMIN]` 仅写入 `CapBnd`（`CapEff=0`），且严禁对二进制使用 `setcap +ep`（会导致无 `NET_ADMIN` 的默认部署报 `EPERM`）；须同时配置 `user: "0:0"`、`cap_drop: [ALL]` 与 `cap_add: [NET_ADMIN, SETUID, SETGID]`，由入口脚本 `/usr/local/bin/docker-entrypoint.sh` 通过 `setpriv` 立即降权为 `portal`（`10001:10001`）并仅保留单项 `CAP_NET_ADMIN`（详见 `docs/deployment-guide.md` 4.1 节）。
 
 最小 `docker-compose.override.yml` 示例（默认桥接 + 仅本机回环暴露）：
 
@@ -386,7 +387,7 @@ systemctl status 3x-ui-portal --no-pager
 
 ---
 
-## 完整环境变量核对表（全部 24 项）
+## 完整环境变量核对表（全部 25 项）
 
 与 [`internal/config/config.go`](../internal/config/config.go) 源码 100% 一致：
 
@@ -396,6 +397,7 @@ systemctl status 3x-ui-portal --no-pager
 | `PORTAL_DATA_DIR` | `/data` *（Docker）* / `/var/lib/3x-ui-portal` *（systemd）* | 持久化基础目录（存放 SQLite 与安装包） |
 | `PORTAL_DB_PATH` | `<PORTAL_DATA_DIR>/portal.db` | 可选：自定义 SQLite 数据库文件路径 |
 | `PORTAL_DOWNLOADS_DIR` | `<PORTAL_DATA_DIR>/downloads` | 可选：自定义本地托管安装包目录 |
+| `PORTAL_RULESETS_DIR` | `<PORTAL_DATA_DIR>/rulesets` | 可选：自定义自托管 Clash 规则集缓存目录 |
 | `PORTAL_PUBLIC_BASE_URL` | `https://<PORTAL_DOMAIN>` | 对外域名，用于拼接 `/sub/:token` 与邀请链接 |
 | `PORTAL_JWT_SECRET` | `$(openssl rand -hex 32)` | 强随机 64 位十六进制会话签名密钥（留空自动生成并持久化） |
 | `PORTAL_SESSION_TTL_HOURS` | `6` | 登录会话有效期（小时，范围 `1`–`720`，默认 `6` 小时） |
@@ -406,7 +408,7 @@ systemctl status 3x-ui-portal --no-pager
 | `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | 网卡流量监控采样周期（秒，默认 `300`，最低 `30`） |
 | `PORTAL_ACCESS_LOG_PATH` | *（空）* | 可选：Nginx / Caddy 访问日志只读路径（留空关闭，用于反代层来源 IP 溯源） |
 | `PORTAL_CONNTRACK_MODE` | `auto` | Linux 内核 `nf_conntrack` 连接销毁记账模式（`auto` \| `off`） |
-| `PORTAL_HONEYPOT_STATUS_PATH` | `<PORTAL_DATA_DIR>/honeypot-status.json` | 可选：宿主机 `scripts/honeypot-nft.sh` 导出的蜜罐只读状态快照 JSON 路径 |
+| `PORTAL_HONEYPOT_STATUS_PATH` | `<PORTAL_DATA_DIR>/honeypot-status.json` | 可选：宿主机 `scripts/honeypot-nft.sh` 导出的蜜罐只读状态快照 JSON 路径（蜜罐无需额外权限，门户仅只读展示、不操作防火墙） |
 | `PORTAL_ADMIN_USER` | *（留空）* | 留空后通过 `/setup` 网页向导安全创建首个管理员 |
 | `PORTAL_ADMIN_PASS` | *（留空）* | 留空后通过 `/setup` 网页向导安全创建首个管理员 |
 | `PORTAL_XUI_BASE_URL` | `<XUI_PANEL_URL>` | 支持子路径地址，如 `http://3x-ui:2053/panel-path` |

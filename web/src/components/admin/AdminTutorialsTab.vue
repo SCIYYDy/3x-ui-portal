@@ -34,14 +34,31 @@
             <option value="">全部平台</option>
             <option value="windows">Windows</option>
             <option value="macos">macOS</option>
-            <option value="ios">iOS</option>
             <option value="android">Android</option>
+            <option value="ios">iOS</option>
             <option value="general">通用说明</option>
           </select>
         </div>
       </div>
 
-      <div class="table-wrap">
+      <div v-if="tutorials.length === 0" class="empty-guide">
+        <div class="empty-guide-title">尚未创建使用教程</div>
+        <div>
+          门户初始化后默认不预置硬编码客户端教程，请点击上方 <strong>+ 新建教程</strong> 按平台补充说明。推荐统一以
+          <a
+            href="https://github.com/KaringX/clashmi"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-link"
+          >Clash Mi</a>
+          为默认客户端，并在教程中注明：在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅（标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>）。
+        </div>
+        <div class="empty-guide-actions">
+          <button type="button" class="btn btn-primary btn-sm" @click="openCreate">+ 新建教程</button>
+        </div>
+      </div>
+
+      <div v-else class="table-wrap">
         <table class="table">
           <thead>
             <tr>
@@ -89,15 +106,15 @@
           <div class="grid-3">
             <div class="form-group">
               <label class="form-label">教程标题</label>
-              <input v-model="draft.title" class="input" required />
+              <input v-model="draft.title" class="input" required placeholder="例如：Windows / macOS 快速上手（Clash Mi）" />
             </div>
             <div class="form-group">
               <label class="form-label">平台分类</label>
               <select v-model="draft.platform" class="select">
                 <option value="windows">Windows</option>
                 <option value="macos">macOS</option>
-                <option value="ios">iOS</option>
                 <option value="android">Android</option>
+                <option value="ios">iOS</option>
                 <option value="general">通用说明</option>
               </select>
             </div>
@@ -115,7 +132,13 @@
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">Markdown 内容</label>
-              <textarea v-model="draft.content" class="textarea mono" style="min-height: 300px;" required />
+              <textarea
+                v-model="draft.content"
+                class="textarea mono"
+                style="min-height: 300px;"
+                required
+                placeholder="支持 Markdown 语法。推荐填写客户端下载与导入步骤，例如推荐使用 Clash Mi（https://github.com/KaringX/clashmi），并注明在订阅配置中开启 X-HWID 开关后刷新一次订阅。"
+              />
             </div>
             <div class="form-group">
               <label class="form-label">实时预览（XSS 安全渲染）</label>
@@ -138,13 +161,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Tutorial } from '../../types'
 import { platformLabel, renderSafeMarkdown } from '../../utils/format'
 
-const tutorials = ref<Tutorial[]>([])
+const cachedTutorials = peekApiCache<{ tutorials: Tutorial[] }>('/api/admin/tutorials')
+const tutorials = ref<Tutorial[]>(cachedTutorials?.tutorials || [])
+let unmounted = false
 const keyword = ref('')
 const platformFilter = ref('')
 const showModal = ref(false)
@@ -178,10 +203,15 @@ const draft = reactive({
   published: true,
 })
 
-async function load() {
+async function load(force = false) {
   try {
-    const res = await apiGet<{ tutorials: Tutorial[] }>('/api/admin/tutorials')
-    tutorials.value = res.tutorials || []
+    const res = await apiGetCached<{ tutorials: Tutorial[] }>('/api/admin/tutorials', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) tutorials.value = fresh.tutorials || []
+      },
+    })
+    if (!unmounted) tutorials.value = res.tutorials || []
   } catch (err: any) {
     showToast(err?.message || '读取教程失败', 'error')
   }
@@ -191,7 +221,7 @@ function openCreate() {
   editingId.value = null
   draft.title = ''
   draft.platform = 'windows'
-  draft.content = '## 步骤 1\n\n请填写使用说明...'
+  draft.content = ''
   draft.sort_order = 10
   draft.published = true
   showModal.value = true
@@ -237,5 +267,8 @@ async function onDelete(t: Tutorial) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

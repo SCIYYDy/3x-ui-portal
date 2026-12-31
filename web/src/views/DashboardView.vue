@@ -79,25 +79,61 @@
           <div>
             <h2 class="card-title">通用订阅地址</h2>
             <div class="form-hint">
-              一条链接自动适配 v2rayN、Clash Verge Rev、Shadowrocket、Hiddify、v2rayNG 等主流客户端，直接复制或扫码导入即可
+              一条链接自动适配
+              <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>、Clash Verge Rev、Mihomo、v2rayN、Shadowrocket、Hiddify 等主流客户端，直接复制或扫码导入即可
             </div>
           </div>
         </div>
 
-        <div class="sub-url-box">
+        <div v-if="!hasPlan" class="banner banner-warning sub-no-plan-banner" role="alert">
+          <span class="banner-icon banner-icon-warning" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+          </span>
+          <div class="sub-no-plan-body">
+            <div class="sub-no-plan-title">当前账号暂未分配套餐，暂无可用节点</div>
+            <div class="sub-no-plan-desc">
+              <template v-if="data.user.role === 'admin'">
+                直接导入客户端将拉取空节点列表。如需调试或使用节点，请前往
+                <router-link to="/admin/users" class="inline-link">成员管理</router-link>
+                为当前账号分配套餐，或使用已绑定套餐的成员账号订阅链接。
+              </template>
+              <template v-else>
+                直接导入客户端将拉取空节点列表，请联系管理员为您分配套餐后再复制订阅。
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-url-box" :class="{ 'is-disabled': !hasPlan }" :aria-disabled="!hasPlan ? 'true' : undefined">
           <span class="mono sub-url-text">{{ data.sub_url }}</span>
         </div>
 
         <div class="sub-actions-row">
           <div class="btn-group">
-            <button type="button" class="btn btn-primary" @click="copySub(data.sub_url, '订阅链接')">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : '复制通用订阅链接'"
+              @click="copySub(data.sub_url, '订阅链接')"
+            >
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
               </svg>
               复制订阅链接
             </button>
-            <button type="button" class="btn" @click="openQr('通用订阅二维码', data.sub_url)">
+            <button
+              type="button"
+              class="btn"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : '显示通用订阅二维码'"
+              @click="openQr('通用订阅二维码', data.sub_url)"
+            >
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="3" width="7" height="7" rx="1" />
                 <rect x="14" y="3" width="7" height="7" rx="1" />
@@ -116,14 +152,26 @@
           </button>
         </div>
 
-        <details class="sub-fallback-details">
+        <details class="sub-fallback-details" :class="{ 'is-disabled': !hasPlan }">
           <summary>客户端无法自动识别格式？展开手动复制</summary>
           <div class="sub-fallback-actions">
-            <button type="button" class="text-action-btn" @click="copySub(data.clash_sub_url, 'Clash 格式订阅链接')">
+            <button
+              type="button"
+              class="text-action-btn"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : undefined"
+              @click="copySub(data.clash_sub_url, 'Clash 格式订阅链接')"
+            >
               复制 Clash 格式
             </button>
             <span class="sub-fallback-sep">·</span>
-            <button type="button" class="text-action-btn" @click="copySub(data.v2ray_sub_url, 'V2Ray 格式订阅链接')">
+            <button
+              type="button"
+              class="text-action-btn"
+              :disabled="!hasPlan"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : undefined"
+              @click="copySub(data.v2ray_sub_url, 'V2Ray 格式订阅链接')"
+            >
               复制 V2Ray 格式
             </button>
           </div>
@@ -140,7 +188,7 @@
               <span v-if="nodesLastProbedAt"> · 最近检测：{{ formatTimeShort(nodesLastProbedAt) }}</span>
             </div>
           </div>
-          <button class="btn btn-sm" :disabled="nodesLoading" @click="fetchNodesStatus">
+          <button class="btn btn-sm" :disabled="nodesLoading" @click="fetchNodesStatus(true)">
             {{ nodesLoading ? '刷新中...' : '刷新状态' }}
           </button>
         </div>
@@ -190,10 +238,10 @@
                 {{ devicesData.devices.length }} / {{ devicesData.device_limit > 0 ? `${devicesData.device_limit} 台` : '不限' }}
               </span>
             </h3>
-            <div v-if="devicesData" class="form-hint">
+            <div v-if="devicesData" class="form-hint" style="line-height: 1.6;">
               当前策略：<strong>{{ hwidModeLabel(devicesData.hwid_enforce_mode) }}</strong>
               <template v-if="devicesData.hwid_enforce_mode === 'track'">（携带 X-HWID 的客户端自动计入设备上限，老客户端兼容放行）</template>
-              <template v-else-if="devicesData.hwid_enforce_mode === 'strict'">（仅允许支持 HWID 标识的推荐客户端拉取订阅）</template>
+              <template v-else-if="devicesData.hwid_enforce_mode === 'strict'">（仅允许携带 X-HWID 的客户端拉取订阅，推荐 Clash Mi 并开启 X-HWID 开关）</template>
               <template v-else>（当前未启用 HWID 拦截）</template>
               ·
               <template v-if="devicesData.self_unbind_weekly_limit > 0">
@@ -203,14 +251,19 @@
                 成员自助解绑已关闭（需联系管理员解绑）
               </template>
             </div>
+            <div class="form-hint" style="line-height: 1.6;">
+              说明：标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>，设备列表不会自动刷新；请使用支持 <code>X-HWID</code> 的客户端（推荐
+              <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>，并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅）。
+            </div>
           </div>
-          <button class="btn btn-sm" :disabled="devicesLoading" @click="fetchDevices">
+          <button class="btn btn-sm" :disabled="devicesLoading" @click="fetchDevices(true)">
             {{ devicesLoading ? '刷新中...' : '刷新设备' }}
           </button>
         </div>
 
-        <div v-if="!devicesData || devicesData.devices.length === 0" style="color: var(--text-muted); font-size: 13px;">
-          暂无已记录的 HWID 设备。使用支持 HWID 的客户端（如 Hiddify、Clash Verge Rev、Happ 等）更新一次订阅后将自动登记。
+        <div v-if="!devicesData || devicesData.devices.length === 0" style="color: var(--text-muted); font-size: 13px; line-height: 1.6;">
+          暂无已记录的 HWID 设备。请使用支持 <code>X-HWID</code> 的客户端（推荐
+          <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>，并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅；也支持 Hiddify、Happ 等）完成登记。
         </div>
         <div v-else class="table-wrap">
           <table class="table">
@@ -333,11 +386,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
 import QrModal from '../components/QrModal.vue'
-import { apiDelete, apiGet, apiPost } from '../api/client'
-import { showToast } from '../stores/auth'
+import { apiDelete, apiGetCached, apiPost, peekApiCache } from '../api/client'
+import { authState, showToast } from '../stores/auth'
 import type {
   DashboardData,
   MemberDevicesResponse,
@@ -356,19 +409,24 @@ import {
   statusLabel,
 } from '../utils/format'
 
-const loading = ref(true)
-const data = ref<DashboardData | null>(null)
+const cachedDashboard = peekApiCache<DashboardData>('/api/member/dashboard')
+const cachedDevices = peekApiCache<MemberDevicesResponse>('/api/member/devices')
+const cachedNodes = peekApiCache<MemberNodesStatusResponse>('/api/member/nodes/status')
+
+const loading = ref(!cachedDashboard)
+const data = ref<DashboardData | null>(cachedDashboard || null)
 const showResetModal = ref(false)
 const resetting = ref(false)
 
 const devicesLoading = ref(false)
-const devicesData = ref<MemberDevicesResponse | null>(null)
+const devicesData = ref<MemberDevicesResponse | null>(cachedDevices || null)
 const unbindTarget = ref<UserDevice | null>(null)
 const unbinding = ref(false)
 
 const nodesLoading = ref(false)
-const nodeStatuses = ref<MemberNodeStatus[]>([])
-const nodesLastProbedAt = ref<string | null>(null)
+const nodeStatuses = ref<MemberNodeStatus[]>(cachedNodes?.nodes || [])
+const nodesLastProbedAt = ref<string | null>(cachedNodes?.last_probed_at || null)
+let unmounted = false
 
 const qrModal = reactive({
   visible: false,
@@ -381,6 +439,11 @@ const pwForm = reactive({
   new_password: '',
 })
 const pwLoading = ref(false)
+
+const hasPlan = computed(() => {
+  if (!data.value) return false
+  return data.value.user.plan_id != null && data.value.plan !== null
+})
 
 const trafficPercent = computed(() => {
   if (!data.value || data.value.user.traffic_limit_bytes <= 0) return 0
@@ -400,10 +463,24 @@ function probeBadgeClass(st: string) {
   return 'badge-muted'
 }
 
-async function fetchDashboard() {
-  loading.value = true
+async function fetchDashboard(force = false) {
+  if (!data.value) {
+    loading.value = true
+  }
   try {
-    data.value = await apiGet<DashboardData>('/api/member/dashboard')
+    const res = await apiGetCached<DashboardData>('/api/member/dashboard', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) {
+          data.value = fresh
+          authState.user = fresh.user
+        }
+      },
+    })
+    if (!unmounted) {
+      data.value = res
+      authState.user = res.user
+    }
   } catch (err: any) {
     showToast(err?.message || '加载失败', 'error')
   } finally {
@@ -411,10 +488,18 @@ async function fetchDashboard() {
   }
 }
 
-async function fetchDevices() {
-  devicesLoading.value = true
+async function fetchDevices(force = false) {
+  if (force || !devicesData.value) {
+    devicesLoading.value = true
+  }
   try {
-    devicesData.value = await apiGet<MemberDevicesResponse>('/api/member/devices')
+    const res = await apiGetCached<MemberDevicesResponse>('/api/member/devices', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) devicesData.value = fresh
+      },
+    })
+    if (!unmounted) devicesData.value = res
   } catch (err: any) {
     showToast(err?.message || '读取设备列表失败', 'error')
   } finally {
@@ -422,10 +507,20 @@ async function fetchDevices() {
   }
 }
 
-async function fetchNodesStatus() {
-  nodesLoading.value = true
+async function fetchNodesStatus(force = false) {
+  if (force || nodeStatuses.value.length === 0) {
+    nodesLoading.value = true
+  }
   try {
-    const res = await apiGet<MemberNodesStatusResponse>('/api/member/nodes/status')
+    const res = await apiGetCached<MemberNodesStatusResponse>('/api/member/nodes/status', {
+      force,
+      onRevalidate: (fresh) => {
+        if (unmounted) return
+        nodeStatuses.value = fresh.nodes || []
+        nodesLastProbedAt.value = fresh.last_probed_at || null
+      },
+    })
+    if (unmounted) return
     nodeStatuses.value = res.nodes || []
     nodesLastProbedAt.value = res.last_probed_at || null
   } catch (err: any) {
@@ -436,6 +531,7 @@ async function fetchNodesStatus() {
 }
 
 async function copySub(url: string, label: string) {
+  if (!hasPlan.value) return
   if (await copyText(url)) {
     showToast(`已复制${label}`)
   } else {
@@ -444,6 +540,7 @@ async function copySub(url: string, label: string) {
 }
 
 function openQr(title: string, text: string) {
+  if (!hasPlan.value) return
   qrModal.title = title
   qrModal.text = text
   qrModal.visible = true
@@ -460,7 +557,7 @@ async function onConfirmUnbind() {
     await apiDelete(`/api/member/devices/${unbindTarget.value.id}`)
     unbindTarget.value = null
     showToast('设备已解绑，名额已释放')
-    await fetchDevices()
+    await fetchDevices(true)
   } catch (err: any) {
     showToast(err?.message || '解绑失败', 'error')
   } finally {
@@ -474,7 +571,7 @@ async function onConfirmResetSub() {
     await apiPost('/api/member/reset-sub')
     showResetModal.value = false
     showToast('订阅链接、节点凭证已重置，旧设备记录已清空')
-    await Promise.all([fetchDashboard(), fetchDevices()])
+    await Promise.all([fetchDashboard(true), fetchDevices(true)])
   } catch (err: any) {
     showToast(err?.message || '重置失败', 'error')
   } finally {
@@ -498,5 +595,8 @@ async function onChangePassword() {
 
 onMounted(() => {
   Promise.all([fetchDashboard(), fetchDevices(), fetchNodesStatus()])
+})
+onBeforeUnmount(() => {
+  unmounted = true
 })
 </script>

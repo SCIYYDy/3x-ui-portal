@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"html"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +25,7 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/config"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
 	"github.com/SCIYYDy/3x-ui-portal/internal/probe"
+	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/syncer"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
@@ -32,18 +37,33 @@ type ctxKey string
 const ctxKeyUser ctxKey = "auth_user"
 
 type Server struct {
-	cfg          config.Config
-	store        *store.Store
-	auth         *auth.Manager
-	syncer       *syncer.Syncer
-	prober       *probe.Prober
-	traffic      *traffic.Collector
-	logger       *slog.Logger
-	loginLimiter *auth.RateLimiter
-	regLimiter   *auth.RateLimiter
+	cfg            config.Config
+	store          *store.Store
+	auth           *auth.Manager
+	syncer         *syncer.Syncer
+	prober         *probe.Prober
+	traffic        *traffic.Collector
+	rulesets       *rulesets.Manager
+	logger         *slog.Logger
+	loginLimiter   *auth.RateLimiter
+	regLimiter     *auth.RateLimiter
 	router         chi.Router
+	spaFS          fs.FS
 	nowFunc        func() time.Time
 	maxUploadBytes int64
+}
+
+func resolveRulesetsDir(cfg config.Config) string {
+	if strings.TrimSpace(cfg.RulesetsDir) != "" {
+		return cfg.RulesetsDir
+	}
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		return filepath.Join(cfg.DataDir, "rulesets")
+	}
+	if strings.TrimSpace(cfg.DBPath) != "" && cfg.DBPath != ":memory:" {
+		return filepath.Join(filepath.Dir(cfg.DBPath), "rulesets")
+	}
+	return ""
 }
 
 func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.Syncer, pr *probe.Prober, logger *slog.Logger) *Server {
@@ -54,18 +74,23 @@ func New(cfg config.Config, st *store.Store, authMgr *auth.Manager, sy *syncer.S
 		pr = probe.New(st, cfg.ProbeInterval, logger)
 	}
 	tc := traffic.New(st, cfg, logger)
+	rs := rulesets.New(st, resolveRulesetsDir(cfg), logger)
 	s := &Server{
-		cfg:          cfg,
-		store:        st,
-		auth:         authMgr,
-		syncer:       sy,
-		prober:       pr,
-		traffic:      tc,
-		logger:       logger,
+		cfg:            cfg,
+		store:          st,
+		auth:           authMgr,
+		syncer:         sy,
+		prober:         pr,
+		traffic:        tc,
+		rulesets:       rs,
+		logger:         logger,
 		loginLimiter:   auth.NewRateLimiter(20, time.Minute),
 		regLimiter:     auth.NewRateLimiter(15, time.Minute),
 		nowFunc:        func() time.Time { return time.Now().UTC() },
 		maxUploadBytes: 512 << 20,
+	}
+	if distFS, err := webui.DistFS(); err == nil {
+		s.spaFS = distFS
 	}
 	s.setupRoutes()
 	return s
@@ -77,6 +102,9 @@ func (s *Server) SetNowFunc(fn func() time.Time) {
 		s.nowFunc = fn
 		if s.traffic != nil {
 			s.traffic.SetNowFunc(fn)
+		}
+		if s.rulesets != nil {
+			s.rulesets.SetNowFunc(fn)
 		}
 	}
 }
@@ -93,6 +121,18 @@ func (s *Server) TrafficCollector() *traffic.Collector {
 	return s.traffic
 }
 
+// SetRulesetsManager replaces the server's ruleset manager (e.g. shared with background Run loop).
+func (s *Server) SetRulesetsManager(rm *rulesets.Manager) {
+	if rm != nil {
+		s.rulesets = rm
+	}
+}
+
+// Rulesets returns the active self-hosted ruleset manager attached to this server.
+func (s *Server) Rulesets() *rulesets.Manager {
+	return s.rulesets
+}
+
 // SetRateLimits allows tests to customize rate limit thresholds.
 func (s *Server) SetRateLimits(loginLimit, regLimit int, window time.Duration) {
 	s.loginLimiter = auth.NewRateLimiter(loginLimit, window)
@@ -104,6 +144,11 @@ func (s *Server) SetMaxUploadBytes(n int64) {
 	if n > 0 {
 		s.maxUploadBytes = n
 	}
+}
+
+// SetSPAFS overrides the embedded SPA static filesystem (primarily for tests).
+func (s *Server) SetSPAFS(fsys fs.FS) {
+	s.spaFS = fsys
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -121,8 +166,11 @@ func (s *Server) setupRoutes() {
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	r.Get("/favicon.ico", s.handleFavicon)
 	r.Get("/sub/{token}", s.handleSubscription)
+	r.Get("/clash-rules/{file}", s.handlePublicClashRuleset)
 	r.Get("/api/public/site", s.handlePublicSite)
+	r.Get("/api/public/site-logo", s.handlePublicSiteLogo)
 
 	// Setup & Auth
 	r.Get("/api/setup/status", s.handleSetupStatus)
@@ -153,6 +201,13 @@ func (s *Server) setupRoutes() {
 			adm.Get("/overview", s.handleAdminOverview)
 			adm.Get("/settings", s.handleAdminGetSettings)
 			adm.Put("/settings", s.handleAdminUpdateSettings)
+			adm.Post("/site-logo", s.handleAdminUploadSiteLogo)
+			adm.Delete("/site-logo", s.handleAdminDeleteSiteLogo)
+			adm.Get("/rulesets", s.handleAdminListRulesets)
+			adm.Post("/rulesets/sync", s.handleAdminSyncRulesets)
+			adm.Post("/rulesets/{name}/upload", s.handleAdminUploadRuleset)
+			adm.Post("/rulesets/{name}/restore", s.handleAdminRestoreRuleset)
+			adm.Delete("/rulesets/{name}", s.handleAdminDeleteRuleset)
 			adm.Post("/xui/test", s.handleAdminTestXUI)
 			adm.Get("/xui/inbounds", s.handleAdminListXUIInbounds)
 			adm.Post("/xui/inbounds", s.handleAdminCreateXUIInbound)
@@ -206,46 +261,118 @@ func (s *Server) setupRoutes() {
 	s.router = r
 }
 
-func (s *Server) handleSPA() http.HandlerFunc {
-	distFS, err := webui.DistFS()
-	if err != nil {
-		return func(w http.ResponseWriter, r *http.Request) {
-			http.NotFound(w, r)
+const defaultPortalTitle = "Portal"
+
+const defaultSPAFallbackHTML = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><link id="portal-favicon" rel="icon" href="/favicon.ico" /><title>Portal</title></head><body><h1>Portal</h1><p>Frontend assets have not been built yet. Run <code>cd web && npm ci && npm run build</code>.</p></body></html>`
+
+var (
+	spaTitleTagRe   = regexp.MustCompile(`(?is)<title\b[^>]*>.*?</title>`)
+	spaFaviconTagRe = regexp.MustCompile(`(?is)<link\b[^>]*\bid\s*=\s*["']portal-favicon["'][^>]*>`)
+	spaHeadCloseRe  = regexp.MustCompile(`(?is)</head>`)
+)
+
+func replaceFirstMatch(input string, re *regexp.Regexp, replacement string) (string, bool) {
+	loc := re.FindStringIndex(input)
+	if loc == nil {
+		return input, false
+	}
+	return input[:loc[0]] + replacement + input[loc[1]:], true
+}
+
+func (s *Server) resolveSPASiteMeta(ctx context.Context) (title string, logoURL string, logoType string) {
+	title = defaultPortalTitle
+	if s.store == nil {
+		return title, "", ""
+	}
+	if settings, err := s.store.GetSiteSettings(ctx); err == nil {
+		if trimmed := strings.TrimSpace(settings.SiteName); trimmed != "" {
+			title = trimmed
 		}
 	}
-	fileServer := http.FileServer(http.FS(distFS))
+	if meta, _, ok := s.statActiveSiteLogo(ctx); ok && strings.TrimSpace(meta.Version) != "" {
+		logoURL = "/api/public/site-logo?v=" + url.QueryEscape(meta.Version)
+		logoType = meta.ContentType
+	}
+	return title, logoURL, logoType
+}
 
+func injectSPAMetadata(rawHTML, title, logoURL, logoType string) string {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		cleanTitle = defaultPortalTitle
+	}
+	titleTag := "<title>" + html.EscapeString(cleanTitle) + "</title>"
+
+	out, replacedTitle := replaceFirstMatch(rawHTML, spaTitleTagRe, titleTag)
+	if !replacedTitle {
+		out, _ = replaceFirstMatch(out, spaHeadCloseRe, titleTag+"\n</head>")
+	}
+
+	faviconTag := `<link id="portal-favicon" rel="icon" href="/favicon.ico" />`
+	if strings.TrimSpace(logoURL) != "" {
+		if strings.TrimSpace(logoType) != "" {
+			faviconTag = fmt.Sprintf(`<link id="portal-favicon" rel="icon" type="%s" href="%s" />`,
+				html.EscapeString(logoType), html.EscapeString(logoURL))
+		} else {
+			faviconTag = fmt.Sprintf(`<link id="portal-favicon" rel="icon" href="%s" />`,
+				html.EscapeString(logoURL))
+		}
+	}
+
+	var replacedFavicon bool
+	out, replacedFavicon = replaceFirstMatch(out, spaFaviconTagRe, faviconTag)
+	if !replacedFavicon {
+		out, _ = replaceFirstMatch(out, spaHeadCloseRe, faviconTag+"\n</head>")
+	}
+	return out
+}
+
+func (s *Server) handleSPA() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/sub/") {
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" ||
+			strings.HasPrefix(r.URL.Path, "/sub/") || r.URL.Path == "/sub" ||
+			strings.HasPrefix(r.URL.Path, "/clash-rules/") || r.URL.Path == "/clash-rules" {
 			writeError(w, http.StatusNotFound, "接口不存在")
 			return
 		}
 
+		distFS := s.spaFS
 		cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if cleanPath == "" || cleanPath == "." {
-			cleanPath = "index.html"
-		}
+		isAssetPath := cleanPath == "assets" || strings.HasPrefix(cleanPath, "assets/")
 
-		if f, err := distFS.Open(cleanPath); err == nil {
-			info, statErr := f.Stat()
-			_ = f.Close()
-			if statErr == nil && !info.IsDir() {
-				fileServer.ServeHTTP(w, r)
-				return
+		if distFS != nil && cleanPath != "" && cleanPath != "." && cleanPath != "index.html" {
+			if f, err := distFS.Open(cleanPath); err == nil {
+				info, statErr := f.Stat()
+				_ = f.Close()
+				if statErr == nil && !info.IsDir() {
+					http.FileServer(http.FS(distFS)).ServeHTTP(w, r)
+					return
+				}
 			}
 		}
 
-		// SPA history fallback -> index.html
-		indexBytes, err := fs.ReadFile(distFS, "index.html")
-		if err != nil {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><title>3x-ui-portal</title></head><body><h1>3x-ui-portal</h1><p>Frontend assets have not been built yet. Run <code>cd web && npm ci && npm run build</code>.</p></body></html>`))
+		if isAssetPath {
+			http.NotFound(w, r)
 			return
 		}
+
+		// SPA entry & history fallback -> inject dynamic <title> and #portal-favicon into index.html
+		templateHTML := defaultSPAFallbackHTML
+		if distFS != nil {
+			if indexBytes, err := fs.ReadFile(distFS, "index.html"); err == nil && len(indexBytes) > 0 {
+				templateHTML = string(indexBytes)
+			}
+		}
+
+		title, logoURL, logoType := s.resolveSPASiteMeta(r.Context())
+		rendered := injectSPAMetadata(templateHTML, title, logoURL, logoType)
+
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(indexBytes)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte(rendered))
+		}
 	}
 }
 

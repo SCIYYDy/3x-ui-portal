@@ -508,7 +508,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { apiGet, apiPost } from '../../api/client'
+import { apiGet, apiGetCached, apiPost, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type {
   TrafficManualSampleResponse,
@@ -534,9 +534,11 @@ const modalTabs = [
 ]
 
 const range = ref<TrafficRangeKey>('24h')
-const loading = ref(true)
+const initialCachedSummary = peekApiCache<TrafficSummaryResponse>('/api/admin/traffic/summary?range=24h')
+const loading = ref(!initialCachedSummary)
 const sampling = ref(false)
-const summary = ref<TrafficSummaryResponse | null>(null)
+const summary = ref<TrafficSummaryResponse | null>(initialCachedSummary || null)
+let unmounted = false
 const hoveredSlice = ref<string | null>(null)
 const hoveredBarIndex = ref<number | null>(null)
 
@@ -902,7 +904,7 @@ function categoryLabel(cat: string): string {
   }
 }
 
-async function loadSummary() {
+async function loadSummary(force = false) {
   if (summaryAbortCtrl) {
     summaryAbortCtrl.abort()
   }
@@ -910,13 +912,30 @@ async function loadSummary() {
   summaryAbortCtrl = ctrl
   const seq = ++summaryReqSeq
   const reqRange = range.value
+  const url = `/api/admin/traffic/summary?range=${reqRange}`
 
-  loading.value = true
+  if (!force) {
+    const cached = peekApiCache<TrafficSummaryResponse>(url)
+    if (cached) {
+      summary.value = cached
+      loading.value = false
+    } else if (!summary.value) {
+      loading.value = true
+    }
+  } else {
+    loading.value = true
+  }
+
   try {
-    const res = await apiGet<TrafficSummaryResponse>(`/api/admin/traffic/summary?range=${reqRange}`, {
+    const res = await apiGetCached<TrafficSummaryResponse>(url, {
+      force,
       signal: ctrl.signal,
+      onRevalidate: (fresh) => {
+        if (unmounted || seq !== summaryReqSeq) return
+        summary.value = fresh
+      },
     })
-    if (seq !== summaryReqSeq) return
+    if (unmounted || seq !== summaryReqSeq) return
     summary.value = res
     hoveredBarIndex.value = null
   } catch (err: any) {
@@ -945,7 +964,7 @@ async function onSampleNow() {
     } else {
       showToast('流量采样完成')
     }
-    await loadSummary()
+    await loadSummary(true)
     if (modalOpen.value) {
       await loadTopData()
     }
@@ -1035,6 +1054,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
   if (resizeObserver) {
     resizeObserver.disconnect()
     resizeObserver = null

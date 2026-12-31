@@ -21,7 +21,9 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
+	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
@@ -117,10 +119,12 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, r *http.Request) 
 	// Do not return raw secrets back to the browser
 	cfg.XUI.APIToken = ""
 	cfg.XUI.Password = ""
+	cfg.SiteLogoURL = s.currentSiteLogoURL(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":           cfg,
 		"api_token_set":      hasToken,
 		"xui_password_set":   hasPass,
+		"valid_rule_targets": sub.ValidClashRuleTargetsFromSettings(cfg),
 	})
 }
 
@@ -145,6 +149,51 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	req.PublicBaseURL = strings.TrimRight(strings.TrimSpace(req.PublicBaseURL), "/")
 	req.XUI.BaseURL = strings.TrimRight(strings.TrimSpace(req.XUI.BaseURL), "/")
 
+	if autoURL := strings.TrimSpace(req.ClashAutoURL); autoURL != "" {
+		if err := validateExternalDownloadURL(autoURL); err != nil {
+			writeError(w, http.StatusBadRequest, "auto 测速 URL 格式无效，仅支持 http 或 https 协议")
+			return
+		}
+	}
+
+	// Validate hosted rulesets (names, uniqueness, behavior, dynamic targets, source & URL syntax)
+	if rsErrs := sub.ValidateClashRulesets(req); len(rsErrs) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":       rsErrs[0].Message,
+			"rule_errors": rsErrs,
+		})
+		return
+	}
+	for _, rs := range req.ClashRulesets {
+		if u := strings.TrimSpace(rs.UpstreamURL); u != "" {
+			if err := rulesets.ValidateUpstreamURLSyntax(u); err != nil {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("规则集 %s 上游地址无效: %v", rs.Name, err))
+				return
+			}
+		}
+	}
+
+	// Strictly validate Mihomo custom rules against candidate settings, dedup exact duplicates, reject conflicts
+	valRes := sub.ValidateAndNormalizeCustomRules(req)
+	if len(valRes.Errors) > 0 {
+		msg := valRes.Errors[0].Message
+		if len(valRes.Errors) > 1 {
+			msg = fmt.Sprintf("Clash 分流规则存在 %d 处错误：%s", len(valRes.Errors), valRes.Errors[0].Message)
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":       msg,
+			"rule_errors": valRes.Errors,
+		})
+		return
+	}
+	req.ClashRulesTemplate = valRes.NormalizedTemplate
+
+	// Dry-run Clash YAML generation & structural verification before persisting
+	if err := sub.DryRunClashSettings(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	if err := s.store.SaveSiteSettings(r.Context(), req); err != nil {
 		writeError(w, http.StatusInternalServerError, "保存配置失败")
 		return
@@ -153,14 +202,20 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		saved = req
 	}
+	if s.rulesets != nil {
+		s.rulesets.PruneOrphanCaches(saved.ClashRulesets)
+	}
 	hasToken := saved.XUI.APIToken != ""
 	hasPass := saved.XUI.Password != ""
 	saved.XUI.APIToken = ""
 	saved.XUI.Password = ""
+	saved.SiteLogoURL = s.currentSiteLogoURL(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":         saved,
-		"api_token_set":    hasToken,
-		"xui_password_set": hasPass,
+		"settings":            saved,
+		"api_token_set":       hasToken,
+		"xui_password_set":    hasPass,
+		"valid_rule_targets":  sub.ValidClashRuleTargetsFromSettings(saved),
+		"rules_dedup_removed": valRes.DedupRemoved,
 	})
 }
 
@@ -241,38 +296,39 @@ func summarizeInbound(in xui.Inbound, defaultHost, panelURL string) map[string]a
 		realityShortIDs = []string{}
 	}
 	return map[string]any{
-		"id":                   in.ID,
-		"remark":               in.Remark,
-		"protocol":             in.Protocol,
-		"listen":               in.Listen,
-		"port":                 in.Port,
-		"enable":               in.Enable,
-		"up":                   in.Up,
-		"down":                 in.Down,
-		"total":                in.Total,
-		"expiry_time":          in.ExpiryTime,
-		"tag":                  in.Tag,
-		"network":              parsed.Network,
-		"security":             parsed.Security,
-		"sni":                  parsed.SNI,
-		"cert_file":            parsed.CertFile,
-		"key_file":             parsed.KeyFile,
-		"ws_path":              parsed.WSPath,
-		"ws_host":              parsed.WSHost,
-		"grpc_service_name":    parsed.GRPCServiceName,
-		"xhttp_path":           parsed.XHTTPPath,
-		"xhttp_host":           parsed.XHTTPHost,
-		"xhttp_mode":           parsed.XHTTPMode,
-		"reality_dest":         parsed.RealityDest,
-		"reality_server_names": realityServerNames,
-		"reality_private_key":  parsed.RealityPrivateKey,
-		"reality_short_ids":    realityShortIDs,
-		"ss_method":            parsed.SSMethod,
-		"ss_password":          parsed.SSServerPW,
-		"raw_settings":         in.Settings,
-		"raw_stream_settings":  in.StreamSettings,
-		"raw_sniffing":         in.Sniffing,
-		"client_count":         clientCount,
+		"id":                     in.ID,
+		"remark":                 in.Remark,
+		"protocol":               in.Protocol,
+		"listen":                 in.Listen,
+		"port":                   in.Port,
+		"enable":                 in.Enable,
+		"up":                     in.Up,
+		"down":                   in.Down,
+		"total":                  in.Total,
+		"expiry_time":            in.ExpiryTime,
+		"tag":                    in.Tag,
+		"network":                parsed.Network,
+		"security":               parsed.Security,
+		"sni":                    parsed.SNI,
+		"cert_file":              parsed.CertFile,
+		"key_file":               parsed.KeyFile,
+		"ws_path":                parsed.WSPath,
+		"ws_host":                parsed.WSHost,
+		"grpc_service_name":      parsed.GRPCServiceName,
+		"xhttp_path":             parsed.XHTTPPath,
+		"xhttp_host":             parsed.XHTTPHost,
+		"xhttp_mode":             parsed.XHTTPMode,
+		"reality_dest":           parsed.RealityDest,
+		"reality_server_names":   realityServerNames,
+		"reality_private_key":    parsed.RealityPrivateKey,
+		"reality_short_ids":      realityShortIDs,
+		"reality_min_client_ver": parsed.RealityMinClientVer,
+		"ss_method":              parsed.SSMethod,
+		"ss_password":            parsed.SSServerPW,
+		"raw_settings":           in.Settings,
+		"raw_stream_settings":    in.StreamSettings,
+		"raw_sniffing":           in.Sniffing,
+		"client_count":           clientCount,
 	}
 }
 
@@ -285,33 +341,34 @@ func summarizeInbounds(list []xui.Inbound, defaultHost, panelURL string) []map[s
 }
 
 type adminInboundRequest struct {
-	Remark             string   `json:"remark"`
-	Enable             *bool    `json:"enable"`
-	Listen             string   `json:"listen"`
-	Port               int      `json:"port"`
-	Protocol           string   `json:"protocol"`
-	Total              int64    `json:"total"`
-	ExpiryTime         int64    `json:"expiry_time"`
-	Network            string   `json:"network"`
-	Security           string   `json:"security"`
-	WSPath             string   `json:"ws_path"`
-	WSHost             string   `json:"ws_host"`
-	GRPCServiceName    string   `json:"grpc_service_name"`
-	XHTTPPath          string   `json:"xhttp_path"`
-	XHTTPHost          string   `json:"xhttp_host"`
-	XHTTPMode          string   `json:"xhttp_mode"`
-	SNI                string   `json:"sni"`
-	CertFile           string   `json:"cert_file"`
-	KeyFile            string   `json:"key_file"`
-	RealityDest        string   `json:"reality_dest"`
-	RealityServerNames []string `json:"reality_server_names"`
-	RealityPrivateKey  string   `json:"reality_private_key"`
-	RealityShortIDs    []string `json:"reality_short_ids"`
-	SSMethod           string   `json:"ss_method"`
-	SSPassword         string   `json:"ss_password"`
-	RawSettings        string   `json:"raw_settings"`
-	RawStreamSettings  string   `json:"raw_stream_settings"`
-	RawSniffing        string   `json:"raw_sniffing"`
+	Remark              string   `json:"remark"`
+	Enable              *bool    `json:"enable"`
+	Listen              string   `json:"listen"`
+	Port                int      `json:"port"`
+	Protocol            string   `json:"protocol"`
+	Total               int64    `json:"total"`
+	ExpiryTime          int64    `json:"expiry_time"`
+	Network             string   `json:"network"`
+	Security            string   `json:"security"`
+	WSPath              string   `json:"ws_path"`
+	WSHost              string   `json:"ws_host"`
+	GRPCServiceName     string   `json:"grpc_service_name"`
+	XHTTPPath           string   `json:"xhttp_path"`
+	XHTTPHost           string   `json:"xhttp_host"`
+	XHTTPMode           string   `json:"xhttp_mode"`
+	SNI                 string   `json:"sni"`
+	CertFile            string   `json:"cert_file"`
+	KeyFile             string   `json:"key_file"`
+	RealityDest         string   `json:"reality_dest"`
+	RealityServerNames  []string `json:"reality_server_names"`
+	RealityPrivateKey   string   `json:"reality_private_key"`
+	RealityShortIDs     []string `json:"reality_short_ids"`
+	RealityMinClientVer string   `json:"reality_min_client_ver"`
+	SSMethod            string   `json:"ss_method"`
+	SSPassword          string   `json:"ss_password"`
+	RawSettings         string   `json:"raw_settings"`
+	RawStreamSettings   string   `json:"raw_stream_settings"`
+	RawSniffing         string   `json:"raw_sniffing"`
 }
 
 func validateJSONObject(raw, fieldLabel string) (string, error) {
@@ -336,7 +393,7 @@ func cleanStringList(items []string) []string {
 	return out
 }
 
-func buildInboundMutation(req adminInboundRequest, defaultEnable bool) (xui.InboundMutation, error) {
+func buildInboundMutation(req adminInboundRequest, defaultEnable bool, defaultRealityMinClientVer bool) (xui.InboundMutation, error) {
 	if req.Port < 1 || req.Port > 65535 {
 		return xui.InboundMutation{}, errors.New("端口必须在 1-65535 之间")
 	}
@@ -475,7 +532,7 @@ func buildInboundMutation(req adminInboundRequest, defaultEnable bool) (xui.Inbo
 				serverNames = []string{strings.TrimSpace(req.SNI)}
 			}
 			shortIDs := cleanStringList(req.RealityShortIDs)
-			streamObj["realitySettings"] = map[string]any{
+			realitySettings := map[string]any{
 				"show":        false,
 				"xver":        0,
 				"dest":        dest,
@@ -484,6 +541,14 @@ func buildInboundMutation(req adminInboundRequest, defaultEnable bool) (xui.Inbo
 				"privateKey":  strings.TrimSpace(req.RealityPrivateKey),
 				"shortIds":    shortIDs,
 			}
+			minClientVer := strings.TrimSpace(req.RealityMinClientVer)
+			if minClientVer == "" && defaultRealityMinClientVer {
+				minClientVer = "0.0.0"
+			}
+			if minClientVer != "" {
+				realitySettings["minClientVer"] = minClientVer
+			}
+			streamObj["realitySettings"] = realitySettings
 		}
 
 		b, err := json.Marshal(streamObj)
@@ -549,7 +614,7 @@ func (s *Server) handleAdminCreateXUIInbound(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	mut, err := buildInboundMutation(req, true)
+	mut, err := buildInboundMutation(req, true, true)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -584,7 +649,7 @@ func (s *Server) handleAdminUpdateXUIInbound(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	mut, err := buildInboundMutation(req, true)
+	mut, err := buildInboundMutation(req, true, false)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

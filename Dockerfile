@@ -18,13 +18,15 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/3x-ui-p
 
 # Stage 3: Minimal runtime image
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata wget \
+RUN apk add --no-cache ca-certificates tzdata wget setpriv \
     && adduser -D -u 10001 portal \
     && mkdir -p /data/downloads \
     && chown -R portal:portal /data
 
 WORKDIR /app
 COPY --from=go-builder /out/3x-ui-portal /app/3x-ui-portal
+COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 USER portal
 ENV PORTAL_LISTEN=:8080 \
@@ -36,4 +38,5 @@ VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1
 
-ENTRYPOINT ["/app/3x-ui-portal"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["/app/3x-ui-portal"]

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
@@ -13,6 +14,7 @@ import (
 
 const (
 	settingKeySiteSettings    = "site_settings"
+	settingKeySiteLogo        = "site_logo"
 	settingKeyJWTSecret       = "jwt_secret"
 	settingKeyTutorialsSeeded = "tutorials_seeded"
 )
@@ -40,10 +42,22 @@ func (s *Store) SetRawSetting(ctx context.Context, key, val string) error {
 
 func DefaultSiteSettings() model.SiteSettings {
 	return model.SiteSettings{
-		SiteName:              "3x-ui 团队门户",
-		Announcement:          "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
-		SubTitle:              "团队节点订阅",
-		SubUpdateInterval:     24,
+		SiteName:                     "Portal",
+		Announcement:                 "欢迎使用团队自助节点门户。请妥善保管您的个人订阅链接，勿对外公开分享。",
+		SubTitle:                     "团队节点订阅",
+		SubUpdateInterval:            24,
+		ClashProfileName:             "",
+		ClashAutoGroupName:           model.DefaultClashAutoGroupName,
+		ClashAutoURL:                 model.DefaultClashAutoURL,
+		ClashAutoInterval:            model.DefaultClashAutoInterval,
+		ClashAutoTolerance:           model.DefaultClashAutoTolerance,
+		ClashAutoTimeout:             model.DefaultClashAutoTimeout,
+		ClashAutoLazy:                true,
+		ClashWSEarlyData:             true,
+		ClashGRPCUserAgent:           model.DefaultClashGRPCUserAgent,
+		ClashRulesetMode:             model.ClashRulesetModeManaged,
+		ClashRulesetSyncHours:        model.DefaultClashRulesetSyncHrs,
+		ClashRulesets:                model.DefaultClashRulesets(),
 		HWIDEnforceMode:              model.HWIDModeTrack,
 		SelfUnbindWeeklyLimit:        2,
 		ProbeIntervalSeconds:         120,
@@ -58,6 +72,61 @@ func DefaultSiteSettings() model.SiteSettings {
 	}
 }
 
+func normalizeClashRulesets(input []model.ClashRulesetConfig) []model.ClashRulesetConfig {
+	if input == nil {
+		return model.DefaultClashRulesets()
+	}
+	defaultsByName := make(map[string]model.ClashRulesetConfig, 5)
+	for _, def := range model.DefaultClashRulesets() {
+		defaultsByName[def.Name] = def
+	}
+
+	seen := make(map[string]struct{}, len(input))
+	out := make([]model.ClashRulesetConfig, 0, len(input))
+	for _, item := range input {
+		name := strings.ToLower(strings.TrimSpace(item.Name))
+		if !model.IsValidClashRulesetName(name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+
+		behavior := strings.ToLower(strings.TrimSpace(item.Behavior))
+		if !model.IsValidClashRulesetBehavior(behavior) {
+			behavior = model.DefaultClashRulesetBehavior(name)
+		}
+
+		target := strings.TrimSpace(item.Target)
+		if target == "" {
+			target = model.DefaultClashRulesetTarget(name)
+		}
+
+		source := model.ClashRulesetSourceURL
+		if strings.EqualFold(strings.TrimSpace(item.Source), model.ClashRulesetSourceUploaded) {
+			source = model.ClashRulesetSourceUploaded
+		}
+
+		upstreamURL := strings.TrimSpace(item.UpstreamURL)
+		if upstreamURL == "" && source == model.ClashRulesetSourceURL {
+			if def, ok := defaultsByName[name]; ok {
+				upstreamURL = def.UpstreamURL
+			}
+		}
+
+		out = append(out, model.ClashRulesetConfig{
+			Name:        name,
+			Behavior:    behavior,
+			Target:      target,
+			UpstreamURL: upstreamURL,
+			Source:      source,
+			Enabled:     item.Enabled,
+		})
+	}
+	return out
+}
+
 func normalizeSiteSettings(cfg *model.SiteSettings) {
 	def := DefaultSiteSettings()
 	if cfg.SiteName == "" {
@@ -69,6 +138,50 @@ func normalizeSiteSettings(cfg *model.SiteSettings) {
 	if cfg.SubUpdateInterval <= 0 {
 		cfg.SubUpdateInterval = 24
 	}
+	cfg.ClashProfileName = strings.TrimSpace(cfg.ClashProfileName)
+	cfg.ClashAutoGroupName = strings.TrimSpace(cfg.ClashAutoGroupName)
+	if cfg.ClashAutoGroupName == "" {
+		cfg.ClashAutoGroupName = model.DefaultClashAutoGroupName
+	}
+	cfg.ClashAutoURL = strings.TrimSpace(cfg.ClashAutoURL)
+	if cfg.ClashAutoURL == "" {
+		cfg.ClashAutoURL = model.DefaultClashAutoURL
+	}
+	if cfg.ClashAutoInterval <= 0 {
+		cfg.ClashAutoInterval = model.DefaultClashAutoInterval
+	} else if cfg.ClashAutoInterval < 60 {
+		cfg.ClashAutoInterval = 60
+	} else if cfg.ClashAutoInterval > 3600 {
+		cfg.ClashAutoInterval = 3600
+	}
+	if cfg.ClashAutoTolerance < 0 {
+		cfg.ClashAutoTolerance = 0
+	} else if cfg.ClashAutoTolerance > 500 {
+		cfg.ClashAutoTolerance = 500
+	}
+	if cfg.ClashAutoTimeout <= 0 {
+		cfg.ClashAutoTimeout = model.DefaultClashAutoTimeout
+	} else if cfg.ClashAutoTimeout < 500 {
+		cfg.ClashAutoTimeout = 500
+	} else if cfg.ClashAutoTimeout > 10000 {
+		cfg.ClashAutoTimeout = 10000
+	}
+	cfg.ClashGRPCUserAgent = strings.TrimSpace(cfg.ClashGRPCUserAgent)
+	if cfg.ClashGRPCUserAgent == "" {
+		cfg.ClashGRPCUserAgent = model.DefaultClashGRPCUserAgent
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.ClashRulesetMode)) {
+	case model.ClashRulesetModeManual:
+		cfg.ClashRulesetMode = model.ClashRulesetModeManual
+	default:
+		cfg.ClashRulesetMode = model.ClashRulesetModeManaged
+	}
+	if cfg.ClashRulesetSyncHours < 0 {
+		cfg.ClashRulesetSyncHours = 0
+	} else if cfg.ClashRulesetSyncHours > 720 {
+		cfg.ClashRulesetSyncHours = 720
+	}
+	cfg.ClashRulesets = normalizeClashRulesets(cfg.ClashRulesets)
 	switch cfg.HWIDEnforceMode {
 	case model.HWIDModeOff, model.HWIDModeTrack, model.HWIDModeStrict:
 	default:
@@ -133,11 +246,41 @@ func (s *Store) GetSiteSettings(ctx context.Context) (model.SiteSettings, error)
 
 func (s *Store) SaveSiteSettings(ctx context.Context, cfg model.SiteSettings) error {
 	normalizeSiteSettings(&cfg)
+	// site_logo_url is derived dynamically from the server-managed site_logo metadata + disk file.
+	cfg.SiteLogoURL = ""
 	b, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
 	return s.SetRawSetting(ctx, settingKeySiteSettings, string(b))
+}
+
+func (s *Store) GetSiteLogoMeta(ctx context.Context) (model.SiteLogoMeta, bool, error) {
+	raw, ok, err := s.GetRawSetting(ctx, settingKeySiteLogo)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return model.SiteLogoMeta{}, false, err
+	}
+	var meta model.SiteLogoMeta
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return model.SiteLogoMeta{}, false, err
+	}
+	if strings.TrimSpace(meta.FileName) == "" || strings.TrimSpace(meta.ContentType) == "" || strings.TrimSpace(meta.Version) == "" {
+		return model.SiteLogoMeta{}, false, nil
+	}
+	return meta, true, nil
+}
+
+func (s *Store) SetSiteLogoMeta(ctx context.Context, meta model.SiteLogoMeta) error {
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return s.SetRawSetting(ctx, settingKeySiteLogo, string(b))
+}
+
+func (s *Store) DeleteSiteLogoMeta(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, settingKeySiteLogo)
+	return err
 }
 
 func (s *Store) GetOrCreateJWTSecret(ctx context.Context, envSecret string, gen func() (string, error)) (string, error) {

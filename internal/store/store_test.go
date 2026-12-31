@@ -190,7 +190,7 @@ func TestInviteConcurrentConsumptionAndBoundaries(t *testing.T) {
 	}
 }
 
-func TestDefaultTutorialsSeededOnce(t *testing.T) {
+func TestDefaultTutorialsNotPreSeededAndIdempotent(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "seed.db")
 
@@ -198,16 +198,27 @@ func TestDefaultTutorialsSeededOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open 1: %v", err)
 	}
-	list1, err := st1.ListTutorials(ctx, true)
+	list1, err := st1.ListTutorials(ctx, false)
 	if err != nil {
 		t.Fatalf("list1: %v", err)
 	}
-	if len(list1) < 4 {
-		t.Fatalf("expected at least 4 default tutorials, got %d", len(list1))
+	if len(list1) != 0 {
+		t.Fatalf("expected 0 pre-seeded tutorials on fresh db, got %d", len(list1))
+	}
+
+	created, err := st1.CreateTutorial(ctx, model.Tutorial{
+		Title:     "Clash Mi 上手指南",
+		Platform:  "windows",
+		Content:   "开启 X-HWID 开关后刷新一次订阅。",
+		SortOrder: 10,
+		Published: true,
+	})
+	if err != nil {
+		t.Fatalf("create tutorial: %v", err)
 	}
 	_ = st1.Close()
 
-	// Reopening must not duplicate tutorials
+	// Reopening must remain idempotent and keep admin-created tutorials without seeding defaults.
 	st2, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("open 2: %v", err)
@@ -217,8 +228,8 @@ func TestDefaultTutorialsSeededOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list2: %v", err)
 	}
-	if len(list2) != len(list1) {
-		t.Fatalf("expected tutorial count unchanged (%d), got %d", len(list1), len(list2))
+	if len(list2) != 1 || list2[0].ID != created.ID || list2[0].Title != created.Title {
+		t.Fatalf("expected only custom tutorial %q preserved across reopen, got %+v", created.Title, list2)
 	}
 }
 
@@ -674,5 +685,128 @@ func TestChaosRolling7DayUnbindExactBoundaryAndConcurrency(t *testing.T) {
 	wg.Wait()
 	if unbindOK != 2 || unbindLimited != 8 || unbindOther != 0 {
 		t.Fatalf("expected 2 unbinds ok, 8 limited, 0 other; got ok=%d limited=%d other=%d", unbindOK, unbindLimited, unbindOther)
+	}
+}
+
+func TestLegacySiteSettingsMigrationAndClashDefaults(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Simulate an older DB row without any of the new Clash auto / rulesets JSON keys.
+	legacyJSON := `{"site_name":"旧门户","sub_title":"旧订阅","sub_update_interval":12,"clash_rules_template":"DOMAIN-SUFFIX,example.com,DIRECT"}`
+	if err := st.SetRawSetting(ctx, "site_settings", legacyJSON); err != nil {
+		t.Fatalf("SetRawSetting legacy: %v", err)
+	}
+
+	cfg, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSiteSettings: %v", err)
+	}
+	if cfg.SiteName != "旧门户" || cfg.ClashRulesTemplate != "DOMAIN-SUFFIX,example.com,DIRECT" {
+		t.Fatalf("legacy fields lost: %+v", cfg)
+	}
+	if cfg.ClashAutoGroupName != "auto" || cfg.ClashAutoInterval != 300 || cfg.ClashAutoTolerance != 80 || cfg.ClashAutoTimeout != 2000 {
+		t.Fatalf("unexpected default Clash auto params: %+v", cfg)
+	}
+	if !cfg.ClashAutoLazy || !cfg.ClashWSEarlyData {
+		t.Fatalf("expected ClashAutoLazy=true and ClashWSEarlyData=true by default on legacy migration")
+	}
+	if cfg.ClashGRPCUserAgent == "" || cfg.ClashRulesetMode != model.ClashRulesetModeManaged || cfg.ClashRulesetSyncHours != 24 {
+		t.Fatalf("unexpected default ruleset settings: %+v", cfg)
+	}
+	if len(cfg.ClashRulesets) != 5 {
+		t.Fatalf("expected 5 default rulesets, got %d", len(cfg.ClashRulesets))
+	}
+
+	// Explicit false / 0 values must persist cleanly without snapping back to defaults.
+	cfg.ClashAutoLazy = false
+	cfg.ClashWSEarlyData = false
+	cfg.ClashAutoTolerance = 0
+	cfg.ClashRulesetSyncHours = 0
+	cfg.ClashRulesetMode = model.ClashRulesetModeManual
+	cfg.ClashProfileName = "custom-clash"
+	if err := st.SaveSiteSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSiteSettings: %v", err)
+	}
+	reloaded, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatalf("reload settings: %v", err)
+	}
+	if reloaded.ClashAutoLazy || reloaded.ClashWSEarlyData || reloaded.ClashAutoTolerance != 0 || reloaded.ClashRulesetSyncHours != 0 || reloaded.ClashRulesetMode != model.ClashRulesetModeManual || reloaded.ClashProfileName != "custom-clash" {
+		t.Fatalf("explicit false/0 settings did not persist: %+v", reloaded)
+	}
+}
+
+func TestLegacyClashRulesetsUpgradeCompatibility(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Simulate legacy DB JSON where clash_rulesets items omit "target" and "enabled".
+	legacyJSON := `{
+		"site_name": "Legacy Portal",
+		"clash_ruleset_mode": "managed",
+		"clash_rulesets": [
+			{"name":"private","behavior":"domain","upstream_url":"https://rules.example.com/private.txt","source":"url"},
+			{"name":"direct","behavior":"domain","upstream_url":"https://rules.example.com/direct.txt","source":"url"},
+			{"name":"proxy","behavior":"domain","upstream_url":"https://rules.example.com/proxy.txt","source":"uploaded"},
+			{"name":"cncidr","behavior":"ipcidr","upstream_url":"https://rules.example.com/cncidr.txt","source":"url"},
+			{"name":"lancidr","behavior":"ipcidr","upstream_url":"https://rules.example.com/lancidr.txt","source":"url"}
+		]
+	}`
+	if err := st.SetRawSetting(ctx, "site_settings", legacyJSON); err != nil {
+		t.Fatalf("seed legacy site_settings: %v", err)
+	}
+
+	cfg, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetSiteSettings: %v", err)
+	}
+	if len(cfg.ClashRulesets) != 5 {
+		t.Fatalf("expected 5 rulesets, got %d", len(cfg.ClashRulesets))
+	}
+	for _, rs := range cfg.ClashRulesets {
+		if !rs.Enabled {
+			t.Fatalf("legacy ruleset %q should default to enabled=true", rs.Name)
+		}
+		wantTarget := "DIRECT"
+		if rs.Name == "proxy" {
+			wantTarget = model.ClashSelectGroupName
+		}
+		if rs.Target != wantTarget {
+			t.Fatalf("legacy ruleset %q target = %q, want %q", rs.Name, rs.Target, wantTarget)
+		}
+	}
+	if cfg.ClashRulesets[2].Source != model.ClashRulesetSourceUploaded {
+		t.Fatalf("expected proxy source=uploaded preserved, got %q", cfg.ClashRulesets[2].Source)
+	}
+
+	// Now customize: disable private, add custom classical ruleset at index 0, save and reload.
+	cfg.ClashRulesets[0].Enabled = false
+	cfg.ClashRulesets = append([]model.ClashRulesetConfig{
+		{
+			Name:        "custom_ads",
+			Behavior:    "classical",
+			Target:      "REJECT",
+			UpstreamURL: "https://rules.example.com/ads.txt",
+			Source:      model.ClashRulesetSourceURL,
+			Enabled:     true,
+		},
+	}, cfg.ClashRulesets...)
+	if err := st.SaveSiteSettings(ctx, cfg); err != nil {
+		t.Fatalf("SaveSiteSettings: %v", err)
+	}
+
+	reloaded, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatalf("reload settings: %v", err)
+	}
+	if len(reloaded.ClashRulesets) != 6 {
+		t.Fatalf("expected 6 rulesets after adding custom, got %d", len(reloaded.ClashRulesets))
+	}
+	if reloaded.ClashRulesets[0].Name != "custom_ads" || reloaded.ClashRulesets[0].Behavior != "classical" || reloaded.ClashRulesets[0].Target != "REJECT" || !reloaded.ClashRulesets[0].Enabled {
+		t.Fatalf("unexpected custom ruleset[0]: %+v", reloaded.ClashRulesets[0])
+	}
+	if reloaded.ClashRulesets[1].Name != "private" || reloaded.ClashRulesets[1].Enabled {
+		t.Fatalf("expected private at index 1 with enabled=false preserved, got %+v", reloaded.ClashRulesets[1])
 	}
 }

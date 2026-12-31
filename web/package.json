@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:cache": "node --test tests/cache.test.ts"
   },
   "dependencies": {
     "dompurify": "^3.2.4",

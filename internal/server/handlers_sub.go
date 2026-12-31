@@ -141,7 +141,13 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	format := sub.DetectFormat(r.URL.Query().Get("format"), r.Header.Get("User-Agent"))
 	var payload string
 	if format == sub.FormatClash {
-		payload, err = sub.GenerateClashYAML(nodes, settings.ClashRulesTemplate)
+		var readyProviders []sub.RuleProviderSpec
+		if settings.ClashRulesetMode == model.ClashRulesetModeManaged && s.rulesets != nil {
+			baseURL := s.resolvePublicBaseURL(r, settings)
+			readyProviders = s.rulesets.ReadyProviders(r.Context(), baseURL)
+		}
+		opts := sub.ClashOptionsFromSettings(settings, readyProviders)
+		payload, err = sub.GenerateClashYAMLWithOptions(nodes, opts)
 	} else {
 		payload, err = sub.GenerateV2RayBase64(nodes)
 	}

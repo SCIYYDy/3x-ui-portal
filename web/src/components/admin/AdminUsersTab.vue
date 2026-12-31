@@ -24,7 +24,7 @@
     <div class="card">
       <div class="table-toolbar">
         <div class="table-toolbar-left">
-          <button type="button" class="btn btn-primary" @click="load">
+          <button type="button" class="btn btn-primary" @click="load(true)">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="23 4 23 10 17 10" />
               <polyline points="1 20 1 14 7 14" />
@@ -256,8 +256,10 @@
 
         <div v-if="devicesModal.loading" style="color: var(--text-muted);">加载设备列表中...</div>
         <template v-else>
-          <div v-if="devicesModal.devices.length === 0" style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px;">
-            该成员当前暂无已绑定的 HWID 设备。
+          <div v-if="devicesModal.devices.length === 0" style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px; line-height: 1.6;">
+            该成员当前暂无已绑定的 HWID 设备（标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>，设备列表不会自动刷新；请使用支持 <code>X-HWID</code> 的客户端，推荐
+            <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>
+            并在订阅配置中开启 <code>X-HWID</code> 开关后刷新一次订阅）。
           </div>
           <div v-else class="table-wrap" style="margin-bottom: 18px;">
             <table class="table">
@@ -351,14 +353,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiDelete, apiGet, apiPost, apiPut } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGet, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { AdminUserDevicesResponse, DeviceUnbindLog, Plan, User, UserDevice } from '../../types'
 import { formatBytes, formatShortDate, formatTimeShort, resetCycleLabel, shortHWID, statusLabel } from '../../utils/format'
 
-const users = ref<User[]>([])
-const plans = ref<Plan[]>([])
+const cachedUsers = peekApiCache<{ users: User[] }>('/api/admin/users')
+const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
+const users = ref<User[]>(cachedUsers?.users || [])
+const plans = ref<Plan[]>(cachedPlans?.plans || [])
+let unmounted = false
 const keyword = ref('')
 const statusFilter = ref('')
 const saving = ref(false)
@@ -451,12 +456,23 @@ function rawTrafficTooltip(u: User): string {
   return `计费流量：↑ ${formatBytes(u.traffic_up_bytes)} · ↓ ${formatBytes(u.traffic_down_bytes)}（合计 ${formatBytes(u.traffic_used_bytes)}）\n真实原始流量：↑ ${formatBytes(rawUp)} · ↓ ${formatBytes(rawDown)}（合计 ${formatBytes(rawUp + rawDown)}）`
 }
 
-async function load() {
+async function load(force = false) {
   try {
     const [uRes, pRes] = await Promise.all([
-      apiGet<{ users: User[] }>('/api/admin/users'),
-      apiGet<{ plans: Plan[] }>('/api/admin/plans'),
+      apiGetCached<{ users: User[] }>('/api/admin/users', {
+        force,
+        onRevalidate: (fresh) => {
+          if (!unmounted) users.value = fresh.users || []
+        },
+      }),
+      apiGetCached<{ plans: Plan[] }>('/api/admin/plans', {
+        force,
+        onRevalidate: (fresh) => {
+          if (!unmounted) plans.value = fresh.plans || []
+        },
+      }),
     ])
+    if (unmounted) return
     users.value = uRes.users || []
     plans.value = pRes.plans || []
   } catch (err: any) {
@@ -707,5 +723,8 @@ async function onDelete(u: User) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

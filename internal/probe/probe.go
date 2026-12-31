@@ -329,7 +329,7 @@ func ProbeTargetOnce(ctx context.Context, target ProbeTarget, timeout, degradedT
 		degradedThreshold = defaultDegradedThreshold
 	}
 	host := strings.Trim(strings.TrimSpace(target.Host), "[]")
-	if host == "" || target.Port <= 0 || target.Port > 65535 {
+	if host == "" || strings.ContainsAny(host, " \t\r\n") || (strings.Contains(host, ":") && net.ParseIP(host) == nil) || target.Port <= 0 || target.Port > 65535 {
 		return ProbeOutcome{
 			target: target,
 			status: StatusOffline,

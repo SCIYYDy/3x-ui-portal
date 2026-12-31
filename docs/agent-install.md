@@ -298,6 +298,7 @@ Create `docker-compose.override.yml` to enforce loopback-only binding (`127.0.0.
   - If `3x-ui` runs in a Docker container on a shared bridge network, attach `3x-ui-portal` to that external network and use `http://<xui-container>:<port><subpath>`.
   - If `3x-ui` listens on host `127.0.0.1`, use `network_mode: host` (with `PORTAL_LISTEN=127.0.0.1:8080`, removing `ports:`) so `http://127.0.0.1:<port>` works without reconfiguring `3x-ui`.
   - If `3x-ui` listens on host `0.0.0.0`, you can keep bridge mode with `extra_hosts: ["host.docker.internal:host-gateway"]`.
+- **Note on L3 Conntrack in Docker** (only if enabling `network_mode: host` + L3 host connection accounting): because the official image defaults to non-root `USER portal` (`10001`), adding `cap_add: [NET_ADMIN]` alone only sets `CapBnd` (`CapEff=0`), and `setcap +ep` must NOT be used on the binary (it causes `EPERM` when `NET_ADMIN` is absent). Configure `user: "0:0"`, `cap_drop: [ALL]`, and `cap_add: [NET_ADMIN, SETUID, SETGID]` so `/usr/local/bin/docker-entrypoint.sh` drops privileges via `setpriv` to `portal` (`10001:10001`) keeping only ambient `CAP_NET_ADMIN` (see `docs/deployment-guide.md` §4.1).
 
 Example `docker-compose.override.yml` (standard bridge + loopback binding):
 
@@ -386,7 +387,7 @@ systemctl status 3x-ui-portal --no-pager
 
 ---
 
-## Complete Environment Variables Reference (All 24 Variables)
+## Complete Environment Variables Reference (All 25 Variables)
 
 Exact match with [`internal/config/config.go`](../internal/config/config.go):
 
@@ -396,6 +397,7 @@ Exact match with [`internal/config/config.go`](../internal/config/config.go):
 | `PORTAL_DATA_DIR` | `/data` *(Docker)* / `/var/lib/3x-ui-portal` *(systemd)* | Base directory for SQLite DB & installers |
 | `PORTAL_DB_PATH` | `<PORTAL_DATA_DIR>/portal.db` | Optional custom SQLite file path |
 | `PORTAL_DOWNLOADS_DIR` | `<PORTAL_DATA_DIR>/downloads` | Optional custom installer storage directory |
+| `PORTAL_RULESETS_DIR` | `<PORTAL_DATA_DIR>/rulesets` | Optional custom cache directory for self-hosted Clash rulesets |
 | `PORTAL_PUBLIC_BASE_URL` | `https://<PORTAL_DOMAIN>` | Public URL for `/sub/:token` & invite links |
 | `PORTAL_JWT_SECRET` | `$(openssl rand -hex 32)` | Strong 64-char hex signing secret (auto-generated if empty) |
 | `PORTAL_SESSION_TTL_HOURS` | `6` | Login session TTL in hours (range `1`–`720`, default `6`) |
@@ -406,7 +408,7 @@ Exact match with [`internal/config/config.go`](../internal/config/config.go):
 | `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | Host NIC traffic monitor sampling interval in seconds (default `300`, min `30`) |
 | `PORTAL_ACCESS_LOG_PATH` | *(empty)* | Optional read-only Nginx/Caddy access log path for reverse-proxy source IP attribution |
 | `PORTAL_CONNTRACK_MODE` | `auto` | Linux `nf_conntrack` connection-destroy accounting mode (`auto` \| `off`) |
-| `PORTAL_HONEYPOT_STATUS_PATH` | `<PORTAL_DATA_DIR>/honeypot-status.json` | Optional read-only JSON snapshot path exported by host `scripts/honeypot-nft.sh` |
+| `PORTAL_HONEYPOT_STATUS_PATH` | `<PORTAL_DATA_DIR>/honeypot-status.json` | Optional read-only JSON snapshot path exported by host `scripts/honeypot-nft.sh` (requires no extra portal privileges; zero firewall writes) |
 | `PORTAL_ADMIN_USER` | *(leave blank)* | Leave blank to use `/setup` web wizard |
 | `PORTAL_ADMIN_PASS` | *(leave blank)* | Leave blank to use `/setup` web wizard |
 | `PORTAL_XUI_BASE_URL` | `<XUI_PANEL_URL>` | Supports sub-paths, e.g. `http://3x-ui:2053/panel-path` |

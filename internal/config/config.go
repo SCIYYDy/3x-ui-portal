@@ -14,6 +14,7 @@ type Config struct {
 	DataDir          string
 	DBPath           string
 	DownloadsDir     string
+	RulesetsDir      string
 	JWTSecret        string
 	SessionTTL       time.Duration
 	AdminUser        string
@@ -44,6 +45,7 @@ func Load() Config {
 	dataDir := getEnv("PORTAL_DATA_DIR", "./data")
 	dbPath := getEnv("PORTAL_DB_PATH", filepath.Join(dataDir, "portal.db"))
 	downloadsDir := getEnv("PORTAL_DOWNLOADS_DIR", filepath.Join(dataDir, "downloads"))
+	rulesetsDir := getEnv("PORTAL_RULESETS_DIR", filepath.Join(dataDir, "rulesets"))
 	honeypotStatusPath := getEnv("PORTAL_HONEYPOT_STATUS_PATH", filepath.Join(dataDir, "honeypot-status.json"))
 
 	syncSec := getEnvInt("PORTAL_SYNC_INTERVAL", 60)
@@ -81,6 +83,7 @@ func Load() Config {
 		DataDir:               dataDir,
 		DBPath:                dbPath,
 		DownloadsDir:          downloadsDir,
+		RulesetsDir:           rulesetsDir,
 		JWTSecret:             os.Getenv("PORTAL_JWT_SECRET"),
 		SessionTTL:            time.Duration(sessionTTLHours) * time.Hour,
 		AdminUser:             strings.TrimSpace(os.Getenv("PORTAL_ADMIN_USER")),

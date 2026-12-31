@@ -1,8 +1,11 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -42,6 +45,24 @@ const (
 	DefaultTrafficRateX10 = 10
 	MinTrafficRateX10     = 10
 	MaxTrafficRateX10     = 200
+
+	ClashRulesetModeManaged = "managed"
+	ClashRulesetModeManual  = "manual"
+
+	ClashRulesetSourceURL      = "url"
+	ClashRulesetSourceUploaded = "uploaded"
+
+	ClashSelectGroupName   = "🚀 节点选择"
+	ClashFallbackGroupName = "🐟 漏网之鱼"
+
+	DefaultClashProfileName    = "portal-clash"
+	DefaultClashAutoGroupName  = "auto"
+	DefaultClashAutoURL        = "https://www.gstatic.com/generate_204"
+	DefaultClashAutoInterval   = 300
+	DefaultClashAutoTolerance  = 80
+	DefaultClashAutoTimeout    = 2000
+	DefaultClashGRPCUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+	DefaultClashRulesetSyncHrs = 24
 )
 
 var ErrInvalidTrafficRate = errors.New("流量倍率必须在 1.0 至 20.0 之间，且最多保留 1 位小数")
@@ -145,36 +166,172 @@ type XUIConfig struct {
 	APIVersion         string `json:"api_version"`          // "auto" | "v3" | "v2"
 }
 
+var clashRulesetNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// IsValidClashRulesetName reports whether name conforms to ^[a-z0-9][a-z0-9_-]{0,31}$
+// (safe against path traversal such as ".." or "/").
+func IsValidClashRulesetName(name string) bool {
+	return clashRulesetNameRe.MatchString(name)
+}
+
+// IsValidClashRulesetBehavior reports whether behavior is a supported Mihomo rule-provider behavior.
+func IsValidClashRulesetBehavior(behavior string) bool {
+	switch strings.ToLower(strings.TrimSpace(behavior)) {
+	case "domain", "ipcidr", "classical":
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultClashRulesetTarget returns the default Clash routing target for a ruleset name.
+func DefaultClashRulesetTarget(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "proxy":
+		return ClashSelectGroupName
+	default:
+		return "DIRECT"
+	}
+}
+
+// DefaultClashRulesetBehavior returns the default rule-provider behavior for a ruleset name.
+func DefaultClashRulesetBehavior(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "cncidr", "lancidr":
+		return "ipcidr"
+	default:
+		return "domain"
+	}
+}
+
+// ClashRulesetConfig configures one self-hosted Clash rule-provider entry.
+type ClashRulesetConfig struct {
+	Name        string `json:"name"`         // ^[a-z0-9][a-z0-9_-]{0,31}$
+	Behavior    string `json:"behavior"`     // "domain" | "ipcidr" | "classical"
+	Target      string `json:"target"`       // target proxy-group or built-in action (e.g. "DIRECT", "🚀 节点选择")
+	UpstreamURL string `json:"upstream_url"` // remote upstream URL when source == "url"
+	Source      string `json:"source"`       // "url" | "uploaded"
+	Enabled     bool   `json:"enabled"`      // true by default; legacy JSON omitting "enabled" defaults to true
+}
+
+// UnmarshalJSON ensures legacy persisted JSON objects that omit "enabled" default Enabled to true,
+// while explicit `"enabled": false` is preserved.
+func (c *ClashRulesetConfig) UnmarshalJSON(data []byte) error {
+	type alias ClashRulesetConfig
+	aux := struct {
+		*alias
+		Enabled *bool `json:"enabled"`
+	}{
+		alias: (*alias)(c),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Enabled == nil {
+		c.Enabled = true
+	} else {
+		c.Enabled = *aux.Enabled
+	}
+	return nil
+}
+
+// DefaultClashRulesets returns the canonical 5 Loyalsoldier/clash-rules entries.
+func DefaultClashRulesets() []ClashRulesetConfig {
+	return []ClashRulesetConfig{
+		{
+			Name:        "private",
+			Behavior:    "domain",
+			Target:      "DIRECT",
+			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/private.txt",
+			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
+		},
+		{
+			Name:        "direct",
+			Behavior:    "domain",
+			Target:      "DIRECT",
+			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/direct.txt",
+			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
+		},
+		{
+			Name:        "proxy",
+			Behavior:    "domain",
+			Target:      ClashSelectGroupName,
+			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/proxy.txt",
+			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
+		},
+		{
+			Name:        "cncidr",
+			Behavior:    "ipcidr",
+			Target:      "DIRECT",
+			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/cncidr.txt",
+			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
+		},
+		{
+			Name:        "lancidr",
+			Behavior:    "ipcidr",
+			Target:      "DIRECT",
+			UpstreamURL: "https://github.com/Loyalsoldier/clash-rules/releases/latest/download/lancidr.txt",
+			Source:      ClashRulesetSourceURL,
+			Enabled:     true,
+		},
+	}
+}
+
+type SiteLogoMeta struct {
+	FileName    string `json:"file_name"`
+	ContentType string `json:"content_type"`
+	Version     string `json:"version"`
+}
+
 type SiteSettings struct {
-	SiteName              string    `json:"site_name"`
-	Announcement          string    `json:"announcement"`
-	PublicBaseURL         string    `json:"public_base_url"`
-	SubTitle              string    `json:"sub_title"`
-	SubUpdateInterval     int       `json:"sub_update_interval"` // hours
-	DefaultPublicHost     string    `json:"default_public_host"`
-	ClashRulesTemplate    string    `json:"clash_rules_template"`
-	HWIDEnforceMode              string    `json:"hwid_enforce_mode"`               // "off" | "track" | "strict"
-	SelfUnbindWeeklyLimit        int       `json:"self_unbind_weekly_limit"`        // 0 = disabled, default 2
-	ProbeIntervalSeconds         int       `json:"probe_interval_seconds"`          // default 120, min 10
-	TrafficSampleIntervalSeconds int       `json:"traffic_sample_interval_seconds"` // default 300, min 30
-	TrafficNICFactor             float64   `json:"traffic_nic_factor"`              // default 2.0, range 1.0..4.0
-	TrafficAlertRatioPercent     int       `json:"traffic_alert_ratio_percent"`     // default 30, range 1..100
-	TrafficAlertMinMB            int       `json:"traffic_alert_min_mb"`            // default 1024, min 0
-	XUI                          XUIConfig `json:"xui"`
+	SiteName                     string               `json:"site_name"`
+	SiteLogoURL                  string               `json:"site_logo_url"`
+	Announcement                 string               `json:"announcement"`
+	PublicBaseURL                string               `json:"public_base_url"`
+	SubTitle                     string               `json:"sub_title"`
+	SubUpdateInterval            int                  `json:"sub_update_interval"` // hours
+	DefaultPublicHost            string               `json:"default_public_host"`
+	ClashRulesTemplate           string               `json:"clash_rules_template"`
+	ClashProfileName             string               `json:"clash_profile_name"`
+	ClashAutoGroupName           string               `json:"clash_auto_group_name"`
+	ClashAutoURL                 string               `json:"clash_auto_url"`
+	ClashAutoInterval            int                  `json:"clash_auto_interval"`
+	ClashAutoTolerance           int                  `json:"clash_auto_tolerance"`
+	ClashAutoTimeout             int                  `json:"clash_auto_timeout"`
+	ClashAutoLazy                bool                 `json:"clash_auto_lazy"`
+	ClashWSEarlyData             bool                 `json:"clash_ws_early_data"`
+	ClashGRPCUserAgent           string               `json:"clash_grpc_user_agent"`
+	ClashRulesetMode             string               `json:"clash_ruleset_mode"`       // "managed" | "manual"
+	ClashRulesetSyncHours        int                  `json:"clash_ruleset_sync_hours"` // 0 = manual only, default 24
+	ClashRulesets                []ClashRulesetConfig `json:"clash_rulesets"`
+	HWIDEnforceMode              string               `json:"hwid_enforce_mode"`               // "off" | "track" | "strict"
+	SelfUnbindWeeklyLimit        int                  `json:"self_unbind_weekly_limit"`        // 0 = disabled, default 2
+	ProbeIntervalSeconds         int                  `json:"probe_interval_seconds"`          // default 120, min 10
+	TrafficSampleIntervalSeconds int                  `json:"traffic_sample_interval_seconds"` // default 300, min 30
+	TrafficNICFactor             float64              `json:"traffic_nic_factor"`              // default 2.0, range 1.0..4.0
+	TrafficAlertRatioPercent     int                  `json:"traffic_alert_ratio_percent"`     // default 30, range 1..100
+	TrafficAlertMinMB            int                  `json:"traffic_alert_min_mb"`            // default 1024, min 0
+	XUI                          XUIConfig            `json:"xui"`
 }
 
 // PlanInboundBinding maps a 3x-ui inbound into a plan with optional public endpoint overrides
 // (e.g. Cloudflare preferred host or Nginx reverse proxy on port 443).
 type PlanInboundBinding struct {
-	InboundID   int    `json:"inbound_id"`
-	Remark      string `json:"remark"`
-	PublicHost  string `json:"public_host"`
-	PublicPort  int    `json:"public_port"`
-	SNI         string `json:"sni"`
-	WSHost      string `json:"ws_host"`
-	WSPath      string `json:"ws_path"`
-	Flow        string `json:"flow"`
-	TLSOverride string `json:"tls_override"` // "" (inherit), "tls", "none"
+	InboundID       int    `json:"inbound_id"`
+	Remark          string `json:"remark"`
+	PublicHost      string `json:"public_host"`
+	PublicPort      int    `json:"public_port"`
+	SNI             string `json:"sni"`
+	WSHost          string `json:"ws_host"`
+	WSPath          string `json:"ws_path"`
+	Flow            string `json:"flow"`
+	TLSOverride     string `json:"tls_override"` // "" (inherit), "tls", "none"
+	GRPCUserAgent   string `json:"grpc_user_agent"`
+	GRPCServiceName string `json:"grpc_service_name"`
 }
 
 type Plan struct {

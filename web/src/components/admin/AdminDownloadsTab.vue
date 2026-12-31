@@ -93,7 +93,7 @@
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">软件名称</label>
-              <input v-model="form.name" class="input" required placeholder="例如：Clash Verge Rev" />
+              <input v-model="form.name" class="input" required placeholder="例如：Clash Mi" />
             </div>
             <div class="form-group">
               <label class="form-label">平台</label>
@@ -145,13 +145,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { apiDelete, apiGet, apiPost, apiUpload } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { apiDelete, apiGetCached, apiPost, apiUpload, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { DownloadItem } from '../../types'
 import { formatBytes, platformLabel } from '../../utils/format'
 
-const items = ref<DownloadItem[]>([])
+const cachedDownloads = peekApiCache<{ downloads: DownloadItem[] }>('/api/admin/downloads')
+const items = ref<DownloadItem[]>(cachedDownloads?.downloads || [])
+let unmounted = false
 const keyword = ref('')
 const showModal = ref(false)
 const mode = ref<'local' | 'external'>('local')
@@ -185,10 +187,15 @@ const form = reactive({
   sort_order: 10,
 })
 
-async function load() {
+async function load(force = false) {
   try {
-    const res = await apiGet<{ downloads: DownloadItem[] }>('/api/admin/downloads')
-    items.value = res.downloads || []
+    const res = await apiGetCached<{ downloads: DownloadItem[] }>('/api/admin/downloads', {
+      force,
+      onRevalidate: (fresh) => {
+        if (!unmounted) items.value = fresh.downloads || []
+      },
+    })
+    if (!unmounted) items.value = res.downloads || []
   } catch (err: any) {
     showToast(err?.message || '读取下载列表失败', 'error')
   }
@@ -255,5 +262,8 @@ async function onDelete(item: DownloadItem) {
   }
 }
 
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  unmounted = true
+})
 </script>

@@ -26,25 +26,27 @@ type ParsedNode struct {
 	WSHost          string
 	GRPCServiceName string
 	GRPCAuthority   string
+	GRPCUserAgent   string
 	XHTTPPath       string
 	XHTTPHost       string
 	XHTTPMode       string
 
-	Security           string // none | tls | reality
-	SNI                string
-	CertFile           string
-	KeyFile            string
-	Fingerprint        string
-	ALPN               []string
-	AllowInsecure      bool
-	RealityDest        string
-	RealityServerNames []string
-	RealityPrivateKey  string
-	RealityPubKey      string
-	RealityShort       string
-	RealityShortIDs    []string
-	RealitySpider      string
-	SettingsClients    int
+	Security            string // none | tls | reality
+	SNI                 string
+	CertFile            string
+	KeyFile             string
+	Fingerprint         string
+	ALPN                []string
+	AllowInsecure       bool
+	RealityDest         string
+	RealityServerNames  []string
+	RealityPrivateKey   string
+	RealityPubKey       string
+	RealityShort        string
+	RealityShortIDs     []string
+	RealitySpider       string
+	RealityMinClientVer string
+	SettingsClients     int
 }
 
 type rawInboundSettings struct {
@@ -59,8 +61,8 @@ type rawInboundSettings struct {
 }
 
 type rawStreamSettings struct {
-	Network  string `json:"network"`
-	Security string `json:"security"`
+	Network     string `json:"network"`
+	Security    string `json:"security"`
 	TLSSettings *struct {
 		ServerName   string   `json:"serverName"`
 		ALPN         []string `json:"alpn"`
@@ -74,12 +76,13 @@ type rawStreamSettings struct {
 		} `json:"settings"`
 	} `json:"tlsSettings"`
 	RealitySettings *struct {
-		Dest        string   `json:"dest"`
-		Target      string   `json:"target"`
-		ServerNames []string `json:"serverNames"`
-		PrivateKey  string   `json:"privateKey"`
-		ShortIDs    []string `json:"shortIds"`
-		Settings    *struct {
+		Dest         string   `json:"dest"`
+		Target       string   `json:"target"`
+		ServerNames  []string `json:"serverNames"`
+		PrivateKey   string   `json:"privateKey"`
+		ShortIDs     []string `json:"shortIds"`
+		MinClientVer string   `json:"minClientVer"`
+		Settings     *struct {
 			PublicKey   string `json:"publicKey"`
 			Fingerprint string `json:"fingerprint"`
 			SpiderX     string `json:"spiderX"`
@@ -214,6 +217,7 @@ func ParseInboundNode(
 			node.RealityDest = strings.TrimSpace(rawStream.RealitySettings.Target)
 		}
 		node.RealityPrivateKey = strings.TrimSpace(rawStream.RealitySettings.PrivateKey)
+		node.RealityMinClientVer = strings.TrimSpace(rawStream.RealitySettings.MinClientVer)
 		if len(rawStream.RealitySettings.ServerNames) > 0 {
 			node.RealityServerNames = append([]string(nil), rawStream.RealitySettings.ServerNames...)
 			node.SNI = rawStream.RealitySettings.ServerNames[0]
@@ -265,6 +269,12 @@ func ParseInboundNode(
 		}
 		if strings.TrimSpace(binding.Flow) != "" {
 			node.Flow = strings.TrimSpace(binding.Flow)
+		}
+		if strings.TrimSpace(binding.GRPCServiceName) != "" {
+			node.GRPCServiceName = strings.TrimSpace(binding.GRPCServiceName)
+		}
+		if strings.TrimSpace(binding.GRPCUserAgent) != "" {
+			node.GRPCUserAgent = strings.TrimSpace(binding.GRPCUserAgent)
 		}
 		switch strings.ToLower(strings.TrimSpace(binding.TLSOverride)) {
 		case "tls":

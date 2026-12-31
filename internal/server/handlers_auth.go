@@ -29,6 +29,7 @@ func (s *Server) handlePublicSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"site_name":       settings.SiteName,
 		"announcement":    settings.Announcement,
+		"site_logo_url":   s.currentSiteLogoURL(r.Context()),
 		"needs_setup":     admins == 0,
 		"public_base_url": s.resolvePublicBaseURL(r, settings),
 	})
