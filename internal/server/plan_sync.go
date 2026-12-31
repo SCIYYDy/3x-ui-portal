@@ -35,6 +35,7 @@ type PlanSyncUserFailure struct {
 type PlanSyncSummary struct {
 	Status            string                `json:"status"` // "succeeded" | "partial_failure" | "failed"
 	Retryable         bool                  `json:"retryable,omitempty"`
+	CheckpointError   string                `json:"checkpoint_error,omitempty"`
 	AffectedUsers     int                   `json:"affected_users"`
 	SyncedUsers       int                   `json:"synced_users"`
 	FailedUsers       int                   `json:"failed_users"`
@@ -44,6 +45,17 @@ type PlanSyncSummary struct {
 	RemovedInboundIDs []int                 `json:"removed_inbound_ids"`
 	Warnings          []string              `json:"warnings,omitempty"`
 	Failures          []PlanSyncUserFailure `json:"failures,omitempty"`
+}
+
+// durableDBContext returns a bounded context detached from HTTP request cancellation so local
+// SQLite writes that record already-executed 3x-ui side effects or sync checkpoints cannot be
+// silently aborted by a client disconnect.
+func durableDBContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	return context.WithTimeout(base, 15*time.Second)
 }
 
 // resolvePlanFromRequest is the single shared plan-parsing entry point for both
@@ -78,12 +90,12 @@ func validatePlanInboundBindings(bindings []model.PlanInboundBinding) error {
 	return nil
 }
 
-func (s *Server) effectivePlanForUser(ctx context.Context, u model.User, plan model.Plan) model.Plan {
+func (s *Server) effectivePlanForUser(ctx context.Context, u model.User, plan model.Plan) (model.Plan, *store.PlanSyncState, error) {
 	pending, err := s.store.GetPlanSyncState(ctx, plan.ID)
-	if err != nil || pending == nil {
-		return plan
+	if err != nil {
+		return model.Plan{}, nil, err
 	}
-	return syncer.EffectivePlanForUser(u, plan, pending)
+	return syncer.EffectivePlanForUser(u, plan, pending), pending, nil
 }
 
 type userPlanEditOutcome struct {
@@ -249,6 +261,67 @@ func resetCycleHumanLabel(cycle string) string {
 	}
 }
 
+func cloneBindings(in []model.PlanInboundBinding) []model.PlanInboundBinding {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]model.PlanInboundBinding, len(in))
+	copy(out, in)
+	return out
+}
+
+func mergeResidualBindings(existing, added []model.PlanInboundBinding) []model.PlanInboundBinding {
+	seen := make(map[int]bool, len(existing)+len(added))
+	out := make([]model.PlanInboundBinding, 0, len(existing)+len(added))
+	for _, b := range existing {
+		if b.InboundID <= 0 || seen[b.InboundID] {
+			continue
+		}
+		seen[b.InboundID] = true
+		out = append(out, b)
+	}
+	for _, b := range added {
+		if b.InboundID <= 0 || seen[b.InboundID] {
+			continue
+		}
+		seen[b.InboundID] = true
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].InboundID < out[j].InboundID })
+	return out
+}
+
+func removeResidualInboundIDs(existing []model.PlanInboundBinding, removeIDs map[int]bool) []model.PlanInboundBinding {
+	if len(existing) == 0 || len(removeIDs) == 0 {
+		return existing
+	}
+	out := make([]model.PlanInboundBinding, 0, len(existing))
+	for _, b := range existing {
+		if removeIDs[b.InboundID] {
+			continue
+		}
+		out = append(out, b)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func residualBindingsNotInTarget(residuals []model.PlanInboundBinding, targetUnique map[int]model.PlanInboundBinding) []model.PlanInboundBinding {
+	if len(residuals) == 0 {
+		return nil
+	}
+	out := make([]model.PlanInboundBinding, 0, len(residuals))
+	for _, b := range residuals {
+		if _, inTarget := targetUnique[b.InboundID]; inTarget {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
 func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) {
 	id, err := parseIDParam(r, "id")
 	if err != nil {
@@ -362,8 +435,18 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if pending != nil {
-		progressed := len(pending.SyncedUserIDs) + len(pending.UserPlans)
-		preview.Warnings = append(preview.Warnings, fmt.Sprintf("该套餐存在上次未完成的同步记录（已处理 %d 人），本次保存将继续同步剩余成员以恢复一致", progressed))
+		progressedSet := make(map[int64]bool)
+		for _, uid := range pending.SyncedUserIDs {
+			progressedSet[uid] = true
+		}
+		for uid := range pending.UserPlans {
+			progressedSet[uid] = true
+		}
+		if len(progressedSet) > 0 {
+			preview.Warnings = append(preview.Warnings, fmt.Sprintf("该套餐存在上次未完成的同步记录（已处理 %d 人），本次保存将继续同步剩余成员以恢复一致", len(progressedSet)))
+		} else {
+			preview.Warnings = append(preview.Warnings, "该套餐存在上次未完成的同步记录（含待清理的残留或中途状态），本次保存将继续同步或清理以恢复一致")
+		}
 	}
 
 	now := s.nowFunc()
@@ -509,9 +592,9 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 	}
 	topDiff := syncer.DiffPlanInbounds(basePlan.InboundBindings, targetPlan.InboundBindings)
 
-	// Fast path: no bound users -> just update the plan and clear any stale sync checkpoint.
+	// Fast path: no bound users -> atomically update the plan and clear any stale sync checkpoint.
 	if len(users) == 0 {
-		updatedPlan, err := s.store.UpdatePlan(ctx, targetPlan)
+		updatedPlan, err := s.store.CommitPlanSyncFinal(ctx, targetPlan)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "套餐不存在")
 			return
@@ -525,10 +608,21 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "更新套餐失败")
+			s.logger.Error("commit plan update without users failed", "plan_id", id, "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": "发布套餐或清理同步检查点失败，套餐未更新: " + err.Error(),
+				"sync": PlanSyncSummary{
+					Status:            "failed",
+					Retryable:         false,
+					CheckpointError:   err.Error(),
+					AffectedUsers:     0,
+					SyncedUsers:       0,
+					AddedInboundIDs:   topDiff.AddedInboundIDs,
+					RemovedInboundIDs: topDiff.RemovedInboundIDs,
+				},
+			})
 			return
 		}
-		_ = s.store.DeletePlanSyncState(ctx, id)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"plan": updatedPlan,
 			"sync": PlanSyncSummary{
@@ -542,13 +636,27 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Track each user's current effective plan so even nested target-change partial failures remain exact.
+	// Track each user's current effective plan, residual newly-added inbounds, retained dirty flag,
+	// and any in-flight old-inbound deletion intent so partial failures remain exact.
 	userActivePlan := make(map[int64]model.Plan, len(users))
+	userResiduals := make(map[int64][]model.PlanInboundBinding)
+	dirtyUsers := make(map[int64]bool)
+	userPendingDeletes := make(map[int64]store.PlanSyncPendingDelete)
 	for _, u := range users {
 		userActivePlan[u.ID] = syncer.EffectivePlanForUser(u, basePlan, pending)
+		if pending != nil {
+			if res := pending.ResidualInboundsForUser(u.ID); len(res) > 0 {
+				userResiduals[u.ID] = res
+			}
+			if pending.IsDirtyUser(u.ID) {
+				dirtyUsers[u.ID] = true
+			}
+			if pd, ok := pending.UserPendingDeletes[u.ID]; ok {
+				userPendingDeletes[u.ID] = pd
+			}
+		}
 	}
 
-	// Determine per-user effective source plan and skip set when resuming an interrupted sync.
 	now := s.nowFunc()
 	isSameTargetRetry := pending != nil && syncer.PlansEqualForSync(pending.TargetPlan, targetPlan) && len(pending.UserPlans) == 0
 	isRollbackToBase := pending != nil && syncer.PlansEqualForSync(pending.BasePlan, targetPlan) && len(pending.UserPlans) == 0
@@ -585,14 +693,18 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 
 	for _, u := range orderedUsers {
 		effOld := userActivePlan[u.ID]
-		alreadySynced := pending != nil && syncer.PlansEqualForSync(effOld, targetPlan)
+		_, hasPendingDel := userPendingDeletes[u.ID]
+		hasPendingCleanup := len(userResiduals[u.ID]) > 0 || dirtyUsers[u.ID] || hasPendingDel
+		alreadySynced := pending != nil && syncer.PlansEqualForSync(effOld, targetPlan) && !hasPendingCleanup
 
 		prelim := computeUserPlanEditOutcome(u, effOld, targetPlan, overrides[u.ID], nil, now)
 		if !alreadySynced {
-			if prelim.NeedsXUIReconcile {
+			extraDeletes := residualBindingsNotInTarget(userResiduals[u.ID], prelim.InboundDiff.NewUnique)
+			forceRetained := dirtyUsers[u.ID] && len(prelim.InboundDiff.RetainedInboundIDs) > 0
+			if prelim.NeedsXUIReconcile || len(extraDeletes) > 0 || forceRetained || hasPendingDel {
 				needSnapshot = true
 			}
-			if prelim.InboundDiff.HasClientRelevantChange() {
+			if prelim.InboundDiff.HasClientRelevantChange() || len(extraDeletes) > 0 {
 				needXUIClientSync = true
 				for _, inID := range prelim.InboundDiff.AddedInboundIDs {
 					allAddedInboundSet[inID] = true
@@ -612,7 +724,11 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		snap, err = s.syncer.LoadPlanSyncSnapshot(ctx)
 		if err != nil {
 			s.logger.Warn("load 3x-ui snapshot before plan edit failed", "plan_id", id, "error", err)
-			writeJSON(w, http.StatusBadGateway, map[string]any{
+			httpStatus := http.StatusBadGateway
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				httpStatus = http.StatusGatewayTimeout
+			}
+			writeJSON(w, httpStatus, map[string]any{
 				"error": "无法连接 3x-ui 获取入站状态，套餐与绑定成员均未修改: " + err.Error(),
 				"sync": PlanSyncSummary{
 					Status:            "failed",
@@ -646,93 +762,9 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	syncedCount := 0
-	overQuotaCount := 0
-	var failures []PlanSyncUserFailure
-	dbErrorOccurred := false
+	checkpointOnDisk := pending != nil
 
-	for _, item := range workItems {
-		u := item.user
-		if item.alreadySynced {
-			syncedCount++
-			if u.TrafficLimitBytes > 0 && u.TrafficUsedBytes >= u.TrafficLimitBytes {
-				overQuotaCount++
-			}
-			continue
-		}
-
-		outcome := computeUserPlanEditOutcome(u, item.effectiveOldPlan, targetPlan, overrides[u.ID], snap, now)
-
-		// Record detected implicit legacy overrides so subsequent edits never overwrite custom quotas.
-		if outcome.PersistCustomTraffic || outcome.PersistCustomDevice {
-			if err := s.store.SetUserQuotaOverride(ctx, u.ID, outcome.HasCustomTraffic, outcome.HasCustomDevice); err != nil {
-				s.logger.Warn("persist detected legacy quota override failed", "user", u.Username, "error", err)
-			}
-		}
-
-		if !outcome.NeedsUserUpdate && !outcome.NeedsXUIReconcile {
-			userActivePlan[u.ID] = targetPlan
-			syncedCount++
-			if outcome.OverQuota {
-				overQuotaCount++
-			}
-			continue
-		}
-
-		if outcome.NeedsXUIReconcile && snap != nil && snap.XUIConfigured {
-			persistSettled := func(rawUp, rawDown int64) error {
-				return s.store.UpdateUserTrafficWithRaw(ctx, u.ID, outcome.Updated.TrafficUpBytes, outcome.Updated.TrafficDownBytes, rawUp, rawDown)
-			}
-			recRes, recErr := s.syncer.ReconcileUserForPlanEdit(
-				ctx, snap, u, outcome.Updated, item.effectiveOldPlan, targetPlan, persistSettled,
-			)
-			if recErr != nil {
-				s.logger.Warn("sync user during plan edit failed", "plan_id", id, "user", u.Username, "error", recErr)
-				failures = append(failures, PlanSyncUserFailure{
-					UserID:   u.ID,
-					Username: u.Username,
-					Error:    recErr.Error(),
-				})
-				break
-			}
-
-			var saveErr error
-			if outcome.Settled || outcome.InboundDiff.HasInboundSetChange() {
-				_, saveErr = s.store.UpdateUserAdminFieldsWithTrafficAndRawBaseline(ctx, outcome.Updated, recRes.RawTrafficUp, recRes.RawTrafficDown)
-			} else if outcome.NeedsUserUpdate {
-				_, saveErr = s.store.UpdateUserAdminFields(ctx, outcome.Updated)
-			}
-			if saveErr != nil {
-				dbErrorOccurred = true
-				s.logger.Error("persist user after 3x-ui plan sync failed", "plan_id", id, "user", u.Username, "error", saveErr)
-				failures = append(failures, PlanSyncUserFailure{
-					UserID:   u.ID,
-					Username: u.Username,
-					Error:    "保存本地成员记录失败: " + saveErr.Error(),
-				})
-				break
-			}
-		} else if outcome.NeedsUserUpdate {
-			if _, saveErr := s.store.UpdateUserAdminFields(ctx, outcome.Updated); saveErr != nil {
-				dbErrorOccurred = true
-				s.logger.Error("persist user local fields during plan edit failed", "plan_id", id, "user", u.Username, "error", saveErr)
-				failures = append(failures, PlanSyncUserFailure{
-					UserID:   u.ID,
-					Username: u.Username,
-					Error:    "保存本地成员记录失败: " + saveErr.Error(),
-				})
-				break
-			}
-		}
-
-		userActivePlan[u.ID] = targetPlan
-		syncedCount++
-		if outcome.OverQuota {
-			overQuotaCount++
-		}
-	}
-
-	buildCheckpointFromActivePlans := func(lastErr string) *store.PlanSyncState {
+	buildCheckpointFromState := func(lastErr string) *store.PlanSyncState {
 		syncedOnTarget := make(map[int64]bool)
 		extraUserPlans := make(map[int64]model.Plan)
 		for uid, ap := range userActivePlan {
@@ -745,7 +777,21 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 				extraUserPlans[uid] = ap
 			}
 		}
-		if len(syncedOnTarget) == 0 && len(extraUserPlans) == 0 {
+		residualsCopy := make(map[int64][]model.PlanInboundBinding)
+		for uid, list := range userResiduals {
+			if len(list) > 0 {
+				residualsCopy[uid] = cloneBindings(list)
+			}
+		}
+		dirtyList := sortedInt64Keys(dirtyUsers)
+		pendingDelCopy := make(map[int64]store.PlanSyncPendingDelete, len(userPendingDeletes))
+		for uid, pd := range userPendingDeletes {
+			if pd.InboundID > 0 {
+				pendingDelCopy[uid] = pd
+			}
+		}
+
+		if len(syncedOnTarget) == 0 && len(extraUserPlans) == 0 && len(residualsCopy) == 0 && len(dirtyList) == 0 && len(pendingDelCopy) == 0 {
 			return nil
 		}
 		stateTarget := targetPlan
@@ -760,13 +806,315 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 			}
 		}
 		return &store.PlanSyncState{
-			PlanID:        id,
-			BasePlan:      basePlan,
-			TargetPlan:    stateTarget,
-			SyncedUserIDs: sortedInt64Keys(syncedOnTarget),
-			UserPlans:     extraUserPlans,
-			LastError:     lastErr,
-			UpdatedAt:     now,
+			PlanID:               id,
+			BasePlan:             basePlan,
+			TargetPlan:           stateTarget,
+			SyncedUserIDs:        sortedInt64Keys(syncedOnTarget),
+			UserPlans:            extraUserPlans,
+			UserResidualInbounds: residualsCopy,
+			DirtyUserIDs:         dirtyList,
+			UserPendingDeletes:   pendingDelCopy,
+			LastError:            lastErr,
+			UpdatedAt:            now,
+		}
+	}
+
+	persistCheckpointDurable := func(lastErr string) error {
+		dctx, dcancel := durableDBContext(ctx)
+		defer dcancel()
+		cp := buildCheckpointFromState(lastErr)
+		if cp != nil {
+			if err := s.store.SavePlanSyncState(dctx, *cp); err != nil {
+				return err
+			}
+			checkpointOnDisk = true
+			return nil
+		}
+		if checkpointOnDisk {
+			if err := s.store.DeletePlanSyncState(dctx, id); err != nil {
+				return err
+			}
+			checkpointOnDisk = false
+		}
+		return nil
+	}
+
+	// Resolve any in-flight DeleteClient intents recorded from a prior interrupted attempt
+	// before computing per-user settlement deltas so already-deleted old inbounds never double-bill.
+	if snap != nil && snap.XUIConfigured && pending != nil && len(userPendingDeletes) > 0 {
+		for i := range workItems {
+			u := workItems[i].user
+			if _, ok := userPendingDeletes[u.ID]; !ok {
+				continue
+			}
+			resolvedU, resolvedPlan, _, pdErr := s.syncer.ReconcilePendingDeleteForUser(ctx, u, basePlan, pending, snap.InboundMap)
+			if pdErr != nil {
+				s.logger.Error("reconcile pending delete before plan sync failed", "plan_id", id, "user", u.Username, "error", pdErr)
+				writeJSON(w, http.StatusInternalServerError, map[string]any{
+					"error": "恢复上次中途删除入站检查点失败，请排查数据库后重试: " + pdErr.Error(),
+					"sync": PlanSyncSummary{
+						Status:            "failed",
+						Retryable:         false,
+						CheckpointError:   pdErr.Error(),
+						AffectedUsers:     len(users),
+						AddedInboundIDs:   topDiff.AddedInboundIDs,
+						RemovedInboundIDs: topDiff.RemovedInboundIDs,
+					},
+				})
+				return
+			}
+			workItems[i].user = resolvedU
+			workItems[i].effectiveOldPlan = resolvedPlan
+			userActivePlan[u.ID] = resolvedPlan
+			delete(userPendingDeletes, u.ID)
+		}
+	}
+
+	syncedCount := 0
+	overQuotaCount := 0
+	var failures []PlanSyncUserFailure
+	dbErrorOccurred := false
+	canceledOccurred := false
+	var checkpointErr error
+
+	for _, item := range workItems {
+		u := item.user
+		if item.alreadySynced {
+			syncedCount++
+			if u.TrafficLimitBytes > 0 && u.TrafficUsedBytes >= u.TrafficLimitBytes {
+				overQuotaCount++
+			}
+			continue
+		}
+
+		// Respect client/request cancellation BEFORE starting the next user's external mutations.
+		if err := ctx.Err(); err != nil {
+			canceledOccurred = true
+			failures = append(failures, PlanSyncUserFailure{
+				UserID:   u.ID,
+				Username: u.Username,
+				Error:    "请求已取消或超时，中止后续成员同步: " + err.Error(),
+			})
+			break
+		}
+
+		outcome := computeUserPlanEditOutcome(u, item.effectiveOldPlan, targetPlan, overrides[u.ID], snap, now)
+		extraDeletes := residualBindingsNotInTarget(userResiduals[u.ID], outcome.InboundDiff.NewUnique)
+		forceRetained := dirtyUsers[u.ID]
+		needsXUI := outcome.NeedsXUIReconcile || len(extraDeletes) > 0 || (forceRetained && len(outcome.InboundDiff.RetainedInboundIDs) > 0)
+		hasUserCleanup := len(userResiduals[u.ID]) > 0 || dirtyUsers[u.ID]
+
+		if !outcome.NeedsUserUpdate && !needsXUI && !hasUserCleanup && !outcome.PersistCustomTraffic && !outcome.PersistCustomDevice {
+			prevActive := userActivePlan[u.ID]
+			userActivePlan[u.ID] = targetPlan
+			if err := persistCheckpointDurable(""); err != nil {
+				userActivePlan[u.ID] = prevActive
+				dbErrorOccurred = true
+				checkpointErr = fmt.Errorf("保存同步检查点失败: %w", err)
+				s.logger.Error("persist plan sync checkpoint failed", "plan_id", id, "user", u.Username, "error", err)
+				failures = append(failures, PlanSyncUserFailure{
+					UserID:   u.ID,
+					Username: u.Username,
+					Error:    checkpointErr.Error(),
+				})
+				break
+			}
+			syncedCount++
+			if outcome.OverQuota {
+				overQuotaCount++
+			}
+			continue
+		}
+
+		var recRes syncer.ReconcilePlanUserResult
+		xuiReconciled := false
+		if needsXUI && snap != nil && snap.XUIConfigured {
+			priorResidualSet := make(map[int]bool, len(userResiduals[u.ID]))
+			for _, b := range userResiduals[u.ID] {
+				priorResidualSet[b.InboundID] = true
+			}
+
+			reconcileOpts := syncer.ReconcilePlanUserOptions{
+				ExtraDeleteBindings: extraDeletes,
+				ForceUpdateRetained: forceRetained,
+				OnBeforeAddPhase: func(addedBindings []model.PlanInboundBinding) error {
+					prevRes := cloneBindings(userResiduals[u.ID])
+					userResiduals[u.ID] = mergeResidualBindings(userResiduals[u.ID], addedBindings)
+					if err := persistCheckpointDurable(""); err != nil {
+						userResiduals[u.ID] = prevRes
+						return err
+					}
+					return nil
+				},
+				OnAddPhaseRollbackResult: func(cleanedUpIDs []int, neverAttemptedIDs []int, retainedDirty bool) error {
+					removeSet := make(map[int]bool, len(cleanedUpIDs)+len(neverAttemptedIDs))
+					for _, cid := range cleanedUpIDs {
+						removeSet[cid] = true
+					}
+					for _, nid := range neverAttemptedIDs {
+						if !priorResidualSet[nid] {
+							removeSet[nid] = true
+						}
+					}
+					if len(removeSet) > 0 {
+						userResiduals[u.ID] = removeResidualInboundIDs(userResiduals[u.ID], removeSet)
+						if len(userResiduals[u.ID]) == 0 {
+							delete(userResiduals, u.ID)
+						}
+					}
+					if retainedDirty {
+						dirtyUsers[u.ID] = true
+					}
+					return persistCheckpointDurable("")
+				},
+				OnBeforeUpdatePhase: func() error {
+					prevDirty := dirtyUsers[u.ID]
+					dirtyUsers[u.ID] = true
+					if err := persistCheckpointDurable(""); err != nil {
+						if !prevDirty {
+							delete(dirtyUsers, u.ID)
+						}
+						return err
+					}
+					return nil
+				},
+				OnBeforeDeleteOldInbound: func(inboundID int, remUp, remDown int64) error {
+					prevPD, hadPD := userPendingDeletes[u.ID]
+					userPendingDeletes[u.ID] = store.PlanSyncPendingDelete{
+						InboundID: inboundID,
+						RawUp:     remUp,
+						RawDown:   remDown,
+					}
+					if err := persistCheckpointDurable(""); err != nil {
+						if hadPD {
+							userPendingDeletes[u.ID] = prevPD
+						} else {
+							delete(userPendingDeletes, u.ID)
+						}
+						return err
+					}
+					return nil
+				},
+				OnPersistSettledBeforeDelete: func(rawUp, rawDown int64, deletedInboundID int) error {
+					prevPlan := userActivePlan[u.ID]
+					prevPD, hadPD := userPendingDeletes[u.ID]
+					if deletedInboundID > 0 {
+						userActivePlan[u.ID] = syncer.RemoveInboundFromPlan(userActivePlan[u.ID], deletedInboundID)
+						delete(userPendingDeletes, u.ID)
+					}
+					cp := buildCheckpointFromState("")
+					dctx, dcancel := durableDBContext(ctx)
+					err := s.store.CommitPlanSyncUserTrafficAndState(
+						dctx, u.ID,
+						outcome.Updated.TrafficUpBytes, outcome.Updated.TrafficDownBytes,
+						rawUp, rawDown,
+						cp,
+					)
+					dcancel()
+					if err != nil {
+						userActivePlan[u.ID] = prevPlan
+						if hadPD {
+							userPendingDeletes[u.ID] = prevPD
+						}
+						return err
+					}
+					checkpointOnDisk = cp != nil && !cp.IsEmpty()
+					return nil
+				},
+				OnResidualInboundDeleted: func(deletedInboundID int) error {
+					prevRes := cloneBindings(userResiduals[u.ID])
+					userResiduals[u.ID] = removeResidualInboundIDs(userResiduals[u.ID], map[int]bool{deletedInboundID: true})
+					if len(userResiduals[u.ID]) == 0 {
+						delete(userResiduals, u.ID)
+					}
+					if err := persistCheckpointDurable(""); err != nil {
+						userResiduals[u.ID] = prevRes
+						return err
+					}
+					return nil
+				},
+			}
+
+			var recErr error
+			recRes, recErr = s.syncer.ReconcileUserForPlanEditWithOptions(
+				ctx, snap, u, outcome.Updated, item.effectiveOldPlan, targetPlan, reconcileOpts,
+			)
+			if recErr != nil {
+				if recRes.CheckpointErr != nil {
+					dbErrorOccurred = true
+					checkpointErr = recRes.CheckpointErr
+					s.logger.Error("checkpoint persistence failed during 3x-ui reconcile", "plan_id", id, "user", u.Username, "error", recErr)
+				} else if errors.Is(recErr, context.Canceled) || errors.Is(recErr, context.DeadlineExceeded) || ctx.Err() != nil {
+					canceledOccurred = true
+					s.logger.Warn("sync user during plan edit canceled", "plan_id", id, "user", u.Username, "error", recErr)
+				} else {
+					s.logger.Warn("sync user during plan edit failed", "plan_id", id, "user", u.Username, "error", recErr)
+				}
+				failures = append(failures, PlanSyncUserFailure{
+					UserID:   u.ID,
+					Username: u.Username,
+					Error:    recErr.Error(),
+				})
+				break
+			}
+			xuiReconciled = true
+		}
+
+		// Atomically commit this user's DB fields, legacy quota override, and updated plan_sync_state
+		// using a detached durable context so a client disconnect cannot drop completed progress.
+		prevActive := userActivePlan[u.ID]
+		prevRes := cloneBindings(userResiduals[u.ID])
+		prevDirty := dirtyUsers[u.ID]
+		prevPD, hadPD := userPendingDeletes[u.ID]
+
+		userActivePlan[u.ID] = targetPlan
+		delete(userResiduals, u.ID)
+		delete(dirtyUsers, u.ID)
+		delete(userPendingDeletes, u.ID)
+		cp := buildCheckpointFromState("")
+
+		commitReq := store.PlanSyncUserCommit{
+			PlanID:               id,
+			UpdateUser:           outcome.NeedsUserUpdate || (xuiReconciled && (outcome.Settled || outcome.InboundDiff.HasInboundSetChange())),
+			User:                 outcome.Updated,
+			UpdateTrafficAndRaw:  xuiReconciled && (outcome.Settled || outcome.InboundDiff.HasInboundSetChange()),
+			RawTrafficUp:         recRes.RawTrafficUp,
+			RawTrafficDown:       recRes.RawTrafficDown,
+			PersistQuotaOverride: outcome.PersistCustomTraffic || outcome.PersistCustomDevice,
+			CustomTrafficLimit:   outcome.HasCustomTraffic,
+			CustomDeviceLimit:    outcome.HasCustomDevice,
+			Checkpoint:           cp,
+			DeleteCheckpoint:     cp == nil && checkpointOnDisk,
+		}
+		dctx, dcancel := durableDBContext(ctx)
+		saveErr := s.store.CommitPlanSyncUserCompletion(dctx, commitReq)
+		dcancel()
+		if saveErr != nil {
+			userActivePlan[u.ID] = prevActive
+			if len(prevRes) > 0 {
+				userResiduals[u.ID] = prevRes
+			}
+			if prevDirty {
+				dirtyUsers[u.ID] = true
+			}
+			if hadPD {
+				userPendingDeletes[u.ID] = prevPD
+			}
+			dbErrorOccurred = true
+			checkpointErr = saveErr
+			s.logger.Error("atomic commit user & sync checkpoint failed", "plan_id", id, "user", u.Username, "error", saveErr)
+			failures = append(failures, PlanSyncUserFailure{
+				UserID:   u.ID,
+				Username: u.Username,
+				Error:    "保存本地成员记录或同步检查点失败: " + saveErr.Error(),
+			})
+			break
+		}
+		checkpointOnDisk = cp != nil && !cp.IsEmpty()
+
+		syncedCount++
+		if outcome.OverQuota {
+			overQuotaCount++
 		}
 	}
 
@@ -778,66 +1126,110 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		}
 
 		lastErr := fmt.Sprintf("%s: %s", failures[0].Username, failures[0].Error)
-		if cp := buildCheckpointFromActivePlans(lastErr); cp != nil {
-			_ = s.store.SavePlanSyncState(ctx, *cp)
-		} else {
-			_ = s.store.DeletePlanSyncState(ctx, id)
+		if checkpointErr == nil {
+			if err := persistCheckpointDurable(lastErr); err != nil {
+				dbErrorOccurred = true
+				checkpointErr = err
+				s.logger.Error("persist final failure checkpoint failed", "plan_id", id, "error", err)
+			}
 		}
 
 		statusLabel := "failed"
 		if syncedCount > 0 {
 			statusLabel = "partial_failure"
 		}
+		retryable := !dbErrorOccurred && checkpointErr == nil
 		httpStatus := http.StatusBadGateway
-		if dbErrorOccurred {
+		if !retryable {
 			httpStatus = http.StatusInternalServerError
+		} else if canceledOccurred {
+			httpStatus = http.StatusGatewayTimeout
 		}
-		errMsg := fmt.Sprintf(
-			"同步绑定成员失败（已同步 %d/%d，失败 %d，未处理 %d）：%s。套餐尚未最终提交，修复原因后可直接重试保存以继续同步剩余成员。",
-			syncedCount, len(users), failedCount, pendingCount, lastErr,
-		)
+
+		var errMsg string
+		if !retryable {
+			cpDetail := lastErr
+			if checkpointErr != nil {
+				cpDetail = checkpointErr.Error()
+			}
+			errMsg = fmt.Sprintf(
+				"同步绑定成员失败且本地数据库或检查点写入异常（已同步 %d/%d，失败 %d，未处理 %d）：%s。无法保证直接重试安全，请先排查数据库错误并核对 3x-ui 与成员状态后再决定是否重试。",
+				syncedCount, len(users), failedCount, pendingCount, cpDetail,
+			)
+		} else if canceledOccurred {
+			errMsg = fmt.Sprintf(
+				"同步绑定成员中途请求取消或超时（已可靠保存 %d/%d，中止 %d，未处理 %d）：%s。已完成成员的有效套餐与结算基线已持久化，可重试原保存请求继续同步剩余成员。",
+				syncedCount, len(users), failedCount, pendingCount, lastErr,
+			)
+		} else {
+			errMsg = fmt.Sprintf(
+				"同步绑定成员失败（已同步 %d/%d，失败 %d，未处理 %d）：%s。套餐尚未最终提交，已完成进度已可靠保存，修复原因后可重试保存以继续同步剩余成员或退回原套餐。",
+				syncedCount, len(users), failedCount, pendingCount, lastErr,
+			)
+		}
+
+		summary := PlanSyncSummary{
+			Status:            statusLabel,
+			Retryable:         retryable,
+			AffectedUsers:     len(users),
+			SyncedUsers:       syncedCount,
+			FailedUsers:       failedCount,
+			PendingUsers:      pendingCount,
+			OverQuotaUsers:    overQuotaCount,
+			AddedInboundIDs:   topDiff.AddedInboundIDs,
+			RemovedInboundIDs: topDiff.RemovedInboundIDs,
+			Failures:          failures,
+		}
+		if checkpointErr != nil {
+			summary.CheckpointError = checkpointErr.Error()
+		}
 		writeJSON(w, httpStatus, map[string]any{
 			"error": errMsg,
-			"sync": PlanSyncSummary{
-				Status:            statusLabel,
-				Retryable:         true,
-				AffectedUsers:     len(users),
-				SyncedUsers:       syncedCount,
-				FailedUsers:       failedCount,
-				PendingUsers:      pendingCount,
-				OverQuotaUsers:    overQuotaCount,
-				AddedInboundIDs:   topDiff.AddedInboundIDs,
-				RemovedInboundIDs: topDiff.RemovedInboundIDs,
-				Failures:          failures,
-			},
+			"sync":  summary,
 		})
 		return
 	}
 
-	// All bound users succeeded -> commit the updated plan and clear any sync checkpoint.
-	updatedPlan, err := s.store.UpdatePlan(ctx, targetPlan)
+	// All bound users succeeded -> atomically publish updated plan and delete sync checkpoint
+	// using a detached durable context so a late client disconnect never leaves an unfinalized plan.
+	dctx, dcancel := durableDBContext(ctx)
+	updatedPlan, err := s.store.CommitPlanSyncFinal(dctx, targetPlan)
+	dcancel()
 	if err != nil {
-		// Preserve checkpoint if users were already synced to targetPlan so retry can still finish committing.
-		if cp := buildCheckpointFromActivePlans(err.Error()); cp != nil {
-			_ = s.store.SavePlanSyncState(ctx, *cp)
-		}
+		s.logger.Error("atomic final plan publish and checkpoint cleanup failed", "plan_id", id, "error", err)
+		statusCode := http.StatusInternalServerError
+		errText := fmt.Sprintf("所有绑定成员已同步，但发布套餐或清理同步检查点失败（套餐未发布、检查点已保留）：%s。请先排查数据库错误后再重试。", err.Error())
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "套餐不存在")
-			return
+			statusCode = http.StatusNotFound
+			errText = "套餐不存在"
+		} else if errors.Is(err, store.ErrConflict) {
+			statusCode = http.StatusConflict
+			errText = "同名套餐已存在"
+		} else if errors.Is(err, model.ErrInvalidTrafficRate) {
+			statusCode = http.StatusBadRequest
+			errText = err.Error()
 		}
-		if errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "同名套餐已存在")
-			return
+		statusLabel := "failed"
+		if syncedCount > 0 {
+			statusLabel = "partial_failure"
 		}
-		if errors.Is(err, model.ErrInvalidTrafficRate) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "更新套餐失败: "+err.Error())
+		writeJSON(w, statusCode, map[string]any{
+			"error": errText,
+			"sync": PlanSyncSummary{
+				Status:            statusLabel,
+				Retryable:         false,
+				CheckpointError:   err.Error(),
+				AffectedUsers:     len(users),
+				SyncedUsers:       syncedCount,
+				FailedUsers:       0,
+				PendingUsers:      0,
+				OverQuotaUsers:    overQuotaCount,
+				AddedInboundIDs:   topDiff.AddedInboundIDs,
+				RemovedInboundIDs: topDiff.RemovedInboundIDs,
+			},
+		})
 		return
 	}
-
-	_ = s.store.DeletePlanSyncState(ctx, id)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"plan": updatedPlan,
@@ -868,23 +1260,25 @@ func sortedInt64Keys(m map[int64]bool) []int64 {
 	return out
 }
 
-// persistQuotaOverridesAfterAdminUserUpdate keeps user_quota_overrides aligned with explicit
-// admin member edits and single-member plan switches without altering existing plan-switch semantics.
-func (s *Server) persistQuotaOverridesAfterAdminUserUpdate(
+// computeQuotaOverridesAfterAdminUserUpdate computes the updated custom_traffic_limit and
+// custom_device_limit flags for PUT /api/admin/users/{id}.
+// Sending unchanged plan-default values alongside unrelated edits (such as status or extend_days)
+// will NOT permanently detach an inheriting member from their plan, while intentionally customized
+// values (differing from the plan default or already marked custom) are preserved.
+func (s *Server) computeQuotaOverridesAfterAdminUserUpdate(
 	ctx context.Context,
-	existing model.User,
+	existing, updated model.User,
 	oldPlan, newPlan *model.Plan,
 	planChanged, applyDefaults bool,
-	explicitTraffic, explicitDevice bool,
-) {
+	explicitCustomTraffic, explicitCustomDevice *bool,
+) (customTraffic, customDevice bool, err error) {
 	prev, err := s.store.GetUserQuotaOverride(ctx, existing.ID)
 	if err != nil {
-		s.logger.Warn("read user quota override failed", "user", existing.Username, "error", err)
-		return
+		return false, false, err
 	}
 
-	customTraffic := prev.CustomTrafficLimit
-	customDevice := prev.CustomDeviceLimit
+	customTraffic = prev.CustomTrafficLimit
+	customDevice = prev.CustomDeviceLimit
 	if !planChanged && oldPlan != nil {
 		if existing.TrafficLimitBytes != oldPlan.TrafficLimitBytes() {
 			customTraffic = true
@@ -894,21 +1288,22 @@ func (s *Server) persistQuotaOverridesAfterAdminUserUpdate(
 		}
 	}
 	if applyDefaults && newPlan != nil {
-		if !explicitTraffic {
-			customTraffic = false
+		customTraffic = false
+		customDevice = false
+	}
+	if newPlan != nil {
+		if updated.TrafficLimitBytes != newPlan.TrafficLimitBytes() {
+			customTraffic = true
 		}
-		if !explicitDevice {
-			customDevice = false
+		if updated.DeviceLimit != newPlan.DeviceLimit {
+			customDevice = true
 		}
 	}
-	if explicitTraffic {
-		customTraffic = true
+	if explicitCustomTraffic != nil {
+		customTraffic = *explicitCustomTraffic
 	}
-	if explicitDevice {
-		customDevice = true
+	if explicitCustomDevice != nil {
+		customDevice = *explicitCustomDevice
 	}
-
-	if err := s.store.SetUserQuotaOverride(ctx, existing.ID, customTraffic, customDevice); err != nil {
-		s.logger.Warn("save user quota override failed", "user", existing.Username, "error", err)
-	}
+	return customTraffic, customDevice, nil
 }

@@ -76,6 +76,7 @@ type planSyncMockXUI struct {
 	mu           sync.Mutex
 	inbounds     []int
 	clients      map[string]*fakeClientState
+	failAddOn    map[string]bool
 	failDeleteOn map[string]bool
 	bumpOnList   map[string]int64 // optional live traffic bump on 2nd ListInbounds
 	listCalls    int
@@ -88,6 +89,7 @@ func newPlanSyncMockXUI(inbounds []int) *planSyncMockXUI {
 	return &planSyncMockXUI{
 		inbounds:     inbounds,
 		clients:      make(map[string]*fakeClientState),
+		failAddOn:    make(map[string]bool),
 		failDeleteOn: make(map[string]bool),
 		bumpOnList:   make(map[string]int64),
 	}
@@ -149,6 +151,12 @@ func (m *planSyncMockXUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			inID = body.InboundIds[0]
 		}
 		m.mu.Lock()
+		if m.failAddOn[body.Client.Email] {
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"success":false,"msg":"injected add failure"}`))
+			return
+		}
 		m.clients[body.Client.Email] = &fakeClientState{
 			InboundID:  inID,
 			Email:      body.Client.Email,
@@ -451,5 +459,119 @@ func TestSyncOnceRespectsPendingPlanSyncState(t *testing.T) {
 	}
 	if bobAfter.TrafficUsedBytes != 10*MB || bobAfter.RawTrafficDownBytes != 10*MB {
 		t.Fatalf("bob split-plan sync mismatch: used=%d raw=%d (want 10MB/10MB)", bobAfter.TrafficUsedBytes, bobAfter.RawTrafficDownBytes)
+	}
+}
+
+func TestReconcileUserForPlanEditWithOptions_MidAddCleanupAndResidualDelete(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "reconcile_opts.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	mock := newPlanSyncMockXUI([]int{1, 2, 3, 4, 5})
+	ts := httptest.NewServer(mock)
+	defer ts.Close()
+
+	settings := store.DefaultSiteSettings()
+	settings.XUI = model.XUIConfig{
+		BaseURL:    ts.URL,
+		AuthMode:   model.XUIAuthBearer,
+		APIToken:   "tok",
+		APIVersion: model.XUIAPIVersionV3,
+	}
+	_ = st.SaveSiteSettings(ctx, settings)
+
+	const MB int64 = 1024 * 1024
+	oldPlan := model.Plan{
+		ID:              1,
+		TrafficLimitGB:  100,
+		TrafficRate:     1.0,
+		DeviceLimit:     3,
+		ResetCycle:      model.ResetCycleMonthly,
+		InboundBindings: []model.PlanInboundBinding{{InboundID: 1}, {InboundID: 2}},
+	}
+	newPlan := oldPlan
+	newPlan.InboundBindings = []model.PlanInboundBinding{{InboundID: 1}, {InboundID: 4}, {InboundID: 5}}
+
+	u := model.User{
+		ID:                  1,
+		Username:            "opt_u",
+		Status:              model.UserStatusActive,
+		ClientUUID:          "uuid-opt",
+		SubToken:            "tok-opt",
+		XUIEmail:            "opt_u",
+		DeviceLimit:         3,
+		RawTrafficDownBytes: 10 * MB,
+	}
+
+	mock.mu.Lock()
+	mock.clients["opt_u-in1"] = &fakeClientState{InboundID: 1, Email: "opt_u-in1", UUID: u.ClientUUID, Enable: true, LimitIP: 1, Down: 6 * MB}
+	mock.clients["opt_u-in2"] = &fakeClientState{InboundID: 2, Email: "opt_u-in2", UUID: u.ClientUUID, Enable: true, LimitIP: 3, Down: 4 * MB}
+	mock.failAddOn["opt_u-in5"] = true
+	mock.mu.Unlock()
+
+	sy := syncer.New(st, time.Minute, nil)
+	snap1, err := sy.LoadPlanSyncSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("load snap1: %v", err)
+	}
+
+	var preAdded []int
+	var cleanedIDs []int
+	_, err = sy.ReconcileUserForPlanEditWithOptions(ctx, snap1, u, u, oldPlan, newPlan, syncer.ReconcilePlanUserOptions{
+		OnBeforeAddPhase: func(added []model.PlanInboundBinding) error {
+			for _, b := range added {
+				preAdded = append(preAdded, b.InboundID)
+			}
+			return nil
+		},
+		OnAddPhaseRollbackResult: func(cleaned []int, _ []int, _ bool) error {
+			cleanedIDs = append(cleanedIDs, cleaned...)
+			return nil
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected add failure on opt_u-in5")
+	}
+	if !reflect.DeepEqual(preAdded, []int{4, 5}) || !reflect.DeepEqual(cleanedIDs, []int{4}) {
+		t.Fatalf("expected preAdded=[4,5] and cleanedIDs=[4], got pre=%v cleaned=%v", preAdded, cleanedIDs)
+	}
+	mock.mu.Lock()
+	if _, leaked := mock.clients["opt_u-in4"]; leaked {
+		mock.mu.Unlock()
+		t.Fatalf("opt_u-in4 should have been immediately deleted during add-phase rollback")
+	}
+	// Seed residual opt_u-in4 with 50MB counter and verify rollback ExtraDeleteBindings + ForceUpdateRetained
+	// deletes opt_u-in4, restores opt_u-in1 LimitIP=3, and preserves oldPlan's 10MB raw baseline!
+	mock.clients["opt_u-in4"] = &fakeClientState{InboundID: 4, Email: "opt_u-in4", UUID: u.ClientUUID, Enable: true, LimitIP: 1, Down: 50 * MB}
+	mock.mu.Unlock()
+
+	snap2, err := sy.LoadPlanSyncSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("load snap2: %v", err)
+	}
+	var deletedResiduals []int
+	recRes, err := sy.ReconcileUserForPlanEditWithOptions(ctx, snap2, u, u, oldPlan, oldPlan, syncer.ReconcilePlanUserOptions{
+		ExtraDeleteBindings: []model.PlanInboundBinding{{InboundID: 4}},
+		ForceUpdateRetained: true,
+		OnResidualInboundDeleted: func(id int) error {
+			deletedResiduals = append(deletedResiduals, id)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("rollback reconcile failed: %v", err)
+	}
+	if !reflect.DeepEqual(deletedResiduals, []int{4}) || recRes.RawTrafficDown != 10*MB {
+		t.Fatalf("expected deletedResiduals=[4] and rawDown=10MB, got del=%v raw=%d", deletedResiduals, recRes.RawTrafficDown)
+	}
+	mock.mu.Lock()
+	_, has4 := mock.clients["opt_u-in4"]
+	lip1 := mock.clients["opt_u-in1"].LimitIP
+	mock.mu.Unlock()
+	if has4 || lip1 != 3 {
+		t.Fatalf("expected residual in4 deleted and in1 limitIp restored to 3, got has4=%v lip1=%d", has4, lip1)
 	}
 }

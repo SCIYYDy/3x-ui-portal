@@ -110,7 +110,17 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	if u.PlanID != nil {
 		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
 		if err == nil {
-			plan = s.effectivePlanForUser(r.Context(), u, plan)
+			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, plan)
+			if cpErr != nil {
+				s.logger.Error("read plan sync state for subscription failed", "user", u.Username, "plan_id", plan.ID, "error", cpErr)
+				http.Error(w, "plan sync state unavailable", http.StatusInternalServerError)
+				return
+			}
+			plan = eff
+		} else if !errors.Is(err, store.ErrNotFound) {
+			s.logger.Error("read plan for subscription failed", "user", u.Username, "plan_id", *u.PlanID, "error", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
 		}
 		if err == nil && len(plan.InboundBindings) > 0 {
 			cli, cliErr := xui.NewClient(settings.XUI)

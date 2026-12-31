@@ -157,6 +157,8 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 	}
 	pendingSyncs, err := s.store.ListPlanSyncStates(ctx)
 	if err != nil {
+		report.Errors = append(report.Errors, fmt.Sprintf("list plan sync states: %v", err))
+		s.saveReport(report)
 		return report, err
 	}
 
@@ -173,7 +175,17 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 		if !hasPlan {
 			continue
 		}
-		plan = EffectivePlanForUser(u, plan, pendingSyncs[plan.ID])
+		pending := pendingSyncs[plan.ID]
+		if pending != nil {
+			var pdErr error
+			u, plan, _, pdErr = s.ReconcilePendingDeleteForUser(ctx, u, plan, pending, inboundMap)
+			if pdErr != nil {
+				report.Errors = append(report.Errors, fmt.Sprintf("reconcile pending delete %s: %v", u.Username, pdErr))
+				continue
+			}
+		} else {
+			plan = EffectivePlanForUser(u, plan, nil)
+		}
 		report.SyncedUsers++
 
 		// 1. Check scheduled periodic reset (when not expired and not manually disabled)

@@ -1751,10 +1751,12 @@ func TestPlanSync_AdditionalEdgeCases_UnlimitedEmptyBindingsFlowSelfHealAnd3WayR
 	uInh, _ := env.registerMember(planEmpty.ID, "edge_inh")
 	uCustomUnlim, _ := env.registerMember(planEmpty.ID, "edge_unlim")
 
-	// Pin uCustomUnlim to explicit custom 0 GB & custom 0 devices
+	// Pin uCustomUnlim to explicit custom 0 GB & custom 0 devices (matching current plan default requires explicit custom_* flags)
 	resp, raw := doJSONReq(t, env.adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/users/%d", env.portalTS.URL, uCustomUnlim.ID), map[string]any{
-		"traffic_limit_gb": 0,
-		"device_limit":     0,
+		"traffic_limit_gb":     0,
+		"device_limit":         0,
+		"custom_traffic_limit": true,
+		"custom_device_limit":  true,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pin custom unlimited (%d): %s", resp.StatusCode, string(raw))

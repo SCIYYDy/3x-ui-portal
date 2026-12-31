@@ -108,9 +108,18 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 	nodeCount := 0
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
-			dto := toMemberPlanDTO(p)
+			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, p)
+			if cpErr != nil {
+				s.logger.Error("read plan sync state in member dashboard failed", "user", u.Username, "plan_id", p.ID, "error", cpErr)
+				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
+				return
+			}
+			dto := toMemberPlanDTO(eff)
 			plan = &dto
-			nodeCount = len(p.InboundBindings)
+			nodeCount = len(eff.InboundBindings)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "读取套餐配置失败")
+			return
 		}
 	}
 
@@ -162,7 +171,16 @@ func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
 	if u.PlanID != nil {
 		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
 		if err == nil {
-			plan = s.effectivePlanForUser(r.Context(), u, plan)
+			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, plan)
+			if cpErr != nil {
+				s.logger.Error("read plan sync state in member reset-sub failed", "user", u.Username, "plan_id", plan.ID, "error", cpErr)
+				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
+				return
+			}
+			plan = eff
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "读取套餐配置失败")
+			return
 		}
 		if err == nil && len(plan.InboundBindings) > 0 {
 			if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, plan); err != nil {
