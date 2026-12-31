@@ -19,9 +19,9 @@
       </div>
     </div>
 
-    <!-- 分组 1：精简概览（默认） -->
+    <!-- 分组 1：概览（运行状态、同步、四项核心指标 + 完整流量监控图表与操作） -->
     <div v-show="activeTab === 'overview'" data-testid="overview-panel-overview">
-      <div v-if="loading && !overview" class="card" style="color: var(--text-muted);">加载统计概览中...</div>
+      <div v-if="loading && !overview" class="card" style="color: var(--text-muted); margin-bottom: 12px;">加载统计概览中...</div>
       <template v-else-if="overview">
         <!-- 首行：全宽 3X-UI 同款状态操作条卡片 -->
         <div class="status-bar-card">
@@ -165,18 +165,12 @@
           </div>
         </div>
       </template>
+
+      <!-- 网卡流量监控与来源溯源（与概览合并呈现，切换分组以 v-show 保活不重复请求） -->
+      <TrafficMonitorCard v-if="tabState.visited.overview" />
     </div>
 
-    <!-- 分组 2：流量监控（首次切换懒挂载，切换保留状态与时段筛选，隐藏不堆叠加载） -->
-    <div
-      v-if="tabState.visited.traffic"
-      v-show="activeTab === 'traffic'"
-      data-testid="overview-panel-traffic"
-    >
-      <TrafficMonitorCard />
-    </div>
-
-    <!-- 分组 3：本机 IP 防护（首次切换懒挂载，切换保留搜索/筛选/展开状态，隐藏停用定时器） -->
+    <!-- 分组 2：本机 IP 防护（首次切换懒挂载，切换保留搜索/筛选/展开状态，隐藏停用定时器） -->
     <div
       v-if="tabState.visited['ip-guard']"
       v-show="activeTab === 'ip-guard'"
@@ -185,7 +179,7 @@
       <IPGuardCard :active="activeTab === 'ip-guard'" />
     </div>
 
-    <!-- 分组 4：节点探测（独立功能页） -->
+    <!-- 分组 3：节点探测（独立功能页） -->
     <div v-show="activeTab === 'probe'" data-testid="overview-panel-probe">
       <div class="card">
         <div class="card-header">

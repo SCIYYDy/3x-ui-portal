@@ -13,7 +13,7 @@ export interface ManualBanFormState {
   reason: string
 }
 
-export type OverviewTabKey = 'overview' | 'traffic' | 'ip-guard' | 'probe'
+export type OverviewTabKey = 'overview' | 'ip-guard' | 'probe'
 
 export interface OverviewTabItem {
   key: OverviewTabKey
@@ -22,7 +22,6 @@ export interface OverviewTabItem {
 
 export const OVERVIEW_TABS: readonly OverviewTabItem[] = [
   { key: 'overview', label: '概览' },
-  { key: 'traffic', label: '流量监控' },
   { key: 'ip-guard', label: 'IP 防护' },
   { key: 'probe', label: '节点探测' },
 ]
@@ -31,7 +30,10 @@ export function resolveOverviewTab(raw?: unknown): OverviewTabKey {
   const val = Array.isArray(raw) ? raw[0] : raw
   if (typeof val === 'string') {
     const normalized = val.trim().toLowerCase()
-    if (normalized === 'overview' || normalized === 'traffic' || normalized === 'ip-guard' || normalized === 'probe') {
+    if (normalized === 'overview' || normalized === 'traffic') {
+      return 'overview'
+    }
+    if (normalized === 'ip-guard' || normalized === 'probe') {
       return normalized
     }
   }
@@ -49,7 +51,6 @@ export function createOverviewTabState(initial?: unknown): OverviewTabState {
     active,
     visited: {
       overview: active === 'overview',
-      traffic: active === 'traffic',
       'ip-guard': active === 'ip-guard',
       probe: active === 'probe',
     },
