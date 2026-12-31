@@ -1,19 +1,30 @@
 <template>
   <div class="app-layout" :class="{ 'sider-is-collapsed': uiState.siderCollapsed }">
-    <!-- 移动端抽屉遮罩 -->
+    <!-- 移动端抽屉遮罩（防误关闭：遮罩点击/外部触控/拖出松开/Esc 均不关闭，仅右上角 × 或正常导航关闭） -->
     <div
       v-if="mobileDrawerOpen"
       class="sider-backdrop"
-      @click="mobileDrawerOpen = false"
+      data-drawer-backdrop
+      @click.self.stop
+      @mousedown.self.stop
+      @mouseup.self.stop
+      @pointerdown.self.stop
+      @pointerup.self.stop
+      @touchstart.self.stop
+      @touchend.self.stop
     />
 
     <!-- 左侧固定侧边栏（严格对齐 3X-UI v3.12.0） -->
     <aside
+      ref="drawerAsideRef"
       class="app-sider"
       :class="{
         'is-collapsed': uiState.siderCollapsed,
         'is-mobile-open': mobileDrawerOpen,
       }"
+      :aria-modal="mobileDrawerOpen ? 'true' : undefined"
+      :role="mobileDrawerOpen ? 'dialog' : undefined"
+      data-mobile-drawer
     >
       <!-- 顶部 54px 品牌与极简图标行 -->
       <div class="sider-header">
@@ -96,10 +107,13 @@
           </button>
 
           <button
+            ref="drawerCloseBtnRef"
             type="button"
             class="sider-icon-btn mobile-only"
             aria-label="关闭菜单"
-            @click="mobileDrawerOpen = false"
+            title="关闭菜单"
+            data-drawer-close-btn
+            @click="closeMobileDrawer"
           >
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M18 6L6 18" />
@@ -335,10 +349,11 @@
       <!-- 移动端顶部抽屉栏（< 900px 可见） -->
       <header class="mobile-topbar">
         <button
+          ref="drawerOpenBtnRef"
           type="button"
           class="mobile-menu-btn"
           aria-label="打开导航菜单"
-          @click="mobileDrawerOpen = true"
+          @click="openMobileDrawer"
         >
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="3" y1="6" x2="21" y2="6" />
@@ -402,14 +417,26 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { authState, logout, showToast } from '../stores/auth'
 import { toggleSiderCollapsed, toggleTheme, uiState } from '../stores/ui'
+import {
+  computeFocusTrapTarget,
+  getFocusableElements,
+  isNativePopupControl,
+  nextPanelLayerId,
+  panelLayerStack,
+} from '../utils/panelCloseGuard'
 
 const route = useRoute()
 const router = useRouter()
 const mobileDrawerOpen = ref(false)
+const drawerLayerId = nextPanelLayerId('drawer')
+const drawerAsideRef = ref<HTMLElement | null>(null)
+const drawerCloseBtnRef = ref<HTMLButtonElement | null>(null)
+const drawerOpenBtnRef = ref<HTMLButtonElement | null>(null)
+let drawerKeydownBound = false
 
 const isAdmin = computed(() => authState.user?.role === 'admin')
 
@@ -419,12 +446,82 @@ const displayBrandName = computed(() => {
   return name
 })
 
+function onDrawerWindowKeydown(e: KeyboardEvent) {
+  if (!mobileDrawerOpen.value) return
+  if (!panelLayerStack.isTopLayer(drawerLayerId)) return
+
+  if (e.key === 'Tab') {
+    const container = drawerAsideRef.value
+    if (!container) return
+    const focusables = getFocusableElements(container)
+    if (focusables.length === 0) return
+    const activeEl = document.activeElement as HTMLElement | null
+    const currentIdx = activeEl ? focusables.indexOf(activeEl) : -1
+    const targetIdx = computeFocusTrapTarget(focusables.length, currentIdx, e.shiftKey)
+    if (targetIdx !== null) {
+      e.preventDefault()
+      focusables[targetIdx].focus()
+    }
+    return
+  }
+
+  if (e.key !== 'Escape') return
+  if (isNativePopupControl(e.target as HTMLElement | null)) return
+  // Esc never closes the mobile navigation drawer
+  e.stopPropagation()
+}
+
+function bindDrawerKeydown() {
+  if (drawerKeydownBound || typeof window === 'undefined') return
+  window.addEventListener('keydown', onDrawerWindowKeydown)
+  drawerKeydownBound = true
+}
+
+function unbindDrawerKeydown() {
+  if (!drawerKeydownBound || typeof window === 'undefined') return
+  window.removeEventListener('keydown', onDrawerWindowKeydown)
+  drawerKeydownBound = false
+}
+
+function openMobileDrawer() {
+  mobileDrawerOpen.value = true
+}
+
+function closeMobileDrawer() {
+  const decision = panelLayerStack.evaluateClose(drawerLayerId, 'close_button')
+  if (decision.action !== 'close') return
+  mobileDrawerOpen.value = false
+}
+
+watch(mobileDrawerOpen, (isOpen, wasOpen) => {
+  if (isOpen && !wasOpen) {
+    panelLayerStack.register(drawerLayerId)
+    bindDrawerKeydown()
+    void nextTick(() => {
+      drawerCloseBtnRef.value?.focus()
+    })
+  } else if (!isOpen && wasOpen) {
+    panelLayerStack.unregister(drawerLayerId)
+    unbindDrawerKeydown()
+    if (drawerOpenBtnRef.value && drawerOpenBtnRef.value.isConnected) {
+      void nextTick(() => {
+        drawerOpenBtnRef.value?.focus()
+      })
+    }
+  }
+})
+
 watch(
   () => route.fullPath,
   () => {
     mobileDrawerOpen.value = false
   },
 )
+
+onBeforeUnmount(() => {
+  panelLayerStack.unregister(drawerLayerId)
+  unbindDrawerKeydown()
+})
 
 async function onLogout() {
   mobileDrawerOpen.value = false

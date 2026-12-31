@@ -87,14 +87,18 @@
     </div>
 
     <!-- 新建/编辑套餐弹窗 -->
-    <div v-if="showModal" class="modal-backdrop" @click.self="showModal = false">
-      <div class="modal-box wide">
-        <div class="modal-header">
-          <h3 class="modal-title">{{ editingId ? '编辑套餐' : '新建无金额套餐' }}</h3>
-          <button class="btn btn-sm" @click="showModal = false">关闭</button>
-        </div>
-
-        <form novalidate @submit.prevent="onSave">
+    <PanelModal
+      :visible="showModal"
+      :title="editingId ? `编辑套餐 #${editingId}` : '新建无金额套餐'"
+      :dirty="isFormDirty"
+      :busy="saving"
+      :saved-message="savedMessage"
+      box-class="wide"
+      test-id="admin-plan-form-modal"
+      @close="closeModal"
+    >
+      <form novalidate @submit.prevent="onSave">
+        <fieldset :disabled="saving || createdWithoutId" class="panel-form-fieldset">
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">套餐名称</label>
@@ -331,21 +335,32 @@
           </div>
 
           <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-            <button type="button" class="btn" @click="showModal = false">取消</button>
-            <button class="btn btn-primary" :disabled="saving">{{ saving ? '保存中...' : '保存套餐' }}</button>
+            <button class="btn btn-primary" :disabled="saving || createdWithoutId">
+              {{
+                saving
+                  ? '保存中...'
+                  : createdWithoutId
+                    ? '已创建（请关闭后重新进入编辑）'
+                    : editingId
+                      ? '保存修改'
+                      : '保存套餐'
+              }}
+            </button>
           </div>
-        </form>
-      </div>
-    </div>
+        </fieldset>
+      </form>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Plan, PlanInboundBinding, XUIInboundSummary } from '../../types'
 import { resetCycleLabel } from '../../utils/format'
+import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
 
 const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
 const cachedInbounds = peekApiCache<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
@@ -356,7 +371,10 @@ const keyword = ref('')
 const showModal = ref(false)
 const showBatchPanel = ref(false)
 const editingId = ref<number | null>(null)
+const createdWithoutId = ref(false)
 const saving = ref(false)
+const savedMessage = ref('')
+const cleanSnapshot = ref('')
 
 const batch = reactive({
   inbound_id: 1,
@@ -418,6 +436,49 @@ const draft = reactive<{
 })
 
 const trafficRateInput = ref('1')
+
+function serializePlanMainDraft(): string {
+  return serializeBaseline({
+    name: draft.name,
+    description: draft.description,
+    traffic_limit_gb: draft.traffic_limit_gb,
+    valid_days: draft.valid_days,
+    device_limit: draft.device_limit,
+    reset_cycle: draft.reset_cycle,
+    traffic_rate_input: trafficRateInput.value,
+    inbound_bindings: draft.inbound_bindings.map((b) => ({ ...b })),
+  })
+}
+
+const currentPlanMainSnapshot = computed(() => serializePlanMainDraft())
+
+// Unapplied batch CF hosts text is NEVER submitted by the main form save; keep it dirty until appended or cleared.
+const hasUnappliedBatchInput = computed(() => batch.hosts_text.trim().length > 0)
+
+const isMainFormDirty = computed(
+  () => showModal.value && cleanSnapshot.value !== '' && currentPlanMainSnapshot.value !== cleanSnapshot.value,
+)
+
+const isFormDirty = computed(() => isMainFormDirty.value || (showModal.value && hasUnappliedBatchInput.value))
+
+watch([currentPlanMainSnapshot, () => batch.hosts_text], ([nextMain, nextBatch], [prevMain, prevBatch]) => {
+  if (
+    showModal.value &&
+    savedMessage.value &&
+    ((nextMain !== prevMain && nextMain !== cleanSnapshot.value) || (nextBatch !== prevBatch && nextBatch.trim().length > 0))
+  ) {
+    savedMessage.value = ''
+  }
+})
+
+function closeModal() {
+  showModal.value = false
+  showBatchPanel.value = false
+  createdWithoutId.value = false
+  batch.hosts_text = ''
+  savedMessage.value = ''
+  cleanSnapshot.value = ''
+}
 
 function parseTrafficRate(raw: string): { valid: boolean; value: number; error: string } {
   const s = (raw ?? '').trim()
@@ -488,7 +549,10 @@ async function fetchInbounds() {
 
 function openCreate() {
   editingId.value = null
+  createdWithoutId.value = false
   showBatchPanel.value = false
+  savedMessage.value = ''
+  batch.hosts_text = ''
   draft.name = ''
   draft.description = ''
   draft.traffic_limit_gb = 100
@@ -498,12 +562,16 @@ function openCreate() {
   draft.device_limit = 3
   draft.reset_cycle = 'monthly'
   draft.inbound_bindings = []
+  cleanSnapshot.value = serializePlanMainDraft()
   showModal.value = true
 }
 
 function openEdit(p: Plan) {
   editingId.value = p.id
+  createdWithoutId.value = false
   showBatchPanel.value = false
+  savedMessage.value = ''
+  batch.hosts_text = ''
   draft.name = p.name
   draft.description = p.description
   draft.traffic_limit_gb = p.traffic_limit_gb
@@ -514,6 +582,7 @@ function openEdit(p: Plan) {
   draft.device_limit = p.device_limit
   draft.reset_cycle = p.reset_cycle
   draft.inbound_bindings = (p.inbound_bindings || []).map((item) => normalizeBinding(item))
+  cleanSnapshot.value = serializePlanMainDraft()
   showModal.value = true
 }
 
@@ -631,6 +700,12 @@ function applyBatchAdd() {
 }
 
 async function onSave() {
+  if (saving.value) return
+  if (!editingId.value && createdWithoutId.value) {
+    showToast('套餐已创建但未返回可靠 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
+    return
+  }
+  savedMessage.value = ''
   if (!draft.name.trim()) {
     showToast('请输入套餐名称', 'error')
     return
@@ -664,16 +739,50 @@ async function onSave() {
   draft.traffic_limit_gb = limitGb
   draft.valid_days = validDays
   draft.device_limit = devLimit
+  trafficRateInput.value = String(Number(draft.traffic_rate.toFixed(1)))
+
+  const submittedMainSnapshot = serializePlanMainDraft()
+  const payload = {
+    name: draft.name,
+    description: draft.description,
+    traffic_limit_gb: draft.traffic_limit_gb,
+    traffic_rate: draft.traffic_rate,
+    valid_days: draft.valid_days,
+    device_limit: draft.device_limit,
+    reset_cycle: draft.reset_cycle,
+    inbound_bindings: draft.inbound_bindings.map((b) => ({ ...b })),
+  }
+
   saving.value = true
   try {
     if (editingId.value) {
-      await apiPut(`/api/admin/plans/${editingId.value}`, draft)
-      showToast('套餐已更新')
+      await apiPut<{ plan?: Plan }>(`/api/admin/plans/${editingId.value}`, payload)
+      cleanSnapshot.value = submittedMainSnapshot
+      if (serializePlanMainDraft() === submittedMainSnapshot && !hasUnappliedBatchInput.value) {
+        savedMessage.value = `套餐 #${editingId.value} 已保存，可继续编辑或点击右上角 × 关闭`
+      }
+      showToast(hasUnappliedBatchInput.value ? '套餐已更新（批量入口文本框仍有未追加内容）' : '套餐已更新')
     } else {
-      await apiPost('/api/admin/plans', draft)
-      showToast('套餐已创建')
+      const res = await apiPost<{ plan?: Plan }>('/api/admin/plans', payload)
+      if (isReliableEntityId(res?.plan?.id)) {
+        editingId.value = res.plan.id
+      } else {
+        createdWithoutId.value = true
+      }
+      cleanSnapshot.value = submittedMainSnapshot
+      if (serializePlanMainDraft() === submittedMainSnapshot && !hasUnappliedBatchInput.value) {
+        savedMessage.value = editingId.value
+          ? `套餐已创建（#${editingId.value}），继续修改并保存将更新此套餐`
+          : '套餐已创建，但服务端未返回套餐 ID；为防重复创建，请点击右上角 × 关闭后从列表重新进入编辑'
+      }
+      showToast(
+        createdWithoutId.value
+          ? '套餐已创建（未返回套餐 ID，请关闭后从列表重新进入编辑）'
+          : hasUnappliedBatchInput.value
+            ? '套餐已创建（批量入口文本框仍有未追加内容）'
+            : '套餐已创建',
+      )
     }
-    showModal.value = false
     await load()
   } catch (err: any) {
     showToast(err?.message || '保存失败', 'error')

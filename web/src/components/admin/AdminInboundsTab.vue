@@ -222,21 +222,25 @@
     </div>
 
     <!-- 新建 / 编辑入站弹窗 -->
-    <div v-if="formModal.visible" class="modal-backdrop" @click.self="formModal.visible = false">
-      <div class="modal-box wide">
-        <div class="modal-header">
-          <h3 class="modal-title">{{ formModal.editingId ? `编辑入站 #${formModal.editingId}` : '添加入站' }}</h3>
-          <button type="button" class="btn btn-sm" @click="formModal.visible = false">关闭</button>
-        </div>
+    <PanelModal
+      :visible="formModal.visible"
+      :title="formModal.editingId ? `编辑入站 #${formModal.editingId}` : '添加入站'"
+      :dirty="isFormDirty"
+      :busy="saving"
+      :saved-message="formModal.savedMessage"
+      box-class="wide"
+      test-id="admin-inbound-form-modal"
+      @close="closeFormModal"
+    >
+      <div
+        v-if="formModal.editingId"
+        style="margin-bottom: 12px; padding: 8px 12px; border-radius: 6px; background: var(--primary-soft); color: var(--primary); font-size: 12.5px;"
+      >
+        提示：保存编辑时后端会自动保留该入站下现有的全部成员客户端，不会影响团队成员已有节点。
+      </div>
 
-        <div
-          v-if="formModal.editingId"
-          style="margin-bottom: 12px; padding: 8px 12px; border-radius: 6px; background: var(--primary-soft); color: var(--primary); font-size: 12.5px;"
-        >
-          提示：保存编辑时后端会自动保留该入站下现有的全部成员客户端，不会影响团队成员已有节点。
-        </div>
-
-        <form @submit.prevent="onSubmitForm">
+      <form @submit.prevent="onSubmitForm">
+        <fieldset :disabled="saving || formModal.createdWithoutId" class="panel-form-fieldset">
           <!-- 基本配置 -->
           <div class="grid-3">
             <div class="form-group">
@@ -466,23 +470,32 @@
           </details>
 
           <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-            <button type="button" class="btn" @click="formModal.visible = false">取消</button>
-            <button class="btn btn-primary" :disabled="saving">
-              {{ saving ? '保存中...' : (formModal.editingId ? '保存修改' : '确认创建') }}
+            <button class="btn btn-primary" :disabled="saving || formModal.createdWithoutId">
+              {{
+                saving
+                  ? '保存中...'
+                  : formModal.createdWithoutId
+                    ? '已创建（请关闭后重新进入编辑）'
+                    : formModal.editingId
+                      ? '保存修改'
+                      : '确认创建'
+              }}
             </button>
           </div>
-        </form>
-      </div>
-    </div>
+        </fieldset>
+      </form>
+    </PanelModal>
 
     <!-- 删除二次确认 & 套餐引用保护弹窗 -->
-    <div v-if="deleteModal.target" class="modal-backdrop" @click.self="closeDeleteModal">
-      <div class="modal-box" style="max-width: 460px;">
-        <div class="modal-header">
-          <h3 class="modal-title">确认删除入站？</h3>
-          <button type="button" class="btn btn-sm" @click="closeDeleteModal">关闭</button>
-        </div>
-
+    <PanelModal
+      :visible="Boolean(deleteModal.target)"
+      title="确认删除入站？"
+      :busy="deleteModal.busy"
+      box-style="max-width: 460px;"
+      test-id="admin-inbound-delete-modal"
+      @close="closeDeleteModal"
+    >
+      <template v-if="deleteModal.target">
         <p style="margin-top: 0; color: var(--text-secondary); font-size: 13.5px;">
           即将从 3x-ui 删除入站
           <strong>#{{ deleteModal.target.id }} {{ deleteModal.target.remark || `端口 ${deleteModal.target.port}` }}</strong>
@@ -499,7 +512,6 @@
         </div>
 
         <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-          <button type="button" class="btn" @click="closeDeleteModal">取消</button>
           <router-link
             v-if="deleteModal.boundPlans.length > 0"
             to="/admin/plans"
@@ -527,17 +539,19 @@
             {{ deleteModal.busy ? '删除中...' : '确认删除' }}
           </button>
         </div>
-      </div>
-    </div>
+      </template>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import { ApiError, apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { XUIInboundSummary } from '../../types'
 import { formatBytes } from '../../utils/format'
+import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
 
 const cachedInbounds = peekApiCache<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
 const loading = ref(!cachedInbounds)
@@ -552,11 +566,16 @@ const formModal = reactive<{
   visible: boolean
   editingId: number | null
   editingSource: XUIInboundSummary | null
+  savedMessage: string
+  createdWithoutId: boolean
 }>({
   visible: false,
   editingId: null,
   editingSource: null,
+  savedMessage: '',
+  createdWithoutId: false,
 })
+const formCleanSnapshot = ref('')
 
 const draft = reactive({
   remark: '',
@@ -588,6 +607,29 @@ const draft = reactive({
   raw_stream_settings: '',
   raw_sniffing: '',
 })
+
+function serializeDraft(): string {
+  return serializeBaseline({ ...draft })
+}
+
+const currentDraftSnapshot = computed(() => serializeDraft())
+
+const isFormDirty = computed(
+  () => formModal.visible && formCleanSnapshot.value !== '' && currentDraftSnapshot.value !== formCleanSnapshot.value,
+)
+
+watch(currentDraftSnapshot, (next, prev) => {
+  if (formModal.visible && prev && next !== prev && next !== formCleanSnapshot.value && formModal.savedMessage) {
+    formModal.savedMessage = ''
+  }
+})
+
+function closeFormModal() {
+  formModal.visible = false
+  formModal.savedMessage = ''
+  formModal.createdWithoutId = false
+  formCleanSnapshot.value = ''
+}
 
 const deleteModal = reactive<{
   target: XUIInboundSummary | null
@@ -668,6 +710,8 @@ async function load(force = false) {
 function openCreate() {
   formModal.editingId = null
   formModal.editingSource = null
+  formModal.savedMessage = ''
+  formModal.createdWithoutId = false
   draft.remark = ''
   draft.enable = true
   draft.listen = ''
@@ -696,12 +740,15 @@ function openCreate() {
   draft.raw_settings = ''
   draft.raw_stream_settings = ''
   draft.raw_sniffing = ''
+  formCleanSnapshot.value = serializeDraft()
   formModal.visible = true
 }
 
 function openEdit(ib: XUIInboundSummary) {
   formModal.editingId = ib.id
   formModal.editingSource = ib
+  formModal.savedMessage = ''
+  formModal.createdWithoutId = false
   draft.remark = ib.remark || ''
   draft.enable = ib.enable
   draft.listen = ib.listen || ''
@@ -731,6 +778,7 @@ function openEdit(ib: XUIInboundSummary) {
   draft.raw_settings = ''
   draft.raw_stream_settings = ''
   draft.raw_sniffing = ''
+  formCleanSnapshot.value = serializeDraft()
   formModal.visible = true
 }
 
@@ -768,6 +816,11 @@ function validateOptionalJSON(val: string, label: string): boolean {
 }
 
 async function onSubmitForm() {
+  if (saving.value) return
+  if (!formModal.editingId && formModal.createdWithoutId) {
+    showToast('入站已创建但未返回入站 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
+    return
+  }
   if (
     !validateOptionalJSON(draft.raw_stream_settings, 'streamSettings') ||
     !validateOptionalJSON(draft.raw_settings, 'settings') ||
@@ -776,48 +829,73 @@ async function onSubmitForm() {
     return
   }
 
+  formModal.savedMessage = ''
+  const submittedSnapshot = serializeDraft()
+  const payload = {
+    remark: draft.remark.trim(),
+    enable: draft.enable,
+    listen: draft.listen.trim(),
+    port: Number(draft.port),
+    protocol: draft.protocol,
+    total: draft.total_gb > 0 ? Math.round(draft.total_gb * 1024 ** 3) : 0,
+    expiry_time: draft.expiry_time || 0,
+    network: draft.network,
+    security: draft.security,
+    ws_path: draft.ws_path.trim(),
+    ws_host: draft.ws_host.trim(),
+    grpc_service_name: draft.grpc_service_name.trim(),
+    xhttp_path: draft.xhttp_path.trim(),
+    xhttp_host: draft.xhttp_host.trim(),
+    xhttp_mode: draft.xhttp_mode,
+    sni: draft.sni.trim(),
+    cert_file: draft.cert_file.trim(),
+    key_file: draft.key_file.trim(),
+    reality_dest: draft.reality_dest.trim(),
+    reality_server_names: parseCSVList(draft.reality_server_names_text),
+    reality_private_key: draft.reality_private_key.trim(),
+    reality_short_ids: parseCSVList(draft.reality_short_ids_text),
+    reality_min_client_ver: draft.reality_min_client_ver.trim(),
+    ss_method: draft.ss_method,
+    ss_password: draft.ss_password.trim(),
+    raw_settings: draft.raw_settings.trim(),
+    raw_stream_settings: draft.raw_stream_settings.trim(),
+    raw_sniffing: draft.raw_sniffing.trim(),
+  }
+
   saving.value = true
   try {
-    const payload = {
-      remark: draft.remark.trim(),
-      enable: draft.enable,
-      listen: draft.listen.trim(),
-      port: Number(draft.port),
-      protocol: draft.protocol,
-      total: draft.total_gb > 0 ? Math.round(draft.total_gb * 1024 ** 3) : 0,
-      expiry_time: draft.expiry_time || 0,
-      network: draft.network,
-      security: draft.security,
-      ws_path: draft.ws_path.trim(),
-      ws_host: draft.ws_host.trim(),
-      grpc_service_name: draft.grpc_service_name.trim(),
-      xhttp_path: draft.xhttp_path.trim(),
-      xhttp_host: draft.xhttp_host.trim(),
-      xhttp_mode: draft.xhttp_mode,
-      sni: draft.sni.trim(),
-      cert_file: draft.cert_file.trim(),
-      key_file: draft.key_file.trim(),
-      reality_dest: draft.reality_dest.trim(),
-      reality_server_names: parseCSVList(draft.reality_server_names_text),
-      reality_private_key: draft.reality_private_key.trim(),
-      reality_short_ids: parseCSVList(draft.reality_short_ids_text),
-      reality_min_client_ver: draft.reality_min_client_ver.trim(),
-      ss_method: draft.ss_method,
-      ss_password: draft.ss_password.trim(),
-      raw_settings: draft.raw_settings.trim(),
-      raw_stream_settings: draft.raw_stream_settings.trim(),
-      raw_sniffing: draft.raw_sniffing.trim(),
-    }
-
     if (formModal.editingId) {
-      await apiPut(`/api/admin/xui/inbounds/${formModal.editingId}`, payload)
+      const res = await apiPut<{ status: string; inbound?: XUIInboundSummary }>(
+        `/api/admin/xui/inbounds/${formModal.editingId}`,
+        payload,
+      )
+      if (res?.inbound) {
+        formModal.editingSource = res.inbound
+      }
+      formCleanSnapshot.value = submittedSnapshot
+      if (serializeDraft() === submittedSnapshot) {
+        formModal.savedMessage = `入站 #${formModal.editingId} 已保存，可继续编辑或点击右上角 × 关闭`
+      }
       showToast('入站已更新（已保留原客户端列表）')
+      await load()
     } else {
-      await apiPost('/api/admin/xui/inbounds', payload)
-      showToast('入站已创建')
+      const res = await apiPost<{ status: string; inbound?: XUIInboundSummary }>('/api/admin/xui/inbounds', payload)
+      if (isReliableEntityId(res?.inbound?.id)) {
+        formModal.editingId = res.inbound.id
+        formModal.editingSource = res.inbound
+      } else {
+        // 3x-ui may return 201 without inbound object/ID: never guess by port; lock further POST/PUT safely.
+        formModal.createdWithoutId = true
+      }
+      formCleanSnapshot.value = submittedSnapshot
+      if (serializeDraft() === submittedSnapshot) {
+        formModal.savedMessage = formModal.editingId
+          ? `入站 #${formModal.editingId} 已创建，继续修改并保存将更新此入站`
+          : '入站已创建，但 3x-ui 未返回入站 ID；为防重复创建或误改其他入站，请点击右上角 × 关闭后从列表重新进入编辑'
+      }
+      showToast(formModal.editingId ? '入站已创建' : '入站已创建（未返回入站 ID，请关闭后从列表重新进入编辑）')
+      await load(true)
     }
-    formModal.visible = false
-    await load()
   } catch (err: any) {
     showToast(err?.message || '保存入站失败', 'error')
   } finally {
@@ -868,7 +946,7 @@ function closeDeleteModal() {
 }
 
 async function onConfirmDelete(force: boolean) {
-  if (!deleteModal.target) return
+  if (deleteModal.busy || !deleteModal.target) return
   deleteModal.busy = true
   try {
     const query = force ? '?force=true' : ''

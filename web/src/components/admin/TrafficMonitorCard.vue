@@ -340,29 +340,30 @@
     </div>
 
     <!-- 非节点流量溯源 Top 弹窗 -->
-    <div v-if="modalOpen" class="modal-backdrop" @click.self="closeTopModal">
-      <div class="modal-box wide traffic-modal-xl">
-        <div class="modal-header">
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <h3 class="modal-title">非节点流量溯源 Top</h3>
-            <span class="badge badge-info">{{ modalScopeLabel }}</span>
-            <button
-              v-if="modalHourTS > 0"
-              type="button"
-              class="btn btn-sm"
-              @click="switchToFullRange"
-            >
-              切回整段（{{ range === '24h' ? '近 24 小时' : '近 7 天' }}）
-            </button>
-          </div>
-          <button type="button" class="btn btn-sm" @click="closeTopModal">关闭</button>
-        </div>
+    <PanelModal
+      :visible="modalOpen"
+      title="非节点流量溯源 Top"
+      box-class="wide traffic-modal-xl"
+      test-id="traffic-top-modal"
+      @close="closeTopModal"
+    >
+      <template #header-meta>
+        <span class="badge badge-info">{{ modalScopeLabel }}</span>
+        <button
+          v-if="modalHourTS > 0"
+          type="button"
+          class="btn btn-sm"
+          @click="switchToFullRange"
+        >
+          切回整段（{{ range === '24h' ? '近 24 小时' : '近 7 天' }}）
+        </button>
+      </template>
 
-        <div v-if="topLoading && !topData" style="color: var(--text-muted); padding: 16px 0;">
-          加载溯源明细中...
-        </div>
+      <div v-if="topLoading && !topData" style="color: var(--text-muted); padding: 16px 0;">
+        加载溯源明细中...
+      </div>
 
-        <template v-else-if="topData">
+      <template v-else-if="topData">
           <!-- 顶部 4 格摘要 -->
           <div class="summary-strip cols-4" style="margin-bottom: 10px; box-shadow: none; border: 1px solid var(--border-subtle);">
             <div class="summary-item">
@@ -501,13 +502,13 @@
             </table>
           </div>
         </template>
-      </div>
-    </div>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import { apiGet, apiGetCached, apiPost, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type {

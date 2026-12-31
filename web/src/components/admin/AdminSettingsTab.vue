@@ -763,13 +763,16 @@
     </template>
 
     <!-- 添加托管规则集弹窗 -->
-    <div v-if="addRulesetModal.visible" class="modal-backdrop" @click.self="addRulesetModal.visible = false">
-      <div class="modal-box" style="max-width: 520px;">
-        <div class="modal-header">
-          <h3 class="modal-title">添加托管规则集</h3>
-          <button type="button" class="btn btn-sm" @click="addRulesetModal.visible = false">关闭</button>
-        </div>
-        <form @submit.prevent="confirmAddRuleset">
+    <PanelModal
+      :visible="addRulesetModal.visible"
+      :title="addRulesetModal.editingIndex !== null ? '编辑已添加的托管规则集' : '添加托管规则集'"
+      :dirty="isAddRulesetDirty"
+      :saved-message="addRulesetModal.savedMessage"
+      box-style="max-width: 520px;"
+      test-id="admin-settings-add-ruleset-modal"
+      @close="closeAddRulesetModal"
+    >
+      <form @submit.prevent="confirmAddRuleset">
           <div class="grid-2" style="gap: 10px;">
             <div class="form-group">
               <label class="form-label">标识名（小写字母/数字/-/_）</label>
@@ -831,17 +834,18 @@
           </label>
 
           <div class="btn-group" style="justify-content: flex-end;">
-            <button type="button" class="btn" @click="addRulesetModal.visible = false">取消</button>
-            <button type="submit" class="btn btn-primary">确认添加</button>
+            <button type="submit" class="btn btn-primary">
+              {{ addRulesetModal.editingIndex !== null ? '保存修改' : '确认添加' }}
+            </button>
           </div>
         </form>
-      </div>
-    </div>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import {
   apiDelete,
   apiGetCached,
@@ -877,6 +881,7 @@ import {
 } from '../../utils/clashRules'
 import { formatBytes, formatTimeShort } from '../../utils/format'
 import { applySiteFavicon } from '../../utils/favicon'
+import { serializeBaseline } from '../../utils/panelCloseGuard'
 
 const DEFAULT_RULESET_PREFIX = 'https://github.com/Loyalsoldier/clash-rules/releases/latest/download/'
 const DEFAULT_CANONICAL_NAMES = new Set(['private', 'direct', 'proxy', 'cncidr', 'lancidr'])
@@ -1039,6 +1044,8 @@ const combinedRuleErrors = computed<ClashRuleValidationError[]>(() => {
 
 const addRulesetModal = reactive({
   visible: false,
+  editingIndex: null as number | null,
+  savedMessage: '',
   name: '',
   behavior: 'domain' as ClashRulesetBehavior,
   target: 'DIRECT',
@@ -1046,6 +1053,46 @@ const addRulesetModal = reactive({
   upstream_url: '',
   enabled: true,
 })
+const addRulesetCleanSnapshot = ref('')
+
+function serializeAddRuleset(): string {
+  return serializeBaseline({
+    name: addRulesetModal.name,
+    behavior: addRulesetModal.behavior,
+    target: addRulesetModal.target,
+    source: addRulesetModal.source,
+    upstream_url: addRulesetModal.upstream_url,
+    enabled: addRulesetModal.enabled,
+  })
+}
+
+const currentAddRulesetSnapshot = computed(() => serializeAddRuleset())
+
+const isAddRulesetDirty = computed(
+  () =>
+    addRulesetModal.visible &&
+    addRulesetCleanSnapshot.value !== '' &&
+    currentAddRulesetSnapshot.value !== addRulesetCleanSnapshot.value,
+)
+
+watch(currentAddRulesetSnapshot, (next, prev) => {
+  if (
+    addRulesetModal.visible &&
+    prev &&
+    next !== prev &&
+    next !== addRulesetCleanSnapshot.value &&
+    addRulesetModal.savedMessage
+  ) {
+    addRulesetModal.savedMessage = ''
+  }
+})
+
+function closeAddRulesetModal() {
+  addRulesetModal.visible = false
+  addRulesetModal.editingIndex = null
+  addRulesetModal.savedMessage = ''
+  addRulesetCleanSnapshot.value = ''
+}
 
 function rulesetStatusOf(name: string): ClashRulesetStatus | undefined {
   return rulesetStatuses.value.find((item) => item.name === name)
@@ -1304,22 +1351,29 @@ function moveRuleset(idx: number, delta: number) {
 }
 
 function openAddRulesetModal() {
+  addRulesetModal.editingIndex = null
+  addRulesetModal.savedMessage = ''
   addRulesetModal.name = ''
   addRulesetModal.behavior = 'domain'
   addRulesetModal.target = selectGroupName.value || 'DIRECT'
   addRulesetModal.source = 'url'
   addRulesetModal.upstream_url = ''
   addRulesetModal.enabled = true
+  addRulesetCleanSnapshot.value = serializeAddRuleset()
   addRulesetModal.visible = true
 }
 
 function confirmAddRuleset() {
+  addRulesetModal.savedMessage = ''
   const name = addRulesetModal.name.trim().toLowerCase()
   if (!RULESET_NAME_RE.test(name)) {
     showToast('规则集标识名仅支持小写字母、数字、-、_，首字符为字母或数字，最长 32 位', 'error')
     return
   }
-  if (form.clash_rulesets.some((rs) => rs.name.toLowerCase() === name)) {
+  const hasConflict = form.clash_rulesets.some(
+    (rs, idx) => idx !== addRulesetModal.editingIndex && rs.name.toLowerCase() === name,
+  )
+  if (hasConflict) {
     showToast(`规则集「${name}」已存在，请更换名称`, 'error')
     return
   }
@@ -1327,16 +1381,33 @@ function confirmAddRuleset() {
     showToast('地址同步模式下必须填写上游 URL', 'error')
     return
   }
-  form.clash_rulesets.push({
+  const nextEntry: ClashRulesetConfig = {
     name,
     behavior: addRulesetModal.behavior,
     target: addRulesetModal.target,
     source: addRulesetModal.source,
     upstream_url: addRulesetModal.upstream_url.trim(),
     enabled: addRulesetModal.enabled,
-  })
-  addRulesetModal.visible = false
-  showToast(`已添加规则集「${name}」，请点击「保存设置」或「同步 / 上传覆盖」生效`)
+  }
+  addRulesetModal.name = name
+  addRulesetModal.upstream_url = nextEntry.upstream_url
+
+  if (
+    addRulesetModal.editingIndex !== null &&
+    addRulesetModal.editingIndex >= 0 &&
+    addRulesetModal.editingIndex < form.clash_rulesets.length
+  ) {
+    form.clash_rulesets[addRulesetModal.editingIndex] = nextEntry
+    addRulesetCleanSnapshot.value = serializeAddRuleset()
+    addRulesetModal.savedMessage = `规则集「${name}」配置已更新，关闭后请点击页面顶部「保存设置」生效`
+    showToast(`已更新规则集「${name}」，请点击「保存设置」生效`)
+  } else {
+    form.clash_rulesets.push(nextEntry)
+    addRulesetModal.editingIndex = form.clash_rulesets.length - 1
+    addRulesetCleanSnapshot.value = serializeAddRuleset()
+    addRulesetModal.savedMessage = `已添加规则集「${name}」，继续修改并保存将更新此项；关闭后请点击「保存设置」`
+    showToast(`已添加规则集「${name}」，请点击「保存设置」或「同步 / 上传覆盖」生效`)
+  }
 }
 
 function restoreDefaultFiveRulesets() {

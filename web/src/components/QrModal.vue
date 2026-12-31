@@ -1,27 +1,32 @@
 <template>
-  <div v-if="visible" class="modal-backdrop" @click.self="$emit('close')">
-    <div class="modal-box" style="max-width: 380px; text-align: center;">
-      <div class="modal-header">
-        <h3 class="modal-title">{{ title }}</h3>
-        <button class="btn btn-sm" @click="$emit('close')">关闭</button>
-      </div>
-      <div v-if="dataUrl" style="padding: 12px 0;">
-        <img :src="dataUrl" alt="订阅二维码" style="width: 240px; height: 240px; border-radius: 10px; border: 1px solid var(--border);" />
-      </div>
-      <div class="form-hint" style="margin-bottom: 12px;">
-        二维码由浏览器本地生成，不会上传至任何第三方服务。
-      </div>
-      <div class="mono" style="font-size: 11px; color: var(--text-muted); word-break: break-all; margin-bottom: 14px;">
-        {{ text }}
-      </div>
-      <button class="btn btn-primary" style="width: 100%;" @click="onCopy">复制链接</button>
+  <PanelModal
+    :visible="visible"
+    :title="title"
+    box-style="max-width: 380px; text-align: center;"
+    test-id="qr-modal"
+    @close="$emit('close')"
+  >
+    <div v-if="dataUrl" style="padding: 12px 0;">
+      <img
+        :src="dataUrl"
+        alt="订阅二维码"
+        style="width: 240px; height: 240px; border-radius: 10px; border: 1px solid var(--border);"
+      />
     </div>
-  </div>
+    <div class="form-hint" style="margin-bottom: 12px;">
+      二维码由浏览器本地生成，不会上传至任何第三方服务。
+    </div>
+    <div class="mono" style="font-size: 11px; color: var(--text-muted); word-break: break-all; margin-bottom: 14px;">
+      {{ text }}
+    </div>
+    <button type="button" class="btn btn-primary" style="width: 100%;" @click="onCopy">复制链接</button>
+  </PanelModal>
 </template>
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import QRCode from 'qrcode'
+import PanelModal from './PanelModal.vue'
 import { copyText } from '../utils/format'
 import { showToast } from '../stores/auth'
 
