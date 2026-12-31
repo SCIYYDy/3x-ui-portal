@@ -347,6 +347,9 @@ CREATE TABLE IF NOT EXISTS ip_guard_ip_meta (
 	if err := s.backfillLegacyRawTrafficOnce(ctx); err != nil {
 		return fmt.Errorf("backfill legacy raw traffic: %w", err)
 	}
+	if err := s.ensurePlanSyncSchema(ctx); err != nil {
+		return fmt.Errorf("ensure plan sync schema: %w", err)
+	}
 	return nil
 }
 

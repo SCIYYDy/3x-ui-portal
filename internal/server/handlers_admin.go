@@ -924,49 +924,7 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
-	id, err := parseIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "无效的套餐 ID")
-		return
-	}
-	existing, err := s.store.GetPlan(r.Context(), id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "套餐不存在")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取套餐失败")
-		return
-	}
-	var req adminPlanRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	p, err := buildPlanFromRequest(req, &existing)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	p.ID = id
-	updated, err := s.store.UpdatePlan(r.Context(), p)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "套餐不存在")
-		return
-	}
-	if errors.Is(err, store.ErrConflict) {
-		writeError(w, http.StatusConflict, "同名套餐已存在")
-		return
-	}
-	if errors.Is(err, model.ErrInvalidTrafficRate) {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "更新套餐失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"plan": updated})
+	s.handleAdminUpdatePlanWithSync(w, r)
 }
 
 func (s *Server) handleAdminDeletePlan(w http.ResponseWriter, r *http.Request) {
@@ -1183,8 +1141,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	var oldPlan, newPlan *model.Plan
 	if existing.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *existing.PlanID); err == nil {
-			oldPlan = &p
-			newPlan = &p
+			eff := s.effectivePlanForUser(r.Context(), existing, p)
+			oldPlan = &eff
+			newPlan = &eff
 		}
 	}
 
@@ -1337,6 +1296,11 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "更新用户失败")
 		return
 	}
+	s.persistQuotaOverridesAfterAdminUserUpdate(
+		r.Context(), existing, oldPlan, newPlan, planChanged, applyDefaults,
+		req.TrafficLimitGB != nil || req.TrafficLimitBytes != nil,
+		req.DeviceLimit != nil,
+	)
 	writeJSON(w, http.StatusOK, map[string]any{"user": saved})
 }
 
@@ -1363,8 +1327,9 @@ func (s *Server) handleAdminResetUserTraffic(w http.ResponseWriter, r *http.Requ
 	var plan *model.Plan
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
-			plan = &p
-			if err := s.syncer.ResetUserTrafficNow(r.Context(), u, p); err != nil {
+			eff := s.effectivePlanForUser(r.Context(), u, p)
+			plan = &eff
+			if err := s.syncer.ResetUserTrafficNow(r.Context(), u, eff); err != nil {
 				writeError(w, http.StatusBadGateway, "重置 3x-ui 流量失败: "+err.Error())
 				return
 			}
@@ -1424,10 +1389,13 @@ func (s *Server) handleAdminResetUserSub(w http.ResponseWriter, r *http.Request)
 	updated.ClientUUID = newUUID
 
 	if u.PlanID != nil {
-		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil && len(p.InboundBindings) > 0 {
-			if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, p); err != nil {
-				writeError(w, http.StatusBadGateway, "同步 3x-ui UUID 失败: "+err.Error())
-				return
+		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
+			eff := s.effectivePlanForUser(r.Context(), u, p)
+			if len(eff.InboundBindings) > 0 {
+				if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, eff); err != nil {
+					writeError(w, http.StatusBadGateway, "同步 3x-ui UUID 失败: "+err.Error())
+					return
+				}
 			}
 		}
 	}
@@ -1587,7 +1555,8 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
-			_ = s.syncer.DeleteUserClients(r.Context(), u, &p)
+			eff := s.effectivePlanForUser(r.Context(), u, p)
+			_ = s.syncer.DeleteUserClients(r.Context(), u, &eff)
 		}
 	}
 	if err := s.store.DeleteUser(r.Context(), id); err != nil {

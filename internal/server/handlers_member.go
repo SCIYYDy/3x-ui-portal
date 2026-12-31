@@ -161,6 +161,9 @@ func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
 
 	if u.PlanID != nil {
 		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
+		if err == nil {
+			plan = s.effectivePlanForUser(r.Context(), u, plan)
+		}
 		if err == nil && len(plan.InboundBindings) > 0 {
 			if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, plan); err != nil {
 				s.logger.Error("rotate user uuid in 3x-ui failed", "user", u.Username, "error", err)

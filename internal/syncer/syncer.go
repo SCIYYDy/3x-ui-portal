@@ -155,6 +155,10 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 	for _, p := range plans {
 		planMap[p.ID] = p
 	}
+	pendingSyncs, err := s.store.ListPlanSyncStates(ctx)
+	if err != nil {
+		return report, err
+	}
 
 	users, err := s.store.ListUsers(ctx)
 	if err != nil {
@@ -169,6 +173,7 @@ func (s *Syncer) SyncOnce(ctx context.Context, now time.Time) (SyncReport, error
 		if !hasPlan {
 			continue
 		}
+		plan = EffectivePlanForUser(u, plan, pendingSyncs[plan.ID])
 		report.SyncedUsers++
 
 		// 1. Check scheduled periodic reset (when not expired and not manually disabled)

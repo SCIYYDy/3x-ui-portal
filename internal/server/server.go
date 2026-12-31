@@ -259,6 +259,7 @@ func (s *Server) setupRoutes() {
 
 			adm.Get("/plans", s.handleAdminListPlans)
 			adm.Post("/plans", s.handleAdminCreatePlan)
+			adm.Post("/plans/{id}/preview", s.handleAdminPreviewPlan)
 			adm.Put("/plans/{id}", s.handleAdminUpdatePlan)
 			adm.Delete("/plans/{id}", s.handleAdminDeletePlan)
 

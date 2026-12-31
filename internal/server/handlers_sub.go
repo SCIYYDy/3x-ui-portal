@@ -109,6 +109,9 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	var nodes []xui.ParsedNode
 	if u.PlanID != nil {
 		plan, err := s.store.GetPlan(r.Context(), *u.PlanID)
+		if err == nil {
+			plan = s.effectivePlanForUser(r.Context(), u, plan)
+		}
 		if err == nil && len(plan.InboundBindings) > 0 {
 			cli, cliErr := xui.NewClient(settings.XUI)
 			if cliErr != nil {
