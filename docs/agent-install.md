@@ -298,6 +298,7 @@ Create `docker-compose.override.yml` to enforce loopback-only binding (`127.0.0.
   - If `3x-ui` runs in a Docker container on a shared bridge network, attach `3x-ui-portal` to that external network and use `http://<xui-container>:<port><subpath>`.
   - If `3x-ui` listens on host `127.0.0.1`, use `network_mode: host` (with `PORTAL_LISTEN=127.0.0.1:8080`, removing `ports:`) so `http://127.0.0.1:<port>` works without reconfiguring `3x-ui`.
   - If `3x-ui` listens on host `0.0.0.0`, you can keep bridge mode with `extra_hosts: ["host.docker.internal:host-gateway"]`.
+- **Note on L3 Conntrack in Docker** (only if enabling `network_mode: host` + L3 host connection accounting): because the official image defaults to non-root `USER portal` (`10001`), adding `cap_add: [NET_ADMIN]` alone only sets `CapBnd` (`CapEff=0`), and `setcap +ep` must NOT be used on the binary (it causes `EPERM` when `NET_ADMIN` is absent). Configure `user: "0:0"`, `cap_drop: [ALL]`, and `cap_add: [NET_ADMIN, SETUID, SETGID]` so `/usr/local/bin/docker-entrypoint.sh` drops privileges via `setpriv` to `portal` (`10001:10001`) keeping only ambient `CAP_NET_ADMIN` (see `docs/deployment-guide.md` §4.1).
 
 Example `docker-compose.override.yml` (standard bridge + loopback binding):
 

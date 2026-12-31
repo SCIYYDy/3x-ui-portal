@@ -298,6 +298,7 @@ git clone https://github.com/SCIYYDy/3x-ui-portal.git .
   - 若 `3x-ui` 也在 Docker 中运行，建议将 `3x-ui-portal` 加入同一自定义桥接网络，直接填写 `http://<xui容器名>:<端口><子路径>`。
   - 若 `3x-ui` 运行在宿主机且监听 `127.0.0.1`，可在不改动 `3x-ui` 的前提下为 `3x-ui-portal` 配置 `network_mode: host` 并设 `PORTAL_LISTEN=127.0.0.1:8080`（同时移除 `ports:` 映射）。
   - 若 `3x-ui` 在宿主机监听 `0.0.0.0`，则可保留桥接模式并添加 `extra_hosts: ["host.docker.internal:host-gateway"]`。
+- **L3 Conntrack 能力提示**（仅当用户明确要求在 Docker 中开启 `network_mode: host` + L3 宿主机连接记账时）：因官方镜像默认以非 root `USER portal`（`10001`）启动，单配 `cap_add: [NET_ADMIN]` 仅写入 `CapBnd`（`CapEff=0`），且严禁对二进制使用 `setcap +ep`（会导致无 `NET_ADMIN` 的默认部署报 `EPERM`）；须同时配置 `user: "0:0"`、`cap_drop: [ALL]` 与 `cap_add: [NET_ADMIN, SETUID, SETGID]`，由入口脚本 `/usr/local/bin/docker-entrypoint.sh` 通过 `setpriv` 立即降权为 `portal`（`10001:10001`）并仅保留单项 `CAP_NET_ADMIN`（详见 `docs/deployment-guide.md` 4.1 节）。
 
 最小 `docker-compose.override.yml` 示例（默认桥接 + 仅本机回环暴露）：
 

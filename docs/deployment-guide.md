@@ -121,9 +121,10 @@ df -h /
 
 ```bash
 sudo modprobe nf_conntrack || true
+sudo modprobe nf_conntrack_netlink || true
 
-# 确保重启后自动加载 nf_conntrack 模块
-echo "nf_conntrack" | sudo tee /etc/modules-load.d/nf_conntrack.conf >/dev/null
+# 确保重启后自动加载 nf_conntrack 与 nf_conntrack_netlink 模块（L3 Netlink 订阅依赖）
+printf 'nf_conntrack\nnf_conntrack_netlink\n' | sudo tee /etc/modules-load.d/nf_conntrack.conf >/dev/null
 
 cat <<'EOF' | sudo tee /etc/sysctl.d/99-portal-tuning.conf >/dev/null
 net.core.default_qdisc = fq
@@ -449,9 +450,12 @@ flowchart LR
 
 ### 4.1 宿主机网络模式编排（`docker-compose.prod.yml`）
 
-> **为什么生产版使用 `network_mode: host`？**
+> **为什么生产版使用 `network_mode: host` 与最小权限 `setpriv` 降权组合？**
 > 1. `3x-ui-portal` 内置**三层网卡流量监控**（L1 宿主机 `/proc/net/dev` 与 `3x-ui` 面板状态对账、L2 门户自身订阅/下载埋点及可选 Nginx 访问日志归因、L3 Linux 内核 `nf_conntrack` 连接销毁事件记账）。如果跑在 Docker bridge 隔离网络内，容器只能看见自己的虚拟 `eth0` 而看不到宿主机真实公网网卡，也无法接收宿主机 netns 的 `NETLINK_NETFILTER` 事件。
-> 2. 使用 `network_mode: host` 配合 `cap_add: [NET_ADMIN]` 后，Portal 可精准采集宿主机真实流量；同时通过设置 `PORTAL_LISTEN=127.0.0.1:8080` 与 `3x-ui` `-listenIP 127.0.0.1`，确保管理端口绝不暴露到公网 `0.0.0.0`。
+> 2. **为什么不能只配 `cap_add: [NET_ADMIN]`，也不能给二进制打 `setcap +ep`？**
+>    - 镜像默认以非 root `USER portal`（UID `10001`）运行，保障简单版与 `runAsNonRoot: true` 开箱即用；在 Linux / Docker 下对非 root 用户仅配置 `cap_add: [NET_ADMIN]` 只会把能力放入 `CapBnd`，而 `CapEff` / `CapPrm` / `CapAmb` 全为 `0`，L3 仍会报错降级。
+>    - 若改用 `setcap cap_net_admin+ep` 赋予文件 `fP` 权限，在未传 `cap_add: [NET_ADMIN]` 的默认简单版容器中，因 `CapBnd` 不含 `CAP_NET_ADMIN`，内核 `execve()` 会直接报 **`Operation not permitted`（`EPERM`）** 导致启动失败。
+> 3. **确定最小权限方案**：在 `docker-compose.prod.yml` 中配置 `user: "0:0"` 配合 `cap_drop: [ALL]` 与 `cap_add: [NET_ADMIN, SETUID, SETGID]`，容器入口脚本 `/usr/local/bin/docker-entrypoint.sh` 会在启动瞬间通过 `setpriv` 降权为 `uid=10001(portal) gid=10001(portal)` 并仅通过 ambient capabilities 保留单项 `CAP_NET_ADMIN`（丢弃 `SETUID` / `SETGID` 及其他全部能力，`/data` 归属始终保持 `portal:portal`）；同时配合 `PORTAL_LISTEN=127.0.0.1:8080` 与 `3x-ui` `-listenIP 127.0.0.1`，确保管理端口绝不暴露到公网 `0.0.0.0`。
 
 1. **拉取代码并创建 `/opt/3x-ui-portal/docker-compose.prod.yml`**：
 
@@ -487,9 +491,13 @@ flowchart LR
        network_mode: host
        depends_on:
          - 3x-ui
+       user: "0:0" # 仅用于启动瞬间由入口脚本降权至非 root 用户 portal (UID 10001) 并保留 CAP_NET_ADMIN
+       cap_drop:
+         - ALL
        cap_add:
-         # 允许以非 root 用户 portal (UID 10001) 订阅内核 nf_conntrack 销毁事件（L3 流量溯源）
          - NET_ADMIN
+         - SETUID
+         - SETGID
        env_file:
          - .env
        environment:
@@ -575,6 +583,18 @@ flowchart LR
    ```bash
    ss -ltnp | grep -E ':(2053|8080)\b'
    # 两者均应仅绑定 127.0.0.1
+   ```
+
+   核实 `3x-ui-portal` 已成功降权为非 root `portal` 且仅保留 `CAP_NET_ADMIN`：
+
+   ```bash
+   docker exec 3x-ui-portal sh -c 'id; grep Cap /proc/1/status'
+   # 预期输出：
+   # uid=10001(portal) gid=10001(portal)
+   # CapInh: 0000000000001000
+   # CapPrm: 0000000000001000
+   # CapEff: 0000000000001000
+   # CapAmb: 0000000000001000
    ```
 
 ---
@@ -970,7 +990,7 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 | 后台上传桌面端安装包报 `413` 或超时 | Cloudflare Free 限制单次 HTTP 请求体上限为 `100 MB` | 用 `ssh -N -p <SSH_PORT> -L 18080:127.0.0.1:8080 ops@<YOUR_VPS_IP>` 走本地隧道访问 `http://127.0.0.1:18080/admin/downloads` 上传（支持最高 512 MB） |
 | 成员使用标准版 Clash Verge Rev 订阅报 `403` | 标准版 Clash Verge Rev（v2.4–v2.6）默认不发送 `X-HWID`，而后台开启了 `strict` 模式 | 将后台 HWID 模式改回 `track`（仅对支持 HWID 的客户端记账，老客户端兼容放行），或改用 [Clash Mi](https://github.com/KaringX/clashmi) 并在订阅配置中开启 `X-HWID` 开关 |
 | 新购 Ubuntu VPS 刚传几个包就磁盘满 | Ubuntu 安装器默认 LVM 只分了 50% 容量给根逻辑卷 | 执行 `sudo lvextend -l +100%FREE -r /dev/mapper/ubuntu--vg-ubuntu--lv` 在线无损扩容 |
-| 后台网卡流量监控提示「L3 Conntrack 已降级」 | 宿主机未启用 `nf_conntrack_acct=1` 或容器缺少 `NET_ADMIN` / `network_mode: host` | 检查 `sysctl net.netfilter.nf_conntrack_acct` 是否为 `1`，并确认 `docker-compose.prod.yml` 已加 `network_mode: host` 与 `cap_add: [NET_ADMIN]` |
+| 后台网卡流量监控提示「L3 Conntrack 已降级」 | 宿主机未启用 `nf_conntrack_acct=1` / `nf_conntrack_netlink`，或容器缺少 `network_mode: host` / `user: "0:0"` 降权保留 `CAP_NET_ADMIN`（非 root 仅写 `cap_add: [NET_ADMIN]` 时 `CapEff` 仍为 `0`） | 检查 `sysctl net.netfilter.nf_conntrack_acct` 是否为 `1` 与 `lsmod \| grep nf_conntrack_netlink`；确认 `docker-compose.prod.yml` 已配 `network_mode: host`、`user: "0:0"`、`cap_drop: [ALL]`、`cap_add: [NET_ADMIN, SETUID, SETGID]`，并用 `docker exec 3x-ui-portal sh -c 'id; grep Cap /proc/1/status'` 确认输出 `uid=10001(portal)` 且 `CapEff=0000000000001000` |
 
 ---
 
