@@ -121,13 +121,16 @@
     </div>
 
     <!-- 编辑成员弹窗 -->
-    <div v-if="editModal.visible" class="modal-backdrop" @click.self="editModal.visible = false">
-      <div class="modal-box">
-        <div class="modal-header">
-          <h3 class="modal-title">编辑成员：{{ editModal.username }}</h3>
-          <button class="btn btn-sm" @click="editModal.visible = false">关闭</button>
-        </div>
-        <form @submit.prevent="onSaveEdit">
+    <PanelModal
+      :visible="editModal.visible"
+      :title="`编辑成员：${editModal.username}`"
+      :dirty="isEditDirty"
+      :busy="saving"
+      :saved-message="editModal.savedMessage"
+      test-id="admin-user-edit-modal"
+      @close="closeEditModal"
+    >
+      <form @submit.prevent="onSaveEdit">
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">状态</label>
@@ -221,41 +224,42 @@
           </div>
 
           <div class="btn-group" style="justify-content: flex-end;">
-            <button type="button" class="btn" @click="editModal.visible = false">取消</button>
             <button class="btn btn-primary" :disabled="saving">{{ saving ? '同步中...' : '保存并同步 3x-ui' }}</button>
           </div>
         </form>
-      </div>
-    </div>
+    </PanelModal>
 
     <!-- 设备管理弹窗 -->
-    <div v-if="devicesModal.visible" class="modal-backdrop" @click.self="devicesModal.visible = false">
-      <div class="modal-box wide">
-        <div class="modal-header">
-          <div>
-            <h3 class="modal-title">
-              设备管理：{{ devicesModal.username }}
-              <span class="badge badge-purple" style="margin-left: 6px;">
-                {{ devicesModal.devices.length }} / {{ devicesModal.deviceLimit > 0 ? `${devicesModal.deviceLimit} 台` : '不限' }}
-              </span>
-            </h3>
-            <div class="form-hint">管理员强制踢出不受每周自助解绑次数限制。</div>
-          </div>
-          <div class="btn-group">
-            <button
-              v-if="devicesModal.devices.length > 0"
-              class="btn btn-soft-danger btn-sm"
-              :disabled="devicesModal.busy"
-              @click="onClearAllDevices"
-            >
-              清空全部设备
-            </button>
-            <button class="btn btn-sm" @click="devicesModal.visible = false">关闭</button>
-          </div>
-        </div>
+    <PanelModal
+      :visible="devicesModal.visible"
+      :title="`设备管理：${devicesModal.username}`"
+      :busy="devicesModal.busy"
+      box-class="wide"
+      test-id="admin-user-devices-modal"
+      @close="devicesModal.visible = false"
+    >
+      <template #header-meta>
+        <span class="badge badge-purple">
+          {{ devicesModal.devices.length }} / {{ devicesModal.deviceLimit > 0 ? `${devicesModal.deviceLimit} 台` : '不限' }}
+        </span>
+      </template>
+      <template #header-subtitle>
+        <div class="form-hint">管理员强制踢出不受每周自助解绑次数限制。</div>
+      </template>
+      <template #header-actions>
+        <button
+          v-if="devicesModal.devices.length > 0"
+          type="button"
+          class="btn btn-soft-danger btn-sm"
+          :disabled="devicesModal.busy"
+          @click="onClearAllDevices"
+        >
+          清空全部设备
+        </button>
+      </template>
 
-        <div v-if="devicesModal.loading" style="color: var(--text-muted);">加载设备列表中...</div>
-        <template v-else>
+      <div v-if="devicesModal.loading" style="color: var(--text-muted);">加载设备列表中...</div>
+      <template v-else>
           <div v-if="devicesModal.devices.length === 0" style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px; line-height: 1.6;">
             该成员当前暂无已绑定的 HWID 设备（标准版 Clash Verge Rev 默认不上报 <code>X-HWID</code>，设备列表不会自动刷新；请使用支持 <code>X-HWID</code> 的客户端，推荐
             <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>
@@ -327,37 +331,42 @@
             </div>
           </div>
         </template>
-      </div>
-    </div>
+    </PanelModal>
 
     <!-- 重置密码弹窗 -->
-    <div v-if="pwModal.visible" class="modal-backdrop" @click.self="pwModal.visible = false">
-      <div class="modal-box" style="max-width: 400px;">
-        <div class="modal-header">
-          <h3 class="modal-title">重置密码：{{ pwModal.username }}</h3>
-          <button class="btn btn-sm" @click="pwModal.visible = false">关闭</button>
+    <PanelModal
+      :visible="pwModal.visible"
+      :title="`重置密码：${pwModal.username}`"
+      :dirty="pwModal.password.length > 0"
+      :busy="pwModal.saving"
+      :saved-message="pwModal.savedMessage"
+      box-style="max-width: 400px;"
+      test-id="admin-user-pw-modal"
+      @close="closePwModal"
+    >
+      <form @submit.prevent="onSavePw">
+        <div class="form-group">
+          <label class="form-label">新密码（至少 6 位）</label>
+          <input v-model="pwModal.password" type="password" minlength="6" required class="input" />
         </div>
-        <form @submit.prevent="onSavePw">
-          <div class="form-group">
-            <label class="form-label">新密码（至少 6 位）</label>
-            <input v-model="pwModal.password" type="password" minlength="6" required class="input" />
-          </div>
-          <div class="btn-group" style="justify-content: flex-end;">
-            <button type="button" class="btn" @click="pwModal.visible = false">取消</button>
-            <button class="btn btn-primary">确认重置</button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <div class="btn-group" style="justify-content: flex-end;">
+          <button class="btn btn-primary" :disabled="pwModal.saving || pwModal.password.length === 0">
+            {{ pwModal.saving ? '重置中...' : '确认重置' }}
+          </button>
+        </div>
+      </form>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGet, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { AdminUserDevicesResponse, DeviceUnbindLog, Plan, User, UserDevice } from '../../types'
 import { formatBytes, formatShortDate, formatTimeShort, resetCycleLabel, shortHWID, statusLabel } from '../../utils/format'
+import { serializeBaseline } from '../../utils/panelCloseGuard'
 
 const cachedUsers = peekApiCache<{ users: User[] }>('/api/admin/users')
 const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
@@ -368,7 +377,8 @@ const keyword = ref('')
 const statusFilter = ref('')
 const saving = ref(false)
 
-const editModal = reactive({ visible: false, userId: 0, username: '' })
+const editModal = reactive({ visible: false, userId: 0, username: '', savedMessage: '' })
+const editCleanSnapshot = ref('')
 const editOriginal = reactive({
   status: 'active',
   plan_id: 0,
@@ -389,6 +399,20 @@ const manualOverrides = reactive({
   traffic_limit_gb: false,
   device_limit: false,
 })
+
+function serializeEditForm(): string {
+  return serializeBaseline({ ...editForm })
+}
+
+const isEditDirty = computed(
+  () => editModal.visible && editCleanSnapshot.value !== '' && serializeEditForm() !== editCleanSnapshot.value,
+)
+
+function closeEditModal() {
+  editModal.visible = false
+  editModal.savedMessage = ''
+  editCleanSnapshot.value = ''
+}
 
 const selectedPlan = computed<Plan | null>(() => {
   if (!editForm.plan_id) return null
@@ -417,7 +441,20 @@ const devicesModal = reactive<{
   logs: [],
 })
 
-const pwModal = reactive({ visible: false, userId: 0, username: '', password: '' })
+const pwModal = reactive({
+  visible: false,
+  userId: 0,
+  username: '',
+  password: '',
+  saving: false,
+  savedMessage: '',
+})
+
+function closePwModal() {
+  pwModal.visible = false
+  pwModal.password = ''
+  pwModal.savedMessage = ''
+}
 
 const userStats = computed(() => {
   let active = 0
@@ -484,6 +521,7 @@ function openEdit(u: User) {
   const limitGB = u.traffic_limit_bytes > 0 ? Number((u.traffic_limit_bytes / 1024 ** 3).toFixed(2)) : 0
   editModal.userId = u.id
   editModal.username = u.username
+  editModal.savedMessage = ''
   editOriginal.status = u.status
   editOriginal.plan_id = u.plan_id || 0
   editOriginal.traffic_limit_gb = limitGB
@@ -499,6 +537,7 @@ function openEdit(u: User) {
   editForm.apply_plan_expiry = false
   manualOverrides.traffic_limit_gb = false
   manualOverrides.device_limit = false
+  editCleanSnapshot.value = serializeEditForm()
   editModal.visible = true
 }
 
@@ -601,9 +640,35 @@ async function onSaveEdit() {
       payload.extend_days = extendDays
     }
 
-    await apiPut(`/api/admin/users/${editModal.userId}`, payload)
+    const res = await apiPut<{ user?: User }>(`/api/admin/users/${editModal.userId}`, payload)
+    if (res?.user) {
+      const savedUser = res.user
+      const savedLimitGB =
+        savedUser.traffic_limit_bytes > 0 ? Number((savedUser.traffic_limit_bytes / 1024 ** 3).toFixed(2)) : 0
+      editOriginal.status = savedUser.status
+      editOriginal.plan_id = savedUser.plan_id || 0
+      editOriginal.traffic_limit_gb = savedLimitGB
+      editOriginal.device_limit = savedUser.device_limit
+      editOriginal.expires_at = savedUser.expires_at || null
+
+      editForm.status = savedUser.status
+      editForm.plan_id = savedUser.plan_id || 0
+      editForm.traffic_limit_gb = savedLimitGB
+      editForm.device_limit = savedUser.device_limit
+    } else {
+      editOriginal.status = editForm.status
+      editOriginal.plan_id = editForm.plan_id
+      editOriginal.traffic_limit_gb = limitGB
+      editOriginal.device_limit = devLimit
+    }
+    editForm.extend_days = 0
+    editForm.clear_expiry = false
+    editForm.apply_plan_expiry = false
+    manualOverrides.traffic_limit_gb = false
+    manualOverrides.device_limit = false
+    editCleanSnapshot.value = serializeEditForm()
+    editModal.savedMessage = `成员「${editModal.username}」配置已保存并同步 3x-ui（到期：${formatShortDate(editOriginal.expires_at)}）`
     showToast('成员信息已更新并同步 3x-ui')
-    editModal.visible = false
     await load()
   } catch (err: any) {
     showToast(err?.message || '更新失败', 'error')
@@ -699,16 +764,23 @@ function openResetPw(u: User) {
   pwModal.userId = u.id
   pwModal.username = u.username
   pwModal.password = ''
+  pwModal.saving = false
+  pwModal.savedMessage = ''
   pwModal.visible = true
 }
 
 async function onSavePw() {
+  if (!pwModal.password) return
+  pwModal.saving = true
   try {
     await apiPost(`/api/admin/users/${pwModal.userId}/reset-password`, { new_password: pwModal.password })
+    pwModal.password = ''
+    pwModal.savedMessage = `成员「${pwModal.username}」的登录密码已重置，可点击右上角 × 关闭`
     showToast('密码已重置')
-    pwModal.visible = false
   } catch (err: any) {
     showToast(err?.message || '重置密码失败', 'error')
+  } finally {
+    pwModal.saving = false
   }
 }
 

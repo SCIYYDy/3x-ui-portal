@@ -87,14 +87,17 @@
     </div>
 
     <!-- 新建/编辑套餐弹窗 -->
-    <div v-if="showModal" class="modal-backdrop" @click.self="showModal = false">
-      <div class="modal-box wide">
-        <div class="modal-header">
-          <h3 class="modal-title">{{ editingId ? '编辑套餐' : '新建无金额套餐' }}</h3>
-          <button class="btn btn-sm" @click="showModal = false">关闭</button>
-        </div>
-
-        <form novalidate @submit.prevent="onSave">
+    <PanelModal
+      :visible="showModal"
+      :title="editingId ? `编辑套餐 #${editingId}` : '新建无金额套餐'"
+      :dirty="isFormDirty"
+      :busy="saving"
+      :saved-message="savedMessage"
+      box-class="wide"
+      test-id="admin-plan-form-modal"
+      @close="closeModal"
+    >
+      <form novalidate @submit.prevent="onSave">
           <div class="grid-2">
             <div class="form-group">
               <label class="form-label">套餐名称</label>
@@ -331,21 +334,23 @@
           </div>
 
           <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-            <button type="button" class="btn" @click="showModal = false">取消</button>
-            <button class="btn btn-primary" :disabled="saving">{{ saving ? '保存中...' : '保存套餐' }}</button>
+            <button class="btn btn-primary" :disabled="saving">
+              {{ saving ? '保存中...' : (editingId ? '保存修改' : '保存套餐') }}
+            </button>
           </div>
         </form>
-      </div>
-    </div>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Plan, PlanInboundBinding, XUIInboundSummary } from '../../types'
 import { resetCycleLabel } from '../../utils/format'
+import { serializeBaseline } from '../../utils/panelCloseGuard'
 
 const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
 const cachedInbounds = peekApiCache<{ inbounds: XUIInboundSummary[] }>('/api/admin/xui/inbounds')
@@ -357,6 +362,8 @@ const showModal = ref(false)
 const showBatchPanel = ref(false)
 const editingId = ref<number | null>(null)
 const saving = ref(false)
+const savedMessage = ref('')
+const cleanSnapshot = ref('')
 
 const batch = reactive({
   inbound_id: 1,
@@ -418,6 +425,31 @@ const draft = reactive<{
 })
 
 const trafficRateInput = ref('1')
+
+function serializePlanDraft(): string {
+  return serializeBaseline({
+    name: draft.name,
+    description: draft.description,
+    traffic_limit_gb: draft.traffic_limit_gb,
+    valid_days: draft.valid_days,
+    device_limit: draft.device_limit,
+    reset_cycle: draft.reset_cycle,
+    traffic_rate_input: trafficRateInput.value,
+    inbound_bindings: draft.inbound_bindings.map((b) => ({ ...b })),
+    batch_hosts_text: showBatchPanel.value ? batch.hosts_text : '',
+  })
+}
+
+const isFormDirty = computed(
+  () => showModal.value && cleanSnapshot.value !== '' && serializePlanDraft() !== cleanSnapshot.value,
+)
+
+function closeModal() {
+  showModal.value = false
+  showBatchPanel.value = false
+  savedMessage.value = ''
+  cleanSnapshot.value = ''
+}
 
 function parseTrafficRate(raw: string): { valid: boolean; value: number; error: string } {
   const s = (raw ?? '').trim()
@@ -489,6 +521,8 @@ async function fetchInbounds() {
 function openCreate() {
   editingId.value = null
   showBatchPanel.value = false
+  savedMessage.value = ''
+  batch.hosts_text = ''
   draft.name = ''
   draft.description = ''
   draft.traffic_limit_gb = 100
@@ -498,12 +532,15 @@ function openCreate() {
   draft.device_limit = 3
   draft.reset_cycle = 'monthly'
   draft.inbound_bindings = []
+  cleanSnapshot.value = serializePlanDraft()
   showModal.value = true
 }
 
 function openEdit(p: Plan) {
   editingId.value = p.id
   showBatchPanel.value = false
+  savedMessage.value = ''
+  batch.hosts_text = ''
   draft.name = p.name
   draft.description = p.description
   draft.traffic_limit_gb = p.traffic_limit_gb
@@ -514,6 +551,7 @@ function openEdit(p: Plan) {
   draft.device_limit = p.device_limit
   draft.reset_cycle = p.reset_cycle
   draft.inbound_bindings = (p.inbound_bindings || []).map((item) => normalizeBinding(item))
+  cleanSnapshot.value = serializePlanDraft()
   showModal.value = true
 }
 
@@ -667,13 +705,23 @@ async function onSave() {
   saving.value = true
   try {
     if (editingId.value) {
-      await apiPut(`/api/admin/plans/${editingId.value}`, draft)
+      await apiPut<{ plan: Plan }>(`/api/admin/plans/${editingId.value}`, draft)
+      trafficRateInput.value = String(Number(draft.traffic_rate.toFixed(1)))
+      cleanSnapshot.value = serializePlanDraft()
+      savedMessage.value = `套餐 #${editingId.value} 已保存，可继续编辑或点击右上角 × 关闭`
       showToast('套餐已更新')
     } else {
-      await apiPost('/api/admin/plans', draft)
+      const res = await apiPost<{ plan: Plan }>('/api/admin/plans', draft)
+      if (res?.plan?.id) {
+        editingId.value = res.plan.id
+      }
+      trafficRateInput.value = String(Number(draft.traffic_rate.toFixed(1)))
+      cleanSnapshot.value = serializePlanDraft()
+      savedMessage.value = editingId.value
+        ? `套餐已创建（#${editingId.value}），继续修改并保存将更新此套餐`
+        : '套餐已创建，可点击右上角 × 关闭'
       showToast('套餐已创建')
     }
-    showModal.value = false
     await load()
   } catch (err: any) {
     showToast(err?.message || '保存失败', 'error')

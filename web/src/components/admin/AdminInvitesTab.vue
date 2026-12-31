@@ -78,90 +78,116 @@
     </div>
 
     <!-- 生成邀请码弹窗 -->
-    <div v-if="showCreate" class="modal-backdrop" @click.self="showCreate = false">
-      <div class="modal-box">
-        <div class="modal-header">
-          <h3 class="modal-title">生成邀请码</h3>
-          <button class="btn btn-sm" @click="showCreate = false">关闭</button>
+    <PanelModal
+      :visible="showCreate"
+      title="生成邀请码"
+      :dirty="isCreateDirty"
+      :busy="creating"
+      :saved-message="createSavedMessage"
+      test-id="admin-invite-create-modal"
+      @close="closeCreateModal"
+    >
+      <div
+        v-if="lastCreatedInvites.length > 0"
+        style="margin-bottom: 12px; padding: 10px 12px; border-radius: 6px; background: var(--surface-subtle); border: 1px solid var(--border);"
+      >
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">
+          <strong style="font-size: 12.5px;">最近生成的邀请码（{{ lastCreatedInvites.length }} 个）</strong>
+          <button type="button" class="btn btn-sm" @click="prepareNextInviteBatch">继续生成新一批</button>
         </div>
-        <form @submit.prevent="onCreate">
-          <div class="form-group">
-            <label class="form-label">绑定套餐</label>
-            <select v-model.number="createForm.plan_id" class="select" required>
-              <option v-for="p in plans" :key="p.id" :value="p.id">{{ p.name }}</option>
-            </select>
-          </div>
-          <div class="grid-2">
-            <div class="form-group">
-              <label class="form-label">自定义邀请码（留空则自动随机生成）</label>
-              <input v-model="createForm.code" class="input mono" placeholder="可选，如 TEAM2026" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">批量生成数量（未自定义时生效）</label>
-              <input v-model.number="createForm.count" type="number" min="1" max="50" class="input" :disabled="!!createForm.code" />
-            </div>
-          </div>
-          <div class="grid-2">
-            <div class="form-group">
-              <label class="form-label">最大使用次数（0 表示不限）</label>
-              <input v-model.number="createForm.max_uses" type="number" min="0" class="input" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">有效天数（0 表示长期有效）</label>
-              <input v-model.number="createForm.expire_days" type="number" min="0" class="input" />
-            </div>
-          </div>
-          <div class="form-group">
-            <label class="form-label">备注</label>
-            <input v-model="createForm.note" class="input" placeholder="例如：新入职研发同学" />
-          </div>
-          <div class="btn-group" style="justify-content: flex-end;">
-            <button type="button" class="btn" @click="showCreate = false">取消</button>
-            <button class="btn btn-primary" :disabled="creating">{{ creating ? '生成中...' : '确认生成' }}</button>
-          </div>
-        </form>
+        <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+          <button
+            v-for="inv in lastCreatedInvites"
+            :key="inv.id"
+            type="button"
+            class="btn btn-sm mono"
+            title="点击复制带此邀请码的注册链接"
+            @click="copyInviteLink(inv.code)"
+          >
+            {{ inv.code }} · 复制链接
+          </button>
+        </div>
       </div>
-    </div>
+
+      <form @submit.prevent="onCreate">
+        <div class="form-group">
+          <label class="form-label">绑定套餐</label>
+          <select v-model.number="createForm.plan_id" class="select" required>
+            <option v-for="p in plans" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">自定义邀请码（留空则自动随机生成）</label>
+            <input v-model="createForm.code" class="input mono" placeholder="可选，如 TEAM2026" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">批量生成数量（未自定义时生效）</label>
+            <input v-model.number="createForm.count" type="number" min="1" max="50" class="input" :disabled="!!createForm.code" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">最大使用次数（0 表示不限）</label>
+            <input v-model.number="createForm.max_uses" type="number" min="0" class="input" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">有效天数（0 表示长期有效）</label>
+            <input v-model.number="createForm.expire_days" type="number" min="0" class="input" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">备注</label>
+          <input v-model="createForm.note" class="input" placeholder="例如：新入职研发同学" />
+        </div>
+        <div class="btn-group" style="justify-content: flex-end;">
+          <button class="btn btn-primary" :disabled="creating || isDuplicateCreateBlocked">
+            {{ creating ? '生成中...' : (isDuplicateCreateBlocked ? '已生成（修改参数后可再生成）' : '确认生成') }}
+          </button>
+        </div>
+      </form>
+    </PanelModal>
 
     <!-- 使用记录弹窗 -->
-    <div v-if="usageModal.visible" class="modal-backdrop" @click.self="usageModal.visible = false">
-      <div class="modal-box">
-        <div class="modal-header">
-          <h3 class="modal-title">邀请码 {{ usageModal.code }} 使用记录</h3>
-          <button class="btn btn-sm" @click="usageModal.visible = false">关闭</button>
-        </div>
-        <div class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>注册用户</th>
-                <th>使用时间</th>
-                <th>客户端 IP</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="u in usageModal.usages" :key="u.id">
-                <td><strong>{{ u.username }}</strong></td>
-                <td>{{ formatDate(u.used_at) }}</td>
-                <td class="mono">{{ u.client_ip || '-' }}</td>
-              </tr>
-              <tr v-if="usageModal.usages.length === 0">
-                <td colspan="3" style="text-align: center; color: var(--text-muted);">暂无使用记录</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+    <PanelModal
+      :visible="usageModal.visible"
+      :title="`邀请码 ${usageModal.code} 使用记录`"
+      test-id="admin-invite-usage-modal"
+      @close="usageModal.visible = false"
+    >
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>注册用户</th>
+              <th>使用时间</th>
+              <th>客户端 IP</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="u in usageModal.usages" :key="u.id">
+              <td><strong>{{ u.username }}</strong></td>
+              <td>{{ formatDate(u.used_at) }}</td>
+              <td class="mono">{{ u.client_ip || '-' }}</td>
+            </tr>
+            <tr v-if="usageModal.usages.length === 0">
+              <td colspan="3" style="text-align: center; color: var(--text-muted);">暂无使用记录</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-    </div>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGet, apiGetCached, apiPost, peekApiCache } from '../../api/client'
 import { authState, showToast } from '../../stores/auth'
 import type { InviteCode, InviteUsage, Plan } from '../../types'
 import { copyText, formatDate } from '../../utils/format'
+import { serializeBaseline, shouldBlockDuplicateCreate } from '../../utils/panelCloseGuard'
 
 const cachedInvites = peekApiCache<{ invites: InviteCode[] }>('/api/admin/invites')
 const cachedPlans = peekApiCache<{ plans: Plan[] }>('/api/admin/plans')
@@ -198,6 +224,42 @@ const createForm = reactive({
   expire_days: 7,
   note: '',
 })
+const createCleanSnapshot = ref('')
+const lastCreatedSignature = ref<string | null>(null)
+const lastCreatedInvites = ref<InviteCode[]>([])
+const createSavedMessage = ref('')
+
+function serializeCreateForm(): string {
+  return serializeBaseline({ ...createForm })
+}
+
+const isCreateDirty = computed(
+  () => showCreate.value && createCleanSnapshot.value !== '' && serializeCreateForm() !== createCleanSnapshot.value,
+)
+
+const isDuplicateCreateBlocked = computed(() =>
+  shouldBlockDuplicateCreate({
+    editingId: null,
+    lastCreatedSignature: lastCreatedSignature.value,
+    currentSignature: serializeCreateForm(),
+  }),
+)
+
+function closeCreateModal() {
+  showCreate.value = false
+  createCleanSnapshot.value = ''
+  lastCreatedSignature.value = null
+  lastCreatedInvites.value = []
+  createSavedMessage.value = ''
+}
+
+function prepareNextInviteBatch() {
+  createForm.code = ''
+  createForm.note = ''
+  lastCreatedSignature.value = null
+  createSavedMessage.value = ''
+  createCleanSnapshot.value = serializeCreateForm()
+}
 
 const usageModal = reactive({
   visible: false,
@@ -247,15 +309,34 @@ function openCreate() {
   createForm.expire_days = 7
   createForm.note = ''
   createForm.plan_id = plans.value[0].id
+  lastCreatedSignature.value = null
+  lastCreatedInvites.value = []
+  createSavedMessage.value = ''
+  createCleanSnapshot.value = serializeCreateForm()
   showCreate.value = true
 }
 
 async function onCreate() {
+  const sig = serializeCreateForm()
+  if (
+    shouldBlockDuplicateCreate({
+      editingId: null,
+      lastCreatedSignature: lastCreatedSignature.value,
+      currentSignature: sig,
+    })
+  ) {
+    showToast('当前参数已生成邀请码，如需再生成请修改参数或点击「继续生成新一批」', 'info')
+    return
+  }
   creating.value = true
   try {
     const res = await apiPost<{ invites: InviteCode[] }>('/api/admin/invites', createForm)
-    showToast(`成功生成 ${res.invites.length} 个邀请码`)
-    showCreate.value = false
+    const createdList = res.invites || []
+    lastCreatedInvites.value = createdList
+    createCleanSnapshot.value = sig
+    lastCreatedSignature.value = sig
+    createSavedMessage.value = `成功生成 ${createdList.length} 个邀请码，可点击下方按钮复制链接或点击右上角 × 关闭`
+    showToast(`成功生成 ${createdList.length} 个邀请码`)
     await load()
   } catch (err: any) {
     showToast(err?.message || '生成失败', 'error')

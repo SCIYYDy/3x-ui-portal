@@ -95,77 +95,83 @@
     </div>
 
     <!-- 编辑/新建教程弹窗（带 Markdown 实时预览） -->
-    <div v-if="showModal" class="modal-backdrop" @click.self="showModal = false">
-      <div class="modal-box wide" style="max-width: 960px;">
-        <div class="modal-header">
-          <h3 class="modal-title">{{ editingId ? '编辑教程' : '新建教程' }}</h3>
-          <button class="btn btn-sm" @click="showModal = false">关闭</button>
+    <PanelModal
+      :visible="showModal"
+      :title="editingId ? `编辑教程 #${editingId}` : '新建教程'"
+      :dirty="isFormDirty"
+      :busy="saving"
+      :saved-message="savedMessage"
+      box-class="wide"
+      box-style="max-width: 960px;"
+      test-id="admin-tutorial-form-modal"
+      @close="closeModal"
+    >
+      <form @submit.prevent="onSave">
+        <div class="grid-3">
+          <div class="form-group">
+            <label class="form-label">教程标题</label>
+            <input v-model="draft.title" class="input" required placeholder="例如：Windows / macOS 快速上手（Clash Mi）" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">平台分类</label>
+            <select v-model="draft.platform" class="select">
+              <option value="windows">Windows</option>
+              <option value="macos">macOS</option>
+              <option value="android">Android</option>
+              <option value="ios">iOS</option>
+              <option value="general">通用说明</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">排序权重（越小越靠前）</label>
+            <div style="display: flex; gap: 10px; align-items: center;">
+              <input v-model.number="draft.sort_order" type="number" class="input" style="max-width: 100px;" />
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px;">
+                <input v-model="draft.published" type="checkbox" /> 已发布
+              </label>
+            </div>
+          </div>
         </div>
 
-        <form @submit.prevent="onSave">
-          <div class="grid-3">
-            <div class="form-group">
-              <label class="form-label">教程标题</label>
-              <input v-model="draft.title" class="input" required placeholder="例如：Windows / macOS 快速上手（Clash Mi）" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">平台分类</label>
-              <select v-model="draft.platform" class="select">
-                <option value="windows">Windows</option>
-                <option value="macos">macOS</option>
-                <option value="android">Android</option>
-                <option value="ios">iOS</option>
-                <option value="general">通用说明</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label class="form-label">排序权重（越小越靠前）</label>
-              <div style="display: flex; gap: 10px; align-items: center;">
-                <input v-model.number="draft.sort_order" type="number" class="input" style="max-width: 100px;" />
-                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px;">
-                  <input v-model="draft.published" type="checkbox" /> 已发布
-                </label>
-              </div>
-            </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">Markdown 内容</label>
+            <textarea
+              v-model="draft.content"
+              class="textarea mono"
+              style="min-height: 300px;"
+              required
+              placeholder="支持 Markdown 语法。推荐填写客户端下载与导入步骤，例如推荐使用 Clash Mi（https://github.com/KaringX/clashmi），并注明在订阅配置中开启 X-HWID 开关后刷新一次订阅。"
+            />
           </div>
+          <div class="form-group">
+            <label class="form-label">实时预览（XSS 安全渲染）</label>
+            <div
+              class="markdown-body"
+              style="border: 1px solid var(--border); border-radius: 6px; padding: 12px; min-height: 300px; max-height: 360px; overflow-y: auto; background: var(--surface-subtle);"
+              v-html="renderSafeMarkdown(draft.content)"
+            />
+          </div>
+        </div>
 
-          <div class="grid-2">
-            <div class="form-group">
-              <label class="form-label">Markdown 内容</label>
-              <textarea
-                v-model="draft.content"
-                class="textarea mono"
-                style="min-height: 300px;"
-                required
-                placeholder="支持 Markdown 语法。推荐填写客户端下载与导入步骤，例如推荐使用 Clash Mi（https://github.com/KaringX/clashmi），并注明在订阅配置中开启 X-HWID 开关后刷新一次订阅。"
-              />
-            </div>
-            <div class="form-group">
-              <label class="form-label">实时预览（XSS 安全渲染）</label>
-              <div
-                class="markdown-body"
-                style="border: 1px solid var(--border); border-radius: 6px; padding: 12px; min-height: 300px; max-height: 360px; overflow-y: auto; background: var(--surface-subtle);"
-                v-html="renderSafeMarkdown(draft.content)"
-              />
-            </div>
-          </div>
-
-          <div class="btn-group" style="justify-content: flex-end;">
-            <button type="button" class="btn" @click="showModal = false">取消</button>
-            <button class="btn btn-primary" :disabled="saving">{{ saving ? '保存中...' : '保存教程' }}</button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <div class="btn-group" style="justify-content: flex-end;">
+          <button class="btn btn-primary" :disabled="saving">
+            {{ saving ? '保存中...' : (editingId ? '保存修改' : '保存教程') }}
+          </button>
+        </div>
+      </form>
+    </PanelModal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { Tutorial } from '../../types'
 import { platformLabel, renderSafeMarkdown } from '../../utils/format'
+import { serializeBaseline } from '../../utils/panelCloseGuard'
 
 const cachedTutorials = peekApiCache<{ tutorials: Tutorial[] }>('/api/admin/tutorials')
 const tutorials = ref<Tutorial[]>(cachedTutorials?.tutorials || [])
@@ -175,6 +181,8 @@ const platformFilter = ref('')
 const showModal = ref(false)
 const editingId = ref<number | null>(null)
 const saving = ref(false)
+const savedMessage = ref('')
+const cleanSnapshot = ref('')
 
 const tutorialStats = computed(() => {
   let published = 0
@@ -203,6 +211,20 @@ const draft = reactive({
   published: true,
 })
 
+function serializeDraft(): string {
+  return serializeBaseline({ ...draft })
+}
+
+const isFormDirty = computed(
+  () => showModal.value && cleanSnapshot.value !== '' && serializeDraft() !== cleanSnapshot.value,
+)
+
+function closeModal() {
+  showModal.value = false
+  savedMessage.value = ''
+  cleanSnapshot.value = ''
+}
+
 async function load(force = false) {
   try {
     const res = await apiGetCached<{ tutorials: Tutorial[] }>('/api/admin/tutorials', {
@@ -219,21 +241,25 @@ async function load(force = false) {
 
 function openCreate() {
   editingId.value = null
+  savedMessage.value = ''
   draft.title = ''
   draft.platform = 'windows'
   draft.content = ''
   draft.sort_order = 10
   draft.published = true
+  cleanSnapshot.value = serializeDraft()
   showModal.value = true
 }
 
 function openEdit(t: Tutorial) {
   editingId.value = t.id
+  savedMessage.value = ''
   draft.title = t.title
   draft.platform = t.platform
   draft.content = t.content
   draft.sort_order = t.sort_order
   draft.published = t.published
+  cleanSnapshot.value = serializeDraft()
   showModal.value = true
 }
 
@@ -241,13 +267,21 @@ async function onSave() {
   saving.value = true
   try {
     if (editingId.value) {
-      await apiPut(`/api/admin/tutorials/${editingId.value}`, draft)
+      await apiPut<{ tutorial: Tutorial }>(`/api/admin/tutorials/${editingId.value}`, draft)
+      cleanSnapshot.value = serializeDraft()
+      savedMessage.value = `教程 #${editingId.value} 已保存，可继续编辑或点击右上角 × 关闭`
       showToast('教程已更新')
     } else {
-      await apiPost('/api/admin/tutorials', draft)
+      const res = await apiPost<{ tutorial: Tutorial }>('/api/admin/tutorials', draft)
+      if (res?.tutorial?.id) {
+        editingId.value = res.tutorial.id
+      }
+      cleanSnapshot.value = serializeDraft()
+      savedMessage.value = editingId.value
+        ? `教程已创建（#${editingId.value}），继续修改并保存将更新此教程`
+        : '教程已创建，可点击右上角 × 关闭'
       showToast('教程已创建')
     }
-    showModal.value = false
     await load()
   } catch (err: any) {
     showToast(err?.message || '保存失败', 'error')

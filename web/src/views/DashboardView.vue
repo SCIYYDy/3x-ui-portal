@@ -346,48 +346,49 @@
     <QrModal :visible="qrModal.visible" :title="qrModal.title" :text="qrModal.text" @close="qrModal.visible = false" />
 
     <!-- 重置订阅二次确认弹窗 -->
-    <div v-if="showResetModal" class="modal-backdrop" @click.self="showResetModal = false">
-      <div class="modal-box" style="max-width: 460px;">
-        <div class="modal-header">
-          <h3 class="modal-title">确认重置订阅链接？</h3>
-          <button class="btn btn-sm" @click="showResetModal = false">取消</button>
-        </div>
-        <p style="color: var(--text-secondary); margin-top: 0; font-size: 13.5px;">
-          重置后，系统会立即生成新的订阅 Token、同步轮换 3x-ui 节点 UUID，并<strong>同步清空当前已绑定的全部 HWID 设备记录</strong>（避免旧设备或泄露端继续占用设备名额）。<strong>旧订阅链接和旧节点配置将立刻失效</strong>，您需要在客户端中重新导入新链接。
-        </p>
-        <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-          <button class="btn" @click="showResetModal = false">取消</button>
-          <button class="btn btn-danger" :disabled="resetting" @click="onConfirmResetSub">
-            {{ resetting ? '正在重置...' : '确认重置并清空设备' }}
-          </button>
-        </div>
+    <PanelModal
+      :visible="showResetModal"
+      title="确认重置订阅链接？"
+      :busy="resetting"
+      box-style="max-width: 460px;"
+      test-id="dashboard-reset-sub-modal"
+      @close="showResetModal = false"
+    >
+      <p style="color: var(--text-secondary); margin-top: 0; font-size: 13.5px;">
+        重置后，系统会立即生成新的订阅 Token、同步轮换 3x-ui 节点 UUID，并<strong>同步清空当前已绑定的全部 HWID 设备记录</strong>（避免旧设备或泄露端继续占用设备名额）。<strong>旧订阅链接和旧节点配置将立刻失效</strong>，您需要在客户端中重新导入新链接。
+      </p>
+      <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
+        <button type="button" class="btn btn-danger" :disabled="resetting" @click="onConfirmResetSub">
+          {{ resetting ? '正在重置...' : '确认重置并清空设备' }}
+        </button>
       </div>
-    </div>
+    </PanelModal>
 
     <!-- 解绑设备二次确认弹窗 -->
-    <div v-if="unbindTarget" class="modal-backdrop" @click.self="unbindTarget = null">
-      <div class="modal-box" style="max-width: 440px;">
-        <div class="modal-header">
-          <h3 class="modal-title">确认解绑设备？</h3>
-          <button class="btn btn-sm" @click="unbindTarget = null">取消</button>
-        </div>
-        <p style="color: var(--text-secondary); margin-top: 0; font-size: 13.5px;">
-          确定解绑设备 <strong>{{ unbindTarget.device_model || shortHWID(unbindTarget.hwid) }}</strong> 吗？解绑后会立即释放一个设备名额，并消耗 1 次近 7 天自助解绑额度（当前剩余 {{ devicesData?.self_unbind_remaining_7d ?? 0 }} 次）。
-        </p>
-        <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-          <button class="btn" @click="unbindTarget = null">取消</button>
-          <button class="btn btn-danger" :disabled="unbinding" @click="onConfirmUnbind">
-            {{ unbinding ? '解绑中...' : '确认解绑' }}
-          </button>
-        </div>
+    <PanelModal
+      :visible="Boolean(unbindTarget)"
+      title="确认解绑设备？"
+      :busy="unbinding"
+      box-style="max-width: 440px;"
+      test-id="dashboard-unbind-device-modal"
+      @close="unbindTarget = null"
+    >
+      <p v-if="unbindTarget" style="color: var(--text-secondary); margin-top: 0; font-size: 13.5px;">
+        确定解绑设备 <strong>{{ unbindTarget.device_model || shortHWID(unbindTarget.hwid) }}</strong> 吗？解绑后会立即释放一个设备名额，并消耗 1 次近 7 天自助解绑额度（当前剩余 {{ devicesData?.self_unbind_remaining_7d ?? 0 }} 次）。
+      </p>
+      <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
+        <button type="button" class="btn btn-danger" :disabled="unbinding" @click="onConfirmUnbind">
+          {{ unbinding ? '解绑中...' : '确认解绑' }}
+        </button>
       </div>
-    </div>
+    </PanelModal>
   </AppShell>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AppShell from '../components/AppShell.vue'
+import PanelModal from '../components/PanelModal.vue'
 import QrModal from '../components/QrModal.vue'
 import { apiDelete, apiGetCached, apiPost, peekApiCache } from '../api/client'
 import { authState, showToast } from '../stores/auth'
