@@ -965,49 +965,7 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminUpdatePlan(w http.ResponseWriter, r *http.Request) {
-	id, err := parseIDParam(r, "id")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "无效的套餐 ID")
-		return
-	}
-	existing, err := s.store.GetPlan(r.Context(), id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "套餐不存在")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取套餐失败")
-		return
-	}
-	var req adminPlanRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	p, err := s.buildPlanFromRequest(r.Context(), req, &existing)
-	if err != nil {
-		s.writePlanBuildError(w, err)
-		return
-	}
-	p.ID = id
-	updated, err := s.store.UpdatePlan(r.Context(), p)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "套餐不存在")
-		return
-	}
-	if errors.Is(err, store.ErrConflict) {
-		writeError(w, http.StatusConflict, "同名套餐已存在")
-		return
-	}
-	if errors.Is(err, model.ErrInvalidTrafficRate) {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "更新套餐失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"plan": updated})
+	s.handleAdminUpdatePlanWithSync(w, r)
 }
 
 func (s *Server) handleAdminDeletePlan(w http.ResponseWriter, r *http.Request) {
@@ -1184,16 +1142,18 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Status            *string    `json:"status"`
-		PlanID            *int64     `json:"plan_id"`
-		ApplyPlanDefaults *bool      `json:"apply_plan_defaults"`
-		ApplyPlanExpiry   *bool      `json:"apply_plan_expiry"`
-		TrafficLimitGB    *float64   `json:"traffic_limit_gb"`
-		TrafficLimitBytes *int64     `json:"traffic_limit_bytes"`
-		DeviceLimit       *int       `json:"device_limit"`
-		ExpiresAt         *time.Time `json:"expires_at"`
-		ClearExpiry       bool       `json:"clear_expiry"`
-		ExtendDays        int        `json:"extend_days"`
+		Status             *string    `json:"status"`
+		PlanID             *int64     `json:"plan_id"`
+		ApplyPlanDefaults  *bool      `json:"apply_plan_defaults"`
+		ApplyPlanExpiry    *bool      `json:"apply_plan_expiry"`
+		TrafficLimitGB     *float64   `json:"traffic_limit_gb"`
+		TrafficLimitBytes  *int64     `json:"traffic_limit_bytes"`
+		DeviceLimit        *int       `json:"device_limit"`
+		CustomTrafficLimit *bool      `json:"custom_traffic_limit"`
+		CustomDeviceLimit  *bool      `json:"custom_device_limit"`
+		ExpiresAt          *time.Time `json:"expires_at"`
+		ClearExpiry        bool       `json:"clear_expiry"`
+		ExtendDays         int        `json:"extend_days"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -1222,10 +1182,26 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var oldPlan, newPlan *model.Plan
+	var rawOldPlan model.Plan
+	var oldPending *store.PlanSyncState
+	var oldResiduals []model.PlanInboundBinding
 	if existing.PlanID != nil {
-		if p, err := s.store.GetPlan(r.Context(), *existing.PlanID); err == nil {
-			oldPlan = &p
-			newPlan = &p
+		p, err := s.store.GetPlan(r.Context(), *existing.PlanID)
+		if err == nil {
+			eff, pending, cpErr := s.effectivePlanForUser(r.Context(), existing, p)
+			if cpErr != nil {
+				s.logger.Error("read plan sync state in admin user update failed", "plan_id", p.ID, "user", existing.Username, "error", cpErr)
+				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
+				return
+			}
+			rawOldPlan = p
+			oldPlan = &eff
+			newPlan = &eff
+			oldPending = pending
+			oldResiduals = pending.ResidualInboundsForUser(existing.ID)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "查询用户当前套餐失败")
+			return
 		}
 	}
 
@@ -1237,15 +1213,29 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	planChanged := false
 	if req.PlanID != nil && *req.PlanID > 0 {
-		p, err := s.store.GetPlan(r.Context(), *req.PlanID)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "目标套餐不存在")
-			return
+		if existing.PlanID != nil && *existing.PlanID == *req.PlanID {
+			planChanged = false
+			// Preserve the user's current effective plan when editing without switching plans
+			// during an interrupted multi-user plan sync.
+			if newPlan == nil {
+				p, err := s.store.GetPlan(r.Context(), *req.PlanID)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, "目标套餐不存在")
+					return
+				}
+				newPlan = &p
+			}
+		} else {
+			p, err := s.store.GetPlan(r.Context(), *req.PlanID)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "目标套餐不存在")
+				return
+			}
+			pid := p.ID
+			updated.PlanID = &pid
+			newPlan = &p
+			planChanged = true
 		}
-		pid := p.ID
-		updated.PlanID = &pid
-		newPlan = &p
-		planChanged = existing.PlanID == nil || *existing.PlanID != p.ID
 	}
 
 	applyDefaults := planChanged
@@ -1318,6 +1308,26 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// Settle any unsynced raw traffic incurred under oldPlan before mutating 3x-ui inbounds
 	// so switching plans never loses unsynced traffic or bills it at the wrong plan's multiplier.
 	if planChanged && oldPlan != nil {
+		if oldPending != nil {
+			if _, hasPD := oldPending.UserPendingDeletes[existing.ID]; hasPD {
+				snap, snapErr := s.syncer.LoadPlanSyncSnapshot(r.Context())
+				if snapErr != nil {
+					writeError(w, http.StatusBadGateway, "同步到 3x-ui 失败: "+snapErr.Error())
+					return
+				}
+				if snap.XUIConfigured {
+					recU, recPlan, _, pdErr := s.syncer.ReconcilePendingDeleteForUser(r.Context(), existing, rawOldPlan, oldPending, snap.InboundMap)
+					if pdErr != nil {
+						writeError(w, http.StatusInternalServerError, "恢复中途删除入站状态失败")
+						return
+					}
+					existing = recU
+					updated.RawTrafficUpBytes = recU.RawTrafficUpBytes
+					updated.RawTrafficDownBytes = recU.RawTrafficDownBytes
+					oldPlan = &recPlan
+				}
+			}
+		}
 		settledUp, settledDown, settled, settleErr := s.syncer.SettleUserTrafficBeforePlanChange(r.Context(), existing, oldPlan)
 		if settleErr != nil {
 			s.logger.Warn("settle unsynced traffic before plan switch failed", "user", updated.Username, "error", settleErr)
@@ -1361,20 +1371,53 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	syncRes, err := s.syncer.SyncUserPlanChangeWithBaseline(r.Context(), updated, oldPlan, newPlan)
+	customTraffic, customDevice, ovErr := s.computeQuotaOverridesAfterAdminUserUpdate(
+		r.Context(), existing, updated, oldPlan, newPlan, planChanged, applyDefaults,
+		req.CustomTrafficLimit, req.CustomDeviceLimit,
+	)
+	if ovErr != nil {
+		s.logger.Error("read user quota override failed", "user", existing.Username, "error", ovErr)
+		writeError(w, http.StatusInternalServerError, "读取成员自定义配额状态失败")
+		return
+	}
+
+	syncOldPlan := oldPlan
+	if planChanged && oldPlan != nil && len(oldResiduals) > 0 {
+		cp := *oldPlan
+		cp.InboundBindings = append(append([]model.PlanInboundBinding(nil), oldPlan.InboundBindings...), oldResiduals...)
+		syncOldPlan = &cp
+	}
+
+	syncRes, err := s.syncer.SyncUserPlanChangeWithBaseline(r.Context(), updated, syncOldPlan, newPlan)
 	if err != nil {
 		s.logger.Warn("sync user update to 3x-ui failed", "user", updated.Username, "error", err)
 		writeError(w, http.StatusBadGateway, "同步到 3x-ui 失败: "+err.Error())
 		return
 	}
 
-	var saved model.User
-	if planChanged && syncRes.XUIConfigured {
-		saved, err = s.store.UpdateUserAdminFieldsWithTrafficAndRawBaseline(r.Context(), updated, syncRes.RawTrafficUp, syncRes.RawTrafficDown)
-	} else {
-		saved, err = s.store.UpdateUserAdminFields(r.Context(), updated)
+	var scrubPlanIDs []int64
+	if planChanged {
+		if existing.PlanID != nil {
+			scrubPlanIDs = append(scrubPlanIDs, *existing.PlanID)
+		}
+		if updated.PlanID != nil {
+			scrubPlanIDs = append(scrubPlanIDs, *updated.PlanID)
+		}
 	}
+
+	dctx, dcancel := durableDBContext(r.Context())
+	saved, err := s.store.CommitAdminUserUpdateWithSyncCleanup(dctx, store.AdminUserUpdateCommit{
+		User:                updated,
+		UpdateTrafficAndRaw: planChanged && syncRes.XUIConfigured,
+		RawTrafficUp:        syncRes.RawTrafficUp,
+		RawTrafficDown:      syncRes.RawTrafficDown,
+		CustomTrafficLimit:  customTraffic,
+		CustomDeviceLimit:   customDevice,
+		ScrubPlanIDs:        scrubPlanIDs,
+	})
+	dcancel()
 	if err != nil {
+		s.logger.Error("commit admin user update failed", "user", updated.Username, "error", err)
 		writeError(w, http.StatusInternalServerError, "更新用户失败")
 		return
 	}
@@ -1404,11 +1447,20 @@ func (s *Server) handleAdminResetUserTraffic(w http.ResponseWriter, r *http.Requ
 	var plan *model.Plan
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
-			plan = &p
-			if err := s.syncer.ResetUserTrafficNow(r.Context(), u, p); err != nil {
+			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, p)
+			if cpErr != nil {
+				s.logger.Error("read plan sync state in admin reset traffic failed", "plan_id", p.ID, "user", u.Username, "error", cpErr)
+				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
+				return
+			}
+			plan = &eff
+			if err := s.syncer.ResetUserTrafficNow(r.Context(), u, eff); err != nil {
 				writeError(w, http.StatusBadGateway, "重置 3x-ui 流量失败: "+err.Error())
 				return
 			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "查询用户套餐失败")
+			return
 		}
 	}
 
@@ -1465,11 +1517,22 @@ func (s *Server) handleAdminResetUserSub(w http.ResponseWriter, r *http.Request)
 	updated.ClientUUID = newUUID
 
 	if u.PlanID != nil {
-		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil && (len(p.InboundBindings) > 0 || len(p.NodeIDs) > 0) {
-			if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, p); err != nil {
-				writeError(w, http.StatusBadGateway, "同步 3x-ui UUID 失败: "+err.Error())
+		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
+			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, p)
+			if cpErr != nil {
+				s.logger.Error("read plan sync state in admin reset sub failed", "plan_id", p.ID, "user", u.Username, "error", cpErr)
+				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
 				return
 			}
+			if len(eff.InboundBindings) > 0 || len(eff.NodeIDs) > 0 {
+				if err := s.syncer.RotateUserUUID(r.Context(), updated, oldUUID, eff); err != nil {
+					writeError(w, http.StatusBadGateway, "同步 3x-ui UUID 失败: "+err.Error())
+					return
+				}
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "查询用户套餐失败")
+			return
 		}
 	}
 
@@ -1628,10 +1691,25 @@ func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
-			_ = s.syncer.DeleteUserClients(r.Context(), u, &p)
+			eff, pending, cpErr := s.effectivePlanForUser(r.Context(), u, p)
+			if cpErr != nil {
+				s.logger.Error("read plan sync state in admin delete user failed", "plan_id", p.ID, "user", u.Username, "error", cpErr)
+				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
+				return
+			}
+			if res := pending.ResidualInboundsForUser(u.ID); len(res) > 0 {
+				eff.InboundBindings = append(append([]model.PlanInboundBinding(nil), eff.InboundBindings...), res...)
+			}
+			_ = s.syncer.DeleteUserClients(r.Context(), u, &eff)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusInternalServerError, "查询用户套餐失败")
+			return
 		}
 	}
-	if err := s.store.DeleteUser(r.Context(), id); err != nil {
+	dctx, dcancel := durableDBContext(r.Context())
+	err = s.store.DeleteUserAndScrubPlanSyncState(dctx, id, u.PlanID)
+	dcancel()
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "删除用户失败")
 		return
 	}
