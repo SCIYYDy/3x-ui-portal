@@ -1338,3 +1338,173 @@ func TestDegradationFailureRecoveryDriftAndConcurrency(t *testing.T) {
 		t.Fatalf("expected kernel and DB in sync after concurrent ops: err=%v enf=%+v", err, ov.Status.Enforcer)
 	}
 }
+
+func TestInvalidSSHAndProtectedPortsBlockAllWrites(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		cfg       config.Config
+		wantSubstr string
+	}{
+		{
+			name: "invalid ssh port placeholder",
+			cfg: config.Config{
+				ListenAddr:             ":8080",
+				IPGuardTargetPorts:     []int{8443},
+				IPGuardSSHPorts:        []int{22},
+				IPGuardInvalidSSHPorts: []string{"<YOUR_SSH_PORT>"},
+			},
+			wantSubstr: "PORTAL_IP_GUARD_SSH_PORTS",
+		},
+		{
+			name: "invalid protected port token",
+			cfg: config.Config{
+				ListenAddr:                   ":8080",
+				IPGuardTargetPorts:           []int{8443},
+				IPGuardSSHPorts:              []int{22},
+				IPGuardInvalidProtectedPorts: []string{"70000", "abc"},
+			},
+			wantSubstr: "PORTAL_IP_GUARD_PROTECTED_PORTS",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openTempStore(t)
+			logPath := filepath.Join(t.TempDir(), "ufw.log")
+			appendLines(t, logPath, nil)
+			tc.cfg.IPGuardLogPath = logPath
+
+			fake := NewFakeEnforcer()
+			mgr := ipguard.New(st, tc.cfg, nil)
+			mgr.SetEnforcer(fake)
+			mgr.SetListeningTCPPortsFunc(okListeningPorts(8443, 8080, 22))
+			_ = mgr.Init(ctx)
+
+			ov, err := mgr.Overview(ctx)
+			if err != nil {
+				t.Fatalf("overview: %v", err)
+			}
+			if ov.Status.Enforcer.Available {
+				t.Fatalf("expected enforcer unavailable on invalid port config: %+v", ov.Status.Enforcer)
+			}
+			if !ov.Status.Enforcer.ConfigConflict {
+				t.Fatalf("expected ConfigConflict=true on invalid port config: %+v", ov.Status.Enforcer)
+			}
+			if !strings.Contains(ov.Status.Enforcer.Error, tc.wantSubstr) {
+				t.Fatalf("expected error to mention %s, got %q", tc.wantSubstr, ov.Status.Enforcer.Error)
+			}
+			if _, _, err := mgr.ManualBan(ctx, "198.51.100.88", "1h", "test", "admin"); !errors.Is(err, ipguard.ErrConfigConflict) {
+				t.Fatalf("expected ErrConfigConflict on ManualBan, got %v", err)
+			}
+			if _, err := mgr.SetAutoBanEnabled(ctx, true); !errors.Is(err, ipguard.ErrConfigConflict) {
+				t.Fatalf("expected ErrConfigConflict on SetAutoBanEnabled, got %v", err)
+			}
+			if fake.SyncCalls() != 0 {
+				t.Fatalf("expected ZERO nft writes on invalid port config, got sync=%d", fake.SyncCalls())
+			}
+		})
+	}
+}
+
+func TestCursorLoadErrorPausesWithoutOverwritingEOFAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	st := openTempStore(t)
+	logPath := filepath.Join(t.TempDir(), "ufw.log")
+	appendLines(t, logPath, nil)
+
+	curTime := time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC)
+	newMgr := func() *ipguard.Manager {
+		fake := NewFakeEnforcer()
+		m := ipguard.New(st, config.Config{
+			ListenAddr:         ":8080",
+			IPGuardLogPath:     logPath,
+			IPGuardTargetPorts: []int{8443},
+			IPGuardSSHPorts:    []int{22},
+		}, nil)
+		m.SetEnforcer(fake)
+		m.SetListeningTCPPortsFunc(okListeningPorts(8443, 8080, 22))
+		m.SetNowFunc(func() time.Time { return curTime })
+		return m
+	}
+
+	// 1. Initial run ingests 3 ports and persists cursor at offset X.
+	mgr1 := newMgr()
+	if err := mgr1.Init(ctx); err != nil {
+		t.Fatalf("mgr1 init: %v", err)
+	}
+	appendLines(t, logPath, []string{
+		makeUFWBlockLine(curTime, "198.51.100.77", 30001, 51001),
+		makeUFWBlockLine(curTime.Add(1*time.Second), "198.51.100.77", 30002, 51002),
+		makeUFWBlockLine(curTime.Add(2*time.Second), "198.51.100.77", 30003, 51003),
+	})
+	if err := mgr1.Tick(ctx); err != nil {
+		t.Fatalf("mgr1 tick: %v", err)
+	}
+	savedCursor, ok, err := st.GetIPGuardLogCursor(ctx)
+	if err != nil || !ok || savedCursor.Offset <= 0 {
+		t.Fatalf("expected persisted cursor > 0, got cur=%+v ok=%v err=%v", savedCursor, ok, err)
+	}
+
+	// 2. While restarting, 5 more lines are appended to the log file.
+	curTime = curTime.Add(10 * time.Second)
+	appendLines(t, logPath, []string{
+		makeUFWBlockLine(curTime, "198.51.100.77", 30004, 51004),
+		makeUFWBlockLine(curTime.Add(1*time.Second), "198.51.100.77", 30005, 51005),
+		makeUFWBlockLine(curTime.Add(2*time.Second), "198.51.100.77", 30006, 51006),
+		makeUFWBlockLine(curTime.Add(3*time.Second), "198.51.100.77", 30007, 51007),
+		makeUFWBlockLine(curTime.Add(4*time.Second), "198.51.100.77", 30008, 51008),
+	})
+
+	// 3. New manager fails to read persisted cursor (transient DB error):
+	//    MUST pause, surface unavailable log source, and NEVER overwrite stored cursor with EOF!
+	mgr2 := newMgr()
+	mgr2.SetLoadCursorFunc(func(context.Context) (store.IPGuardLogCursor, bool, error) {
+		return store.IPGuardLogCursor{}, false, errors.New("sqlite database is locked")
+	})
+	_ = mgr2.Init(ctx)
+	_ = mgr2.Tick(ctx)
+
+	ov, err := mgr2.Overview(ctx)
+	if err != nil {
+		t.Fatalf("mgr2 overview: %v", err)
+	}
+	if ov.Status.LogSource.Available {
+		t.Fatalf("expected log_source.available=false when cursor load fails: %+v", ov.Status.LogSource)
+	}
+	if !strings.Contains(ov.Status.LogSource.Error, "读取已保存的日志游标失败") {
+		t.Fatalf("expected cursor load error surfaced, got %q", ov.Status.LogSource.Error)
+	}
+	if _, err := mgr2.SetAutoBanEnabled(ctx, true); !errors.Is(err, ipguard.ErrUnavailable) {
+		t.Fatalf("expected SetAutoBanEnabled rejected while cursor load fails, got %v", err)
+	}
+
+	// Verify DB cursor offset was NOT overwritten with EOF!
+	afterFailCursor, ok, err := st.GetIPGuardLogCursor(ctx)
+	if err != nil || !ok {
+		t.Fatalf("read cursor after failure: ok=%v err=%v", ok, err)
+	}
+	if afterFailCursor.Offset != savedCursor.Offset {
+		t.Fatalf("persisted cursor MUST NOT be overwritten with EOF: want offset=%d, got=%d", savedCursor.Offset, afterFailCursor.Offset)
+	}
+
+	// 4. Cursor store recovers -> next tick MUST resume from old offset and capture all 5 lines with zero loss!
+	mgr2.SetLoadCursorFunc(nil)
+	if err := mgr2.Tick(ctx); err != nil {
+		t.Fatalf("mgr2 recovery tick: %v", err)
+	}
+	ov, err = mgr2.Overview(ctx)
+	if err != nil {
+		t.Fatalf("mgr2 recovery overview: %v", err)
+	}
+	if !ov.Status.LogSource.Available || ov.Status.LogSource.Error != "" {
+		t.Fatalf("expected log_source recovered, got %+v", ov.Status.LogSource)
+	}
+	detail, err := mgr2.GetIPDetail(ctx, "198.51.100.77")
+	if err != nil {
+		t.Fatalf("detail: %v", err)
+	}
+	if detail.Anomaly == nil || detail.Anomaly.DistinctPortCount != 8 || detail.Anomaly.HitCount != 8 {
+		t.Fatalf("expected all 8 ports (no missed events, no duplicates) after cursor recovery, got %+v", detail.Anomaly)
+	}
+}

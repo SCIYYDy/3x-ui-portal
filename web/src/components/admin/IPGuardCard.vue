@@ -68,12 +68,15 @@
         <div class="ipg-metric" data-testid="ip-guard-metric-active">
           <span class="ipg-metric-label">当前封禁</span>
           <strong class="ipg-metric-val mono">{{ overview.summary.active_ban_count }}</strong>
-          <span class="ipg-metric-sub">
+          <span class="ipg-metric-sub" data-testid="ip-guard-metric-active-sub">
             <template v-if="overview.status.enforcer.residual_table">
               检测到残留专表（{{ overview.status.enforcer.kernel_active_count }} IP），需手动清理
             </template>
             <template v-else-if="!overview.status.enforcer.available">
               内核执行不可用
+            </template>
+            <template v-else-if="hasLocallyExpiredBans">
+              {{ expirySyncFailed ? '有封禁已到期（自动刷新失败 · 待核验）' : '有封禁已到期 · 正在核验状态' }}
             </template>
             <template v-else-if="overview.status.enforcer.kernel_verify_state === 'unverified'">
               内核回读失败 · 待核验
@@ -108,7 +111,10 @@
             "
           >
             <template v-if="overview.status.enforcer.config_conflict">
-              目标端口冲突：{{ (overview.status.enforcer.conflict_ports || []).join(', ') }}
+              <template v-if="(overview.status.enforcer.conflict_ports || []).length > 0">
+                目标端口冲突：{{ (overview.status.enforcer.conflict_ports || []).join(', ') }}
+              </template>
+              <template v-else>端口配置无效（已禁止写入）</template>
             </template>
             <template v-else-if="overview.status.enforcer.target_ports.length > 0">
               作用范围：仅 TCP {{ overview.status.enforcer.target_ports.join(', ') }} 新连接
@@ -195,14 +201,28 @@
         </div>
 
         <div v-if="activeTab === 'bans'" class="ipg-bans-toolbar">
-          <input
-            v-model="banSearch"
-            type="text"
-            class="input ipg-search-input mono"
-            placeholder="按 IP 筛选"
-            aria-label="按 IP 筛选封禁列表"
-            data-testid="ip-guard-ban-search"
-          />
+          <div class="ipg-search-wrap">
+            <input
+              v-model="banSearch"
+              type="text"
+              class="input ipg-search-input mono"
+              placeholder="按 IP 全量搜索"
+              aria-label="按 IP 全量搜索封禁列表"
+              data-testid="ip-guard-ban-search"
+              @keydown.enter.prevent="onImmediateBanSearch"
+            />
+            <button
+              v-if="banSearch"
+              type="button"
+              class="ipg-search-clear"
+              aria-label="清空 IP 搜索"
+              title="清空搜索"
+              data-testid="ip-guard-ban-search-clear"
+              @click="clearBanSearch"
+            >
+              ✕
+            </button>
+          </div>
           <div class="ipg-filter-pills" role="group" aria-label="封禁状态筛选">
             <button
               type="button"
@@ -418,10 +438,59 @@
         </div>
       </div>
 
-      <!-- Tab 2: 封禁列表（全部生效中 + 分页历史） -->
+      <!-- Tab 2: 封禁列表（全部生效中 + 分页历史；支持按 IP 服务端全量筛选） -->
       <div v-else data-testid="ip-guard-bans-panel">
-        <div v-if="filteredBans.length === 0" class="ipg-empty">
-          当前筛选条件下暂无封禁记录。
+        <div
+          v-if="isBanSearchActive"
+          class="ipg-search-status"
+          data-testid="ip-guard-ban-search-status"
+        >
+          <span>
+            全量筛选 <code class="mono">{{ normalizedBanSearch }}</code>：
+            <template v-if="banSearchLoading && banSearchLoadedQuery !== normalizedBanSearch">
+              查询中...
+            </template>
+            <template v-else-if="banSearchError">
+              查询失败
+            </template>
+            <template v-else>
+              共匹配 <strong>{{ banSearchTotal }}</strong> 条
+              <template v-if="banSearchLoading">（更新中...）</template>
+            </template>
+          </span>
+          <button
+            type="button"
+            class="ipg-link-btn"
+            data-testid="ip-guard-ban-search-reset"
+            @click="clearBanSearch"
+          >
+            清空筛选
+          </button>
+        </div>
+
+        <div
+          v-if="isBanSearchActive && banSearchLoading && displayedBans.length === 0"
+          class="ipg-empty"
+          data-testid="ip-guard-ban-search-loading"
+        >
+          正在全量查询匹配「{{ normalizedBanSearch }}」的封禁记录...
+        </div>
+        <div
+          v-else-if="isBanSearchActive && banSearchError"
+          class="ipg-search-error"
+          role="alert"
+          data-testid="ip-guard-ban-search-error"
+        >
+          <span>{{ banSearchError }}</span>
+          <button type="button" class="btn btn-sm" @click="onImmediateBanSearch">重试</button>
+        </div>
+        <div v-else-if="displayedBans.length === 0" class="ipg-empty" data-testid="ip-guard-bans-empty">
+          <template v-if="isBanSearchActive">
+            未找到匹配「{{ normalizedBanSearch }}」的封禁记录。
+          </template>
+          <template v-else>
+            当前筛选条件下暂无封禁记录。
+          </template>
         </div>
         <div v-else class="table-wrap">
           <table class="table ipg-table">
@@ -435,7 +504,7 @@
               </tr>
             </thead>
             <tbody>
-              <template v-for="b in filteredBans" :key="b.id">
+              <template v-for="b in displayedBans" :key="b.id">
                 <tr :data-testid="`ban-row-${b.id}`">
                   <td>
                     <button
@@ -474,11 +543,19 @@
                   </td>
                   <td>
                     <div class="ipg-status-cell">
-                      <span class="badge" :class="banStatusBadgeClass(b.status)">
-                        {{ banStatusLabel(b.status) }}
+                      <span
+                        class="badge"
+                        :class="banRowState(b).statusBadgeClass"
+                        :data-testid="`ban-status-badge-${b.id}`"
+                      >
+                        {{ banRowState(b).statusLabel }}
                       </span>
-                      <span v-if="b.status === 'active'" class="mono ipg-remaining">
-                        {{ formatRemainingDuration(liveRemainingSeconds(b)) }}
+                      <span
+                        v-if="b.status === 'active'"
+                        class="mono ipg-remaining"
+                        :data-testid="`ban-remaining-${b.id}`"
+                      >
+                        {{ banRowState(b).remainingText }}
                       </span>
                       <span v-else-if="b.status === 'unbanned'" class="ipg-sub-meta">
                         {{ b.unbanned_by ? `由 ${b.unbanned_by} 解封` : '已解封' }}
@@ -491,21 +568,19 @@
                         结束：{{ formatTimeShort(b.ended_at) }}
                       </span>
                     </div>
-                    <div v-if="b.status === 'active'" class="ipg-kernel-flag">
-                      <span class="badge" :class="b.kernel_enforced ? 'badge-success' : 'badge-warning'">
-                        {{
-                          b.kernel_enforced
-                            ? '内核已核验生效'
-                            : overview.status.enforcer.kernel_verify_state === 'unverified'
-                              ? '内核待核验'
-                              : '内核未确认生效'
-                        }}
+                    <div v-if="banRowState(b).showKernelBadge" class="ipg-kernel-flag">
+                      <span
+                        class="badge"
+                        :class="banRowState(b).kernelBadgeClass"
+                        :data-testid="`ban-kernel-badge-${b.id}`"
+                      >
+                        {{ banRowState(b).kernelBadgeLabel }}
                       </span>
                     </div>
                   </td>
                   <td>
                     <button
-                      v-if="b.status === 'active'"
+                      v-if="b.status === 'active' && !banRowState(b).locallyExpired"
                       type="button"
                       class="btn btn-sm"
                       :disabled="unbanningID !== null"
@@ -513,6 +588,16 @@
                       @click="onUnban(b)"
                     >
                       {{ unbanningID === b.id ? '解封中...' : '解封' }}
+                    </button>
+                    <button
+                      v-else-if="b.status === 'active' && banRowState(b).locallyExpired"
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="refreshing"
+                      :data-testid="`verify-expired-btn-${b.id}`"
+                      @click="onRefresh"
+                    >
+                      {{ refreshing ? '核验中...' : '刷新核验' }}
                     </button>
                     <button
                       v-else
@@ -608,7 +693,18 @@
             </tbody>
           </table>
 
-          <div v-if="banFilter !== 'active' && hasMoreHistory" class="ipg-load-more">
+          <div v-if="isBanSearchActive && banSearchHasMore" class="ipg-load-more">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="banSearchLoadingMore"
+              data-testid="ip-guard-load-more-search"
+              @click="onLoadMoreSearchBans"
+            >
+              {{ banSearchLoadingMore ? '加载中...' : `加载更多匹配结果（已显示 ${banSearchItems.length} / ${banSearchTotal}）` }}
+            </button>
+          </div>
+          <div v-else-if="!isBanSearchActive && banFilter !== 'active' && hasMoreHistory" class="ipg-load-more">
             <button
               type="button"
               class="btn btn-sm"
@@ -736,6 +832,7 @@
               autocomplete="off"
               :disabled="submittingBan"
               data-testid="ip-guard-input-ip"
+              @input="onManualBanFieldEdited"
             />
           </div>
 
@@ -750,7 +847,7 @@
                 :class="{ active: banForm.duration === opt.value }"
                 :disabled="submittingBan"
                 :data-testid="`ip-guard-duration-${opt.value}`"
-                @click="!submittingBan && (banForm.duration = opt.value)"
+                @click="onSelectBanDuration(opt.value)"
               >
                 {{ opt.label }}
               </button>
@@ -768,6 +865,7 @@
               placeholder="请输入具体的封禁理由，例如：持续探测多个关闭端口"
               :disabled="submittingBan"
               data-testid="ip-guard-input-reason"
+              @input="onManualBanFieldEdited"
             />
           </div>
 
@@ -795,7 +893,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { apiGet, apiGetCached, apiPost, apiPut, peekApiCache, setApiCacheData } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type {
@@ -804,6 +902,7 @@ import type {
   IPGuardBan,
   IPGuardBanListPageResponse,
   IPGuardBanMutationResponse,
+  IPGuardDurationKey,
   IPGuardIPDetailResponse,
   IPGuardOverviewResponse,
 } from '../../types'
@@ -813,19 +912,22 @@ import {
   anomalyStatusLabel,
   banSourceLabel,
   banStatusLabel,
+  buildBanListQueryURL,
   canSubmitManualBan,
-  computeLiveRemainingSeconds,
+  collectLocallyExpiredBanSignature,
   createEmptyManualBanForm,
+  createExpirySyncController,
   createPrefilledBanFormFromAnomaly,
   createPrefilledBanFormFromIP,
   durationLabel,
   enforcerBadgeInfo,
   formatManualBanSaveFeedback,
-  formatRemainingDuration,
   formatWindowRange,
+  getBanRowDisplayState,
   getGuardHeadlineState,
   isManualBanFormDirty,
   validateManualBanForm,
+  type BanRowDisplayState,
   type ManualBanFormState,
 } from '../../utils/ipGuard'
 
@@ -850,15 +952,30 @@ const expandedKey = ref<string | null>(null)
 const detailLoading = ref(false)
 const ipDetailCache = reactive<Record<string, IPGuardIPDetailResponse>>({})
 
+// Server-side full ban search state (GET /api/admin/ip-guard/bans?status=&q=&limit=&offset=)
+const banSearchItems = ref<IPGuardBan[]>([])
+const banSearchTotal = ref(0)
+const banSearchHasMore = ref(false)
+const banSearchLoading = ref(false)
+const banSearchLoadingMore = ref(false)
+const banSearchError = ref('')
+const banSearchLoadedQuery = ref('')
+let banSearchSeq = 0
+let banSearchAbortCtrl: AbortController | null = null
+let banSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
 // Request ordering & mutation epoch guards: late GET/refresh responses NEVER overwrite newer mutation results.
 let overviewSeq = 0
 let mutationEpoch = 0
 let overviewAbortCtrl: AbortController | null = null
+let expiryAbortCtrl: AbortController | null = null
 const detailReqSeq: Record<string, number> = {}
 
-// Synced clock for live remaining countdown without browser clock skew
+// Synced clock & coalesced expiry reconciliation controller
 const serverClockOffsetMs = ref(0)
 const nowTickMs = ref(Date.now())
+const expirySyncFailed = ref(false)
+const expirySyncCtrl = createExpirySyncController({ retryCooldownMs: 60_000, maxAutoRetries: 1 })
 let tickTimer: ReturnType<typeof setInterval> | null = null
 let unmounted = false
 
@@ -943,15 +1060,37 @@ const autoBanSwitchTitle = computed(() => {
   return '开启连续 2×5 分钟窗口自动封禁（默认关闭）'
 })
 
-const filteredBans = computed(() => {
-  const q = banSearch.value.trim().toLowerCase()
+const normalizedBanSearch = computed(() => banSearch.value.trim())
+const isBanSearchActive = computed(() => normalizedBanSearch.value.length > 0)
+
+const displayedBans = computed(() => {
+  if (isBanSearchActive.value) {
+    return banSearchItems.value
+  }
   return mergedBans.value.filter((b) => {
     if (banFilter.value === 'active' && b.status !== 'active') return false
     if (banFilter.value === 'history' && b.status === 'active') return false
-    if (q && !b.ip.toLowerCase().includes(q)) return false
     return true
   })
 })
+
+const hasLocallyExpiredBans = computed(() => {
+  const candidates = allActiveBanCandidates()
+  return collectLocallyExpiredBanSignature(candidates, nowTickMs.value).ids.length > 0
+})
+
+function allActiveBanCandidates(): IPGuardBan[] {
+  const base = overview.value?.bans || []
+  if (banSearchItems.value.length === 0) return base
+  const knownIDs = new Set(base.map((b) => b.id))
+  const out = [...base]
+  for (const item of banSearchItems.value) {
+    if (!knownIDs.has(item.id)) {
+      out.push(item)
+    }
+  }
+  return out
+}
 
 function syncServerClock(serverIso?: string) {
   if (!serverIso) return
@@ -963,6 +1102,34 @@ function syncServerClock(serverIso?: string) {
   }
 }
 
+function abortBanSearchRequests() {
+  if (banSearchDebounceTimer) {
+    clearTimeout(banSearchDebounceTimer)
+    banSearchDebounceTimer = null
+  }
+  if (banSearchAbortCtrl) {
+    banSearchAbortCtrl.abort()
+    banSearchAbortCtrl = null
+  }
+  banSearchSeq++
+}
+
+function resetBanSearchState() {
+  abortBanSearchRequests()
+  banSearchItems.value = []
+  banSearchTotal.value = 0
+  banSearchHasMore.value = false
+  banSearchLoading.value = false
+  banSearchLoadingMore.value = false
+  banSearchError.value = ''
+  banSearchLoadedQuery.value = ''
+}
+
+function clearBanSearch() {
+  banSearch.value = ''
+  resetBanSearchState()
+}
+
 function applyOverview(data: IPGuardOverviewResponse, resetPages = true) {
   overview.value = data
   if (resetPages) {
@@ -971,6 +1138,9 @@ function applyOverview(data: IPGuardOverviewResponse, resetPages = true) {
   }
   syncServerClock(data.server_time)
   setApiCacheData('/api/admin/ip-guard/overview', data)
+  if (isBanSearchActive.value) {
+    void fetchBanSearch({ reset: true, silent: true })
+  }
 }
 
 function beginMutationGuard() {
@@ -980,10 +1150,22 @@ function beginMutationGuard() {
     overviewAbortCtrl.abort()
     overviewAbortCtrl = null
   }
+  if (expiryAbortCtrl) {
+    expiryAbortCtrl.abort()
+    expiryAbortCtrl = null
+  }
+  expirySyncCtrl.reset()
+  expirySyncFailed.value = false
+  abortBanSearchRequests()
 }
 
-function liveRemainingSeconds(b: IPGuardBan): number | null {
-  return computeLiveRemainingSeconds(b, nowTickMs.value)
+function banRowState(b: IPGuardBan): BanRowDisplayState {
+  return getBanRowDisplayState(
+    b,
+    nowTickMs.value,
+    overview.value?.status.enforcer.kernel_verify_state,
+    expirySyncFailed.value,
+  )
 }
 
 function banStatusBadgeClass(status: string): string {
@@ -1004,6 +1186,187 @@ function latestBanOf(ip: string): IPGuardBan | null {
   if (!d) return null
   if (d.active_ban) return d.active_ban
   return d.ban_history.length > 0 ? d.ban_history[0] : null
+}
+
+async function fetchBanSearch(opts?: { reset?: boolean; silent?: boolean }) {
+  const q = normalizedBanSearch.value
+  const filter = banFilter.value
+  if (!q) {
+    resetBanSearchState()
+    return
+  }
+
+  const reset = opts?.reset !== false
+  if (banSearchDebounceTimer) {
+    clearTimeout(banSearchDebounceTimer)
+    banSearchDebounceTimer = null
+  }
+
+  if (!reset && (banSearchLoading.value || banSearchLoadingMore.value || !banSearchHasMore.value)) {
+    return
+  }
+
+  if (banSearchAbortCtrl) {
+    banSearchAbortCtrl.abort()
+    banSearchAbortCtrl = null
+  }
+
+  const ctrl = new AbortController()
+  banSearchAbortCtrl = ctrl
+  const reqSeq = ++banSearchSeq
+  const reqMut = mutationEpoch
+  const offset = reset ? 0 : banSearchItems.value.length
+
+  if (reset) {
+    if (!opts?.silent) {
+      banSearchLoading.value = true
+    }
+    banSearchLoadingMore.value = false
+  } else {
+    banSearchLoadingMore.value = true
+  }
+  banSearchError.value = ''
+
+  try {
+    const url = buildBanListQueryURL({ status: filter, q, limit: 100, offset })
+    const page = await apiGet<IPGuardBanListPageResponse>(url, { signal: ctrl.signal })
+    if (
+      unmounted ||
+      reqSeq !== banSearchSeq ||
+      reqMut !== mutationEpoch ||
+      normalizedBanSearch.value !== q ||
+      banFilter.value !== filter
+    ) {
+      return
+    }
+    syncServerClock(page.server_time)
+    const incoming = page.items || []
+    if (reset) {
+      banSearchItems.value = incoming
+    } else {
+      const seen = new Set(banSearchItems.value.map((item) => item.id))
+      const merged = [...banSearchItems.value]
+      for (const item of incoming) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id)
+          merged.push(item)
+        }
+      }
+      banSearchItems.value = merged
+    }
+    banSearchTotal.value = page.total
+    banSearchHasMore.value = Boolean(page.has_more)
+    banSearchLoadedQuery.value = q
+    banSearchError.value = ''
+  } catch (err: any) {
+    if (
+      err?.name === 'AbortError' ||
+      unmounted ||
+      reqSeq !== banSearchSeq ||
+      reqMut !== mutationEpoch ||
+      normalizedBanSearch.value !== q ||
+      banFilter.value !== filter
+    ) {
+      return
+    }
+    banSearchError.value = err?.message || '全量查询封禁记录失败'
+    if (reset && !opts?.silent) {
+      banSearchItems.value = []
+      banSearchTotal.value = 0
+      banSearchHasMore.value = false
+    }
+  } finally {
+    if (!unmounted && reqSeq === banSearchSeq) {
+      banSearchLoading.value = false
+      banSearchLoadingMore.value = false
+      if (banSearchAbortCtrl === ctrl) {
+        banSearchAbortCtrl = null
+      }
+    }
+  }
+}
+
+function onImmediateBanSearch() {
+  if (!normalizedBanSearch.value) {
+    resetBanSearchState()
+    return
+  }
+  void fetchBanSearch({ reset: true })
+}
+
+function onLoadMoreSearchBans() {
+  void fetchBanSearch({ reset: false })
+}
+
+watch(normalizedBanSearch, (q) => {
+  if (!q) {
+    resetBanSearchState()
+    return
+  }
+  abortBanSearchRequests()
+  banSearchLoading.value = true
+  banSearchLoadingMore.value = false
+  banSearchError.value = ''
+  banSearchDebounceTimer = setTimeout(() => {
+    banSearchDebounceTimer = null
+    void fetchBanSearch({ reset: true })
+  }, 150)
+})
+
+watch(banFilter, () => {
+  if (normalizedBanSearch.value) {
+    void fetchBanSearch({ reset: true })
+  }
+})
+
+function checkAndTriggerExpirySync() {
+  if (unmounted || !overview.value) return
+  if (submittingBan.value || unbanningID.value !== null || togglingAuto.value || refreshing.value) return
+  const decision = expirySyncCtrl.evaluate(allActiveBanCandidates(), nowTickMs.value)
+  expirySyncFailed.value = expirySyncCtrl.isFailed()
+  if (!decision.shouldFetch) return
+  void runCoalescedExpirySync(decision.signature)
+}
+
+async function runCoalescedExpirySync(signature: string) {
+  if (expiryAbortCtrl) {
+    expiryAbortCtrl.abort()
+    expiryAbortCtrl = null
+  }
+  const ctrl = new AbortController()
+  expiryAbortCtrl = ctrl
+  const reqSeq = ++overviewSeq
+  const reqMut = mutationEpoch
+  expirySyncCtrl.markStarted(signature, nowTickMs.value)
+  expirySyncFailed.value = expirySyncCtrl.isFailed()
+
+  try {
+    const fresh = await apiGet<IPGuardOverviewResponse>('/api/admin/ip-guard/overview', {
+      signal: ctrl.signal,
+    })
+    if (unmounted || reqMut !== mutationEpoch || reqSeq !== overviewSeq) {
+      return
+    }
+    applyOverview(fresh)
+    expirySyncCtrl.markSucceeded(fresh.bans || [], nowTickMs.value)
+    expirySyncFailed.value = expirySyncCtrl.isFailed()
+    if (expandedKey.value) {
+      const expandedIP = resolveExpandedIP(expandedKey.value)
+      if (expandedIP) {
+        await fetchIPDetail(expandedIP, true)
+      }
+    }
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || unmounted || reqMut !== mutationEpoch) {
+      return
+    }
+    expirySyncCtrl.markFailed(nowTickMs.value)
+    expirySyncFailed.value = true
+  } finally {
+    if (expiryAbortCtrl === ctrl) {
+      expiryAbortCtrl = null
+    }
+  }
 }
 
 async function loadOverview(force = false) {
@@ -1045,6 +1408,12 @@ async function onRefresh() {
     overviewAbortCtrl.abort()
     overviewAbortCtrl = null
   }
+  if (expiryAbortCtrl) {
+    expiryAbortCtrl.abort()
+    expiryAbortCtrl = null
+  }
+  expirySyncCtrl.reset()
+  expirySyncFailed.value = false
   const reqSeq = ++overviewSeq
   const reqMut = mutationEpoch
   refreshing.value = true
@@ -1069,13 +1438,13 @@ async function onRefresh() {
 }
 
 async function onLoadMoreHistory() {
-  if (!overview.value || loadingMoreHistory.value || !hasMoreHistory.value) return
+  if (!overview.value || loadingMoreHistory.value || !hasMoreHistory.value || isBanSearchActive.value) return
   const reqMut = mutationEpoch
   const offset = loadedHistoryCount.value
   loadingMoreHistory.value = true
   try {
     const page = await apiGet<IPGuardBanListPageResponse>(
-      `/api/admin/ip-guard/bans?status=history&limit=100&offset=${offset}`,
+      buildBanListQueryURL({ status: 'history', limit: 100, offset }),
     )
     if (unmounted || reqMut !== mutationEpoch) return
     extraHistoryBans.value = [...extraHistoryBans.value, ...(page.items || [])]
@@ -1132,7 +1501,7 @@ function resolveExpandedIP(key: string): string {
   if (key.startsWith('anom:')) return key.slice(5)
   if (key.startsWith('ban:')) {
     const id = Number(key.slice(4))
-    const found = mergedBans.value.find((b) => b.id === id)
+    const found = mergedBans.value.find((b) => b.id === id) || banSearchItems.value.find((b) => b.id === id)
     return found?.ip || ''
   }
   return ''
@@ -1167,6 +1536,33 @@ async function fetchIPDetail(ip: string, force = false) {
     }
   }
 }
+
+function onManualBanFieldEdited() {
+  if (submittingBan.value) return
+  modalFeedbackMsg.value = ''
+  modalErrorMsg.value = ''
+  discardConfirmVisible.value = false
+}
+
+function onSelectBanDuration(val: IPGuardDurationKey) {
+  if (submittingBan.value) return
+  if (banForm.duration !== val) {
+    banForm.duration = val
+    onManualBanFieldEdited()
+  }
+}
+
+watch(
+  () => [banForm.ip, banForm.duration, banForm.reason],
+  () => {
+    if (submittingBan.value) return
+    if (isBanFormDirty.value) {
+      modalFeedbackMsg.value = ''
+      modalErrorMsg.value = ''
+      discardConfirmVisible.value = false
+    }
+  },
+)
 
 function openBanModalWith(state: ManualBanFormState) {
   if (submittingBan.value) return
@@ -1309,6 +1705,7 @@ onMounted(() => {
   void loadOverview()
   tickTimer = setInterval(() => {
     nowTickMs.value = Date.now() + serverClockOffsetMs.value
+    checkAndTriggerExpirySync()
   }, 1000)
 })
 
@@ -1318,6 +1715,11 @@ onBeforeUnmount(() => {
     overviewAbortCtrl.abort()
     overviewAbortCtrl = null
   }
+  if (expiryAbortCtrl) {
+    expiryAbortCtrl.abort()
+    expiryAbortCtrl = null
+  }
+  abortBanSearchRequests()
   if (tickTimer) {
     clearInterval(tickTimer)
     tickTimer = null
@@ -1460,11 +1862,82 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
+.ipg-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
 .ipg-search-input {
-  width: 156px;
+  width: 176px;
   height: 28px;
-  padding: 2px 8px;
+  padding: 2px 24px 2px 8px;
   font-size: 12px;
+}
+
+.ipg-search-clear {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ipg-search-clear:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.ipg-search-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ipg-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.ipg-link-btn:hover {
+  text-decoration: underline;
+}
+
+.ipg-search-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 12.5px;
 }
 
 .ipg-filter-pills {

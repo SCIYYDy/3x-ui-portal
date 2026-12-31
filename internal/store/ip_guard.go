@@ -606,8 +606,9 @@ func (s *Store) ListIPGuardBansPage(ctx context.Context, statusFilter string, li
 
 	q := strings.TrimSpace(queryIP)
 	if q != "" {
-		whereParts = append(whereParts, "ip LIKE ?")
-		args = append(args, "%"+q+"%")
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
+		whereParts = append(whereParts, `ip LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escaped+"%")
 	}
 
 	whereSQL := ""

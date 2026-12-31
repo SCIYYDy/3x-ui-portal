@@ -196,7 +196,200 @@ export function computeLiveRemainingSeconds(ban: IPGuardBan, nowMs: number): num
   if (!Number.isFinite(expMs)) {
     return ban.remaining_seconds ?? null
   }
-  return Math.max(0, Math.floor((expMs - nowMs) / 1000))
+  const diffMs = expMs - nowMs
+  if (diffMs <= 0) return 0
+  return Math.max(1, Math.ceil(diffMs / 1000))
+}
+
+export function isBanLocallyExpired(ban: IPGuardBan, nowMs: number): boolean {
+  if (ban.status !== 'active' || !ban.expires_at) return false
+  const expMs = Date.parse(ban.expires_at)
+  return Number.isFinite(expMs) && expMs <= nowMs
+}
+
+export interface BanRowDisplayState {
+  locallyExpired: boolean
+  statusLabel: string
+  statusBadgeClass: string
+  remainingText: string
+  showKernelBadge: boolean
+  kernelBadgeLabel: string
+  kernelBadgeClass: string
+}
+
+export function getBanRowDisplayState(
+  ban: IPGuardBan,
+  nowMs: number,
+  enforcerVerifyState: string | undefined,
+  expirySyncFailed: boolean,
+): BanRowDisplayState {
+  if (ban.status !== 'active') {
+    let statusBadgeClass = 'badge-purple'
+    if (ban.status === 'unbanned') statusBadgeClass = 'badge-success'
+    else if (ban.status === 'expired') statusBadgeClass = 'badge-muted'
+    return {
+      locallyExpired: false,
+      statusLabel: banStatusLabel(ban.status),
+      statusBadgeClass,
+      remainingText: '',
+      showKernelBadge: false,
+      kernelBadgeLabel: '',
+      kernelBadgeClass: '',
+    }
+  }
+
+  if (isBanLocallyExpired(ban, nowMs)) {
+    return {
+      locallyExpired: true,
+      statusLabel: expirySyncFailed ? '已到期（待核验）' : '已到期（同步中）',
+      statusBadgeClass: 'badge-warning',
+      remainingText: expirySyncFailed ? '自动刷新失败，状态待核验' : '已到到期时间，等待状态核验',
+      showKernelBadge: true,
+      kernelBadgeLabel: expirySyncFailed ? '刷新失败 · 内核待核验' : '已到期 · 待核验',
+      kernelBadgeClass: 'badge-warning',
+    }
+  }
+
+  return {
+    locallyExpired: false,
+    statusLabel: '生效中',
+    statusBadgeClass: 'badge-danger',
+    remainingText: formatRemainingDuration(computeLiveRemainingSeconds(ban, nowMs)),
+    showKernelBadge: true,
+    kernelBadgeLabel: ban.kernel_enforced
+      ? '内核已核验生效'
+      : enforcerVerifyState === 'unverified'
+        ? '内核待核验'
+        : '内核未确认生效',
+    kernelBadgeClass: ban.kernel_enforced ? 'badge-success' : 'badge-warning',
+  }
+}
+
+export function buildBanListQueryURL(params: {
+  status: 'all' | 'active' | 'history'
+  q?: string
+  limit?: number
+  offset?: number
+}): string {
+  const qs = new URLSearchParams()
+  qs.set('status', params.status)
+  qs.set('limit', String(params.limit ?? 100))
+  qs.set('offset', String(Math.max(0, params.offset ?? 0)))
+  const trimmedQ = (params.q ?? '').trim()
+  if (trimmedQ) {
+    qs.set('q', trimmedQ)
+  }
+  return `/api/admin/ip-guard/bans?${qs.toString()}`
+}
+
+export function collectLocallyExpiredBanSignature(bans: IPGuardBan[], nowMs: number): {
+  ids: number[]
+  signature: string
+} {
+  const idSet = new Set<number>()
+  for (const b of bans) {
+    if (isBanLocallyExpired(b, nowMs)) {
+      idSet.add(b.id)
+    }
+  }
+  const ids = Array.from(idSet).sort((a, b) => a - b)
+  return { ids, signature: ids.join(',') }
+}
+
+export interface ExpirySyncController {
+  evaluate: (bans: IPGuardBan[], nowMs: number) => {
+    hasExpired: boolean
+    shouldFetch: boolean
+    signature: string
+  }
+  markStarted: (signature: string, nowMs: number) => void
+  markSucceeded: (bansAfter: IPGuardBan[], nowMs: number) => void
+  markFailed: (nowMs: number) => void
+  reset: () => void
+  isFailed: () => boolean
+  isInFlight: () => boolean
+}
+
+export function createExpirySyncController(options?: {
+  retryCooldownMs?: number
+  maxAutoRetries?: number
+}): ExpirySyncController {
+  const retryCooldownMs = options?.retryCooldownMs ?? 60_000
+  const maxAutoRetries = options?.maxAutoRetries ?? 1
+
+  let inFlight = false
+  let failed = false
+  let attemptedSignature = ''
+  let lastAttemptMs = 0
+  let retryCount = 0
+
+  return {
+    evaluate(bans: IPGuardBan[], nowMs: number) {
+      const { signature } = collectLocallyExpiredBanSignature(bans, nowMs)
+      if (!signature) {
+        if (!inFlight) {
+          failed = false
+          attemptedSignature = ''
+          lastAttemptMs = 0
+          retryCount = 0
+        }
+        return { hasExpired: false, shouldFetch: false, signature: '' }
+      }
+      if (inFlight) {
+        return { hasExpired: true, shouldFetch: false, signature }
+      }
+      if (signature !== attemptedSignature) {
+        return { hasExpired: true, shouldFetch: true, signature }
+      }
+      if (retryCount < maxAutoRetries && nowMs - lastAttemptMs >= retryCooldownMs) {
+        return { hasExpired: true, shouldFetch: true, signature }
+      }
+      return { hasExpired: true, shouldFetch: false, signature }
+    },
+    markStarted(signature: string, nowMs: number) {
+      if (signature === attemptedSignature && attemptedSignature !== '') {
+        retryCount += 1
+      } else {
+        attemptedSignature = signature
+        retryCount = 0
+      }
+      inFlight = true
+      lastAttemptMs = nowMs
+    },
+    markSucceeded(bansAfter: IPGuardBan[], nowMs: number) {
+      inFlight = false
+      const { signature } = collectLocallyExpiredBanSignature(bansAfter, nowMs)
+      if (!signature) {
+        failed = false
+        attemptedSignature = ''
+        lastAttemptMs = 0
+        retryCount = 0
+      } else {
+        // Server still returned locally-expired ban(s) as active (e.g. clock skew or reconcile error):
+        // show "待核验" and back off instead of polling every second.
+        failed = true
+        attemptedSignature = signature
+      }
+    },
+    markFailed(nowMs: number) {
+      inFlight = false
+      failed = true
+      lastAttemptMs = nowMs
+    },
+    reset() {
+      inFlight = false
+      failed = false
+      attemptedSignature = ''
+      lastAttemptMs = 0
+      retryCount = 0
+    },
+    isFailed() {
+      return failed
+    },
+    isInFlight() {
+      return inFlight
+    },
+  }
 }
 
 export function formatWindowRange(startIso?: string | null, endIso?: string | null): string {

@@ -32,13 +32,15 @@ type Config struct {
 	TrustProxy               bool
 
 	// Local IP Guard passive log & scoped nftables configuration.
-	IPGuardLogPath            string
-	IPGuardTargetPorts        []int
-	IPGuardInvalidTargetPorts []string
-	IPGuardSSHPorts           []int
-	IPGuardProtectedPorts     []int
-	IPGuardScanInterval       time.Duration
-	IPGuardNftBin             string
+	IPGuardLogPath               string
+	IPGuardTargetPorts           []int
+	IPGuardInvalidTargetPorts    []string
+	IPGuardSSHPorts              []int
+	IPGuardInvalidSSHPorts       []string
+	IPGuardProtectedPorts        []int
+	IPGuardInvalidProtectedPorts []string
+	IPGuardScanInterval          time.Duration
+	IPGuardNftBin                string
 
 	// Optional initial 3x-ui bootstrap configuration from env.
 	XUIBaseURL            string
@@ -91,9 +93,9 @@ func Load() Config {
 		ipGuardScanSec = 5
 	}
 	targetPorts, invalidTargetPorts := parsePortList(os.Getenv("PORTAL_IP_GUARD_TARGET_PORTS"))
-	sshPorts, _ := parsePortList(os.Getenv("PORTAL_IP_GUARD_SSH_PORTS"))
+	sshPorts, invalidSSHPorts := parsePortList(os.Getenv("PORTAL_IP_GUARD_SSH_PORTS"))
 	sshPorts = ensurePortIncluded(sshPorts, 22)
-	protectedPorts, _ := parsePortList(os.Getenv("PORTAL_IP_GUARD_PROTECTED_PORTS"))
+	protectedPorts, invalidProtectedPorts := parsePortList(os.Getenv("PORTAL_IP_GUARD_PROTECTED_PORTS"))
 
 	return Config{
 		ListenAddr:                getEnv("PORTAL_LISTEN", ":8080"),
@@ -115,12 +117,14 @@ func Load() Config {
 		PublicBaseURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_PUBLIC_BASE_URL")), "/"),
 		CookieSecure:              getEnvBool("PORTAL_COOKIE_SECURE", false),
 		TrustProxy:                getEnvBool("PORTAL_TRUST_PROXY", true),
-		IPGuardLogPath:            strings.TrimSpace(os.Getenv("PORTAL_IP_GUARD_LOG_PATH")),
-		IPGuardTargetPorts:        targetPorts,
-		IPGuardInvalidTargetPorts: invalidTargetPorts,
-		IPGuardSSHPorts:           sshPorts,
-		IPGuardProtectedPorts:     protectedPorts,
-		IPGuardScanInterval:       time.Duration(ipGuardScanSec) * time.Second,
+		IPGuardLogPath:               strings.TrimSpace(os.Getenv("PORTAL_IP_GUARD_LOG_PATH")),
+		IPGuardTargetPorts:           targetPorts,
+		IPGuardInvalidTargetPorts:    invalidTargetPorts,
+		IPGuardSSHPorts:              sshPorts,
+		IPGuardInvalidSSHPorts:       invalidSSHPorts,
+		IPGuardProtectedPorts:        protectedPorts,
+		IPGuardInvalidProtectedPorts: invalidProtectedPorts,
+		IPGuardScanInterval:          time.Duration(ipGuardScanSec) * time.Second,
 		IPGuardNftBin:             getEnv("PORTAL_IP_GUARD_NFT_BIN", "nft"),
 		XUIBaseURL:                strings.TrimRight(strings.TrimSpace(os.Getenv("PORTAL_XUI_BASE_URL")), "/"),
 		XUIAuthMode:               getEnv("PORTAL_XUI_AUTH_MODE", "session"),

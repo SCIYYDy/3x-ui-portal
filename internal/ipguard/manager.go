@@ -31,6 +31,7 @@ type Manager struct {
 	enforcer              Enforcer
 	tailer                *LogTailer
 	cursorLoaded          bool
+	loadCursorFunc        func(ctx context.Context) (store.IPGuardLogCursor, bool, error)
 	listeningTCPPortsFunc func() (map[int]bool, error)
 	activeInboundPortFunc func(port int) bool
 
@@ -66,6 +67,9 @@ func New(st *store.Store, cfg config.Config, logger *slog.Logger) *Manager {
 		listeningTCPPortsFunc: readLocalListeningTCPPorts,
 		lastKernelState:       KernelState{BlockedIPs: make(map[string]bool)},
 	}
+	if st != nil {
+		m.loadCursorFunc = st.GetIPGuardLogCursor
+	}
 	if strings.TrimSpace(cfg.IPGuardLogPath) != "" {
 		m.tailer = NewLogTailer(cfg.IPGuardLogPath)
 	}
@@ -97,6 +101,19 @@ func (m *Manager) SetEnforcer(e Enforcer) {
 func (m *Manager) SetListeningTCPPortsFunc(fn func() (map[int]bool, error)) {
 	m.opMu.Lock()
 	m.listeningTCPPortsFunc = fn
+	m.opMu.Unlock()
+}
+
+// SetLoadCursorFunc overrides persisted log cursor loading (primarily for deterministic failure/recovery tests).
+func (m *Manager) SetLoadCursorFunc(fn func(ctx context.Context) (store.IPGuardLogCursor, bool, error)) {
+	m.opMu.Lock()
+	if fn != nil {
+		m.loadCursorFunc = fn
+	} else if m.store != nil {
+		m.loadCursorFunc = m.store.GetIPGuardLogCursor
+	} else {
+		m.loadCursorFunc = nil
+	}
 	m.opMu.Unlock()
 }
 
@@ -531,8 +548,16 @@ func (m *Manager) ensureCursorLocked(ctx context.Context) {
 	if m.tailer == nil || m.cursorLoaded {
 		return
 	}
-	if m.store != nil {
-		if cur, ok, err := m.store.GetIPGuardLogCursor(ctx); err == nil && ok && m.tailer.RestoreCursor(cur) {
+	if m.loadCursorFunc != nil {
+		cur, ok, err := m.loadCursorFunc(ctx)
+		if err != nil {
+			// Never overwrite an existing persisted cursor with EOF when reading fails:
+			// pause passive scanning and surface the error until a later retry succeeds.
+			m.logAvailable = false
+			m.logError = fmt.Sprintf("读取已保存的日志游标失败（已暂停被动扫描，等待重试以防漏计）：%v", err)
+			return
+		}
+		if ok && m.tailer.RestoreCursor(cur) {
 			m.cursorLoaded = true
 			if cur.LastEventTS != nil {
 				t := cur.LastEventTS.UTC()
@@ -543,7 +568,8 @@ func (m *Manager) ensureCursorLocked(ctx context.Context) {
 		}
 	}
 
-	// Cold start: compute EOF cursor without mutating in-memory cursor until SQLite persists it.
+	// Cold start (no persisted cursor row, or configured log path changed):
+	// compute EOF cursor without mutating in-memory cursor until SQLite persists it.
 	nextState, err := m.tailer.PrepareSkipExisting()
 	if err != nil {
 		m.logAvailable = false
@@ -567,6 +593,14 @@ func (m *Manager) probeLogSourceLocked() {
 	if m.tailer == nil {
 		m.logAvailable = false
 		m.logError = "未配置防火墙拒绝日志路径（PORTAL_IP_GUARD_LOG_PATH）"
+		return
+	}
+	if !m.cursorLoaded {
+		// Keep paused error from ensureCursorLocked intact instead of falsely marking logAvailable=true.
+		m.logAvailable = false
+		if m.logError == "" {
+			m.logError = "日志游标尚未就绪，已暂停被动扫描"
+		}
 		return
 	}
 	f, err := os.Open(m.tailer.Path())
@@ -619,7 +653,10 @@ func (m *Manager) tickLocked(ctx context.Context) error {
 	listeningPorts, listeningErr := m.probeListeningPortsLocked()
 
 	if m.tailer != nil {
-		if listeningErr != nil {
+		if !m.cursorLoaded {
+			// Persisted cursor could not be loaded; stay paused without reading or overwriting cursor.
+			m.logAvailable = false
+		} else if listeningErr != nil {
 			// Fail closed on listening-port discovery error: never treat an unreadable
 			// /proc/net/tcp as "no listening ports", and do not advance cursor past unverified lines.
 			m.probeLogSourceLocked()
@@ -1107,10 +1144,20 @@ func (m *Manager) evaluateEnforcerReadinessLocked(ctx context.Context) EnforcerS
 		status.TargetPorts = []int{}
 	}
 
+	var invalidPortParts []string
 	if len(m.cfg.IPGuardInvalidTargetPorts) > 0 {
+		invalidPortParts = append(invalidPortParts, "目标端口 PORTAL_IP_GUARD_TARGET_PORTS："+strings.Join(m.cfg.IPGuardInvalidTargetPorts, ", "))
+	}
+	if len(m.cfg.IPGuardInvalidSSHPorts) > 0 {
+		invalidPortParts = append(invalidPortParts, "SSH 端口 PORTAL_IP_GUARD_SSH_PORTS："+strings.Join(m.cfg.IPGuardInvalidSSHPorts, ", "))
+	}
+	if len(m.cfg.IPGuardInvalidProtectedPorts) > 0 {
+		invalidPortParts = append(invalidPortParts, "额外受保护端口 PORTAL_IP_GUARD_PROTECTED_PORTS："+strings.Join(m.cfg.IPGuardInvalidProtectedPorts, ", "))
+	}
+	if len(invalidPortParts) > 0 {
 		status.ConfigConflict = true
-		status.ConflictDetails = append(status.ConflictDetails, "无效端口配置："+strings.Join(m.cfg.IPGuardInvalidTargetPorts, ", "))
-		status.Error = fmt.Sprintf("目标业务端口配置无效（%s），已禁止写入 nftables", strings.Join(m.cfg.IPGuardInvalidTargetPorts, ", "))
+		status.ConflictDetails = append(status.ConflictDetails, invalidPortParts...)
+		status.Error = fmt.Sprintf("端口配置含非法值（%s），请使用 1-65535 的逗号分隔端口号（如 8443 或 22,22222），已禁止写入 nftables", strings.Join(invalidPortParts, "；"))
 		return status
 	}
 

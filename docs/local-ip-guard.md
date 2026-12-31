@@ -12,9 +12,9 @@
 - **严格隔离的 nftables 专表**：手动与自动封禁仅写入专表 `table inet portal_ip_guard`，且仅拦截**明确配置的直连业务 TCP 目标端口（如 `8443`）的新入站连接（`ct state new`）**。
   - 显式放行 `iifname "lo" accept` 与 `ct state established,related accept`。
   - 绝不执行全端口封禁，不影响 SSH、CF 回源 `443`、门户 `8080`、`3x-ui` 面板端口、已建立连接及既有 UFW/iptables/nftables 规则。
-  - 每次核对均回读并验证专表中的 `input` 链（`filter`/`input`/`policy accept`）、回环与已建立连接放行规则、目标端口集合及 IP 集合；读取失败、权限丢失或规则不匹配时界面明确提示「待核验」或「规则不匹配」，绝不误判已生效。
-  - 若 `PORTAL_IP_GUARD_TARGET_PORTS` 未配置、含非法值或与任何受保护入口（`22`、自定义 SSH 端口、`443`、门户监听端口、`3x-ui` 面板端口及自定义受保护端口）冲突，后端严格执行**零写入**并向界面如实提示（若内核中残留旧专表，也会只读提示残留并给出手动清理命令）。
-- **保持非 root 运行**：复用既有 `docker-entrypoint.sh`（`setpriv` 降权至 `uid=10001(portal)` 仅保留单项 ambient `CAP_NET_ADMIN`），不开放任意命令或通用防火墙接口。
+  - 每次核对均回读并验证**当前网络命名空间**内专表的 `input` 链（`filter`/`input`/`policy accept`）、回环与已建立连接放行规则、目标端口集合及 IP 集合；读取失败、权限丢失或规则不匹配时界面明确提示「待核验」或「规则不匹配」，绝不误判已生效。
+  - 若 `PORTAL_IP_GUARD_TARGET_PORTS` 未配置，或 `PORTAL_IP_GUARD_TARGET_PORTS`、`PORTAL_IP_GUARD_SSH_PORTS`、`PORTAL_IP_GUARD_PROTECTED_PORTS` 任一项包含非法端口值，或目标端口与受保护入口（`22`、自定义 SSH 端口、`443`、门户监听端口、`3x-ui` 面板端口及自定义受保护端口）冲突，后端严格执行**零写入**并向界面如实提示（若内核中残留旧专表，也会只读提示残留并给出手动清理命令）。
+- **保持非 root 运行与宿主机网络前提**：复用既有 `docker-entrypoint.sh`（`setpriv` 降权至 `uid=10001(portal)` 仅保留单项 ambient `CAP_NET_ADMIN`），不开放任意命令或通用防火墙接口；**本功能仅在容器与宿主机共享网络命名空间（`network_mode: host`）时才能拦截宿主机真实业务端口流量**。
 
 ---
 
@@ -82,33 +82,55 @@
    getfacl /var/log/portal-ip-guard /var/log/portal-ip-guard/ufw.log
    ```
 
-### 2.2 配置 `.env` 与 `docker-compose.prod.yml`
+### 2.2 按现用 Compose 文件传递 `.env`、保留既有数据卷并仅重建 Portal
 
-1. 在 `.env` 中显式配置专用目录内的日志路径、直连业务目标端口与实际 SSH 端口：
+> **重要对照（避免指定不存在的文件或替换现有数据卷）**：
+> - 本仓库根目录仅内置默认桥接模板 [`docker-compose.yml`](../docker-compose.yml)；生产宿主机网络编排文件是按 [部署手册 4.1 节](./deployment-guide.md#41-宿主机网络模式编排docker-composeprodyml) 在你的部署目录自建的文件（例如 `docker-compose.prod.yml`，也可能叫其他文件名）。下文用 `<YOUR_COMPOSE_FILE>` 指代**你当前实际在用的 Compose 文件**，请勿照抄不存在的文件名，也不要切换 Compose 项目名或覆盖原有的 `/data` 数据卷挂载（例如你原来是命名卷 `portal_data:/data` 或宿主机目录绑定，务必原样保留！）。
+> - **宿主机网络（`network_mode: host`）是生效前提**：Portal 只核验自身所在的**当前网络命名空间**。若无 `CAP_NET_ADMIN`，门户不会崩溃，仅在管理概览卡片提示「nftables 专表不可用」；但若在 Docker `bridge` 模式下额外授予了 `CAP_NET_ADMIN`，`nft` 在容器独立网络命名空间内**同样会执行并回读成功**，只是规则写在容器自己的 netns 里，无法拦截宿主机 `8443` 流量，且 `/proc/net/tcp` 看不到宿主机监听端口！因此务必确认容器实际运行在 `network_mode: host` 下。
+
+1. 在你现有部署目录的 `.env` 中追加以下变量（**所有端口变量都必须填 `1`–`65535` 的纯数字逗号列表**，留空或含占位符/非法字符会触发零写入安全保护）：
 
    ```dotenv
    PORTAL_IP_GUARD_LOG_PATH=/var/log/portal-ip-guard/ufw.log
    PORTAL_IP_GUARD_TARGET_PORTS=8443
-   PORTAL_IP_GUARD_SSH_PORTS=22,<YOUR_SSH_PORT>
-   # 可选：额外受保护端口与扫描间隔（默认 30 秒，最小 5 秒）
-   # PORTAL_IP_GUARD_PROTECTED_PORTS=
+   # 若修改过 SSH 端口（例如 22222），填入真实数字端口；若仍用默认 22，可只写 22 或省略本行（22 始终自动受保护）
+   PORTAL_IP_GUARD_SSH_PORTS=22,22222
+   # 可选：额外受保护 TCP 端口（例如 2053,8080；443、SSH、门户端口与 3x-ui 面板端口始终受保护）
+   # PORTAL_IP_GUARD_PROTECTED_PORTS=2053,8080
+   # 可选：被动扫描间隔（秒，默认 30，最小 5）
    # PORTAL_IP_GUARD_SCAN_INTERVAL=30
    ```
 
-2. 在 `docker-compose.prod.yml`（复用 `network_mode: host` + `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SETUID, SETGID]` + `user: "0:0"` 瞬间降权为 `portal`）的 `volumes` 中**只读挂载专用目录**（切勿挂整机 `/var/log`）：
+2. 编辑你**现用的** `<YOUR_COMPOSE_FILE>` 中的 `3x-ui-portal` 服务（如果当前仅用仓库根目录默认桥接模板 `docker-compose.yml`，请先按 [部署手册 4.1 节](./deployment-guide.md#41-宿主机网络模式编排docker-composeprodyml) 核对 `network_mode: host` 与回环监听 `PORTAL_LISTEN=127.0.0.1:8080` 再启用）：
+   - 确认已通过 `env_file: [.env]` 传入 `.env`（且 `environment:` 中未覆盖 `PORTAL_IP_GUARD_*` 变量）；
+   - 确认已具备 `network_mode: host`、`user: "0:0"`、`cap_drop: [ALL]`、`cap_add: [NET_ADMIN, SETUID, SETGID]`；
+   - **保留你原有的 `/data` 数据卷挂载不变**，仅在 `volumes:` 下**新增一行**专用只读日志目录挂载（切勿挂整机 `/var/log`）：
 
    ```yaml
-   volumes:
-     - portal_data:/data
-     - /var/log/portal-ip-guard:/var/log/portal-ip-guard:ro
+   services:
+     3x-ui-portal:
+       # ...保留你现用 Compose 文件中的 image/build、network_mode: host、user、cap_drop/cap_add、environment...
+       env_file:
+         - .env
+       volumes:
+         - <保留你现有的 /data 卷或宿主机路径>:/data
+         - /var/log/portal-ip-guard:/var/log/portal-ip-guard:ro
    ```
 
-   > 若容器以普通桥接模式或无 `CAP_NET_ADMIN` 启动，门户不会崩溃或阻塞，仅在管理概览卡片中如实提示「nftables 专表不可用」。
-
-3. 重建并启动门户（SQLite 启动时自动幂等建表，无需手动执行数据库迁移）：
+3. 仅重建并重启 `3x-ui-portal`（加 `--no-deps` 不触碰 `3x-ui` 容器，SQLite 启动时自动幂等建表，无需手动执行数据库变更）：
 
    ```bash
-   docker compose -f docker-compose.prod.yml up -d --build 3x-ui-portal
+   # 将 <YOUR_COMPOSE_FILE> 替换为你当前实际使用的文件（例如 docker-compose.prod.yml）
+   docker compose -f <YOUR_COMPOSE_FILE> up -d --build --no-deps 3x-ui-portal
+   ```
+
+   核对容器确实运行在宿主机网络命名空间、已降权为 `uid=10001(portal)` 且保留 `CAP_NET_ADMIN`：
+
+   ```bash
+   docker inspect -f '{{.HostConfig.NetworkMode}}' 3x-ui-portal
+   # 预期输出：host
+   docker exec 3x-ui-portal sh -c 'id; grep -E "^Cap(Inh|Prm|Eff|Amb):" /proc/1/status'
+   # 预期输出：uid=10001(portal) gid=10001(portal) 且 CapEff: 0000000000001000
    ```
 
 ---
@@ -159,15 +181,22 @@ sudo nft list table inet portal_ip_guard
    sudo nft list table inet portal_ip_guard
    ```
 
-4. 若决定彻底停用功能，再从 `.env` 清空或注释 `PORTAL_IP_GUARD_LOG_PATH` 与 `PORTAL_IP_GUARD_TARGET_PORTS`，从 `docker-compose.prod.yml` 移除 `/var/log/portal-ip-guard` 挂载，并重启容器：
+4. 若决定彻底停用功能，再从 `.env` 清空或注释 `PORTAL_IP_GUARD_LOG_PATH` 与 `PORTAL_IP_GUARD_TARGET_PORTS`，从你现用的 `<YOUR_COMPOSE_FILE>` 移除 `/var/log/portal-ip-guard:/var/log/portal-ip-guard:ro` 挂载（**保留原有 `/data` 卷不变**），仅重建 `3x-ui-portal`：
 
    ```bash
-   docker compose -f docker-compose.prod.yml up -d 3x-ui-portal
+   docker compose -f <YOUR_COMPOSE_FILE> up -d --no-deps --force-recreate 3x-ui-portal
    ```
 
-### 方式 B：紧急一键清理宿主机专表（不依赖门户、不影响其他防火墙规则）
+### 方式 B：紧急清理宿主机专表（先看自动恢复与重启持久化影响！）
 
-若门户已停止、权限丢失、端口配置冲突或出现残留专表告警，直接在宿主机执行以下命令立即删除本功能专表（**仅删除 `inet portal_ip_guard`，绝不影响 UFW、SSH、443、8443 或任何既有规则**）：
+> **执行 `nft delete table` 前务必了解自动恢复机制**：
+> 只要 `3x-ui-portal` 容器**仍在运行**，且仍配置了有效的 `PORTAL_IP_GUARD_TARGET_PORTS` 与 `CAP_NET_ADMIN`，同时 SQLite（`/data/portal.db`）中仍有未到期的生效封禁：
+> - 仅在宿主机执行 `sudo nft delete table inet portal_ip_guard` **只是暂时删除**——在下一次定期对账（默认 `30` 秒内）、人工点击「刷新」、访问概览或容器重启时，门户会按 SQLite 中的有效封禁**自动重新创建专表并恢复封禁**。
+> - 因此，若希望**持久清空而不再自动恢复**，必须先采用以下任一前置步骤：
+>   1. 优先用方式 A 在管理后台逐条解封（同时将 SQLite 记录置为 `unbanned` 并保留历史理由）；或
+>   2. 先停止 `3x-ui-portal` 容器，或先从 `.env` 清空/注释 `PORTAL_IP_GUARD_TARGET_PORTS` 并用 `docker compose -f <YOUR_COMPOSE_FILE> up -d --no-deps --force-recreate 3x-ui-portal` 重建门户（使门户进入零写入态），**然后再**执行下方宿主机删表命令。
+
+确认已完成上述前置处理（或门户已停止、权限丢失、端口冲突导致残留专表）后，在宿主机执行以下命令删除本功能专表（**仅删除 `inet portal_ip_guard`，绝不影响 UFW、SSH、443、8443 或任何既有规则**）：
 
 ```bash
 sudo nft delete table inet portal_ip_guard 2>/dev/null || true

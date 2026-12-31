@@ -4,16 +4,20 @@ import {
   anomalyStatusLabel,
   banSourceLabel,
   banStatusLabel,
+  buildBanListQueryURL,
   canSubmitManualBan,
   computeLiveRemainingSeconds,
   createEmptyManualBanForm,
+  createExpirySyncController,
   createPrefilledBanFormFromAnomaly,
   durationLabel,
   enforcerBadgeInfo,
   formatManualBanSaveFeedback,
   formatRemainingDuration,
   formatWindowRange,
+  getBanRowDisplayState,
   getGuardHeadlineState,
+  isBanLocallyExpired,
   isManualBanFormDirty,
   validateManualBanForm,
 } from '../src/utils/ipGuard.ts'
@@ -205,4 +209,99 @@ test('headline status and post-save feedback honestly reflect read failures, rul
   assert.ok(headRes.issues.some((i) => i.includes('监听端口探测不可用')))
   assert.ok(headRes.issues.some((i) => i.includes('残留专表')))
   assert.equal(enforcerBadgeInfo(residualOverview.status.enforcer).label, '残留专表（需手动清理）')
+})
+
+test('server-side ban list query URL includes status, q, limit, and offset cleanly', () => {
+  assert.equal(
+    buildBanListQueryURL({ status: 'all', q: ' 198.51.100.145 ', limit: 100, offset: 0 }),
+    '/api/admin/ip-guard/bans?status=all&limit=100&offset=0&q=198.51.100.145',
+  )
+  assert.equal(
+    buildBanListQueryURL({ status: 'history', q: '2001:db8::42', limit: 100, offset: 100 }),
+    '/api/admin/ip-guard/bans?status=history&limit=100&offset=100&q=2001%3Adb8%3A%3A42',
+  )
+  assert.equal(
+    buildBanListQueryURL({ status: 'active', q: '   ', limit: 50, offset: 0 }),
+    '/api/admin/ip-guard/bans?status=active&limit=50&offset=0',
+  )
+})
+
+test('simulated clock expiry stops claiming active/enforced, coalesces refresh, and backs off on failure', () => {
+  const ban1: IPGuardBan = {
+    id: 101,
+    ip: '198.51.100.10',
+    source: 'manual',
+    status: 'active',
+    duration_key: '1h',
+    reason: '持续探测关闭端口 #101',
+    created_by: 'admin',
+    created_at: '2026-12-31T10:00:00Z',
+    expires_at: '2026-12-31T11:00:00Z',
+    kernel_enforced: true,
+  }
+  const ban2: IPGuardBan = {
+    ...ban1,
+    id: 102,
+    ip: '198.51.100.11',
+    reason: '持续探测关闭端口 #102',
+  }
+
+  // 1s before expiry: still active & kernel verified
+  const beforeMs = Date.parse('2026-12-31T10:59:59Z')
+  assert.equal(isBanLocallyExpired(ban1, beforeMs), false)
+  const beforeRow = getBanRowDisplayState(ban1, beforeMs, 'verified', false)
+  assert.equal(beforeRow.locallyExpired, false)
+  assert.equal(beforeRow.statusLabel, '生效中')
+  assert.equal(beforeRow.kernelBadgeLabel, '内核已核验生效')
+  assert.equal(beforeRow.remainingText, '剩余 1 秒')
+
+  // At exact expiry: MUST immediately stop claiming active or kernel_enforced
+  const atExpMs = Date.parse('2026-12-31T11:00:00Z')
+  assert.equal(isBanLocallyExpired(ban1, atExpMs), true)
+  const expRowSyncing = getBanRowDisplayState(ban1, atExpMs, 'verified', false)
+  assert.equal(expRowSyncing.locallyExpired, true)
+  assert.ok(!expRowSyncing.statusLabel.includes('生效中'))
+  assert.ok(!expRowSyncing.kernelBadgeLabel.includes('已核验生效'))
+  assert.ok(expRowSyncing.kernelBadgeLabel.includes('待核验'))
+
+  // Coalesced expiry controller: 2 simultaneously expired bans trigger ONLY ONE fetch
+  const ctrl = createExpirySyncController({ retryCooldownMs: 60_000, maxAutoRetries: 1 })
+  assert.equal(ctrl.evaluate([ban1, ban2], beforeMs).shouldFetch, false)
+
+  const d1 = ctrl.evaluate([ban1, ban2], atExpMs)
+  assert.equal(d1.shouldFetch, true)
+  assert.equal(d1.signature, '101,102')
+
+  // While in-flight, subsequent 1s ticks do NOT trigger extra fetches
+  ctrl.markStarted(d1.signature, atExpMs)
+  assert.equal(ctrl.evaluate([ban1, ban2], atExpMs + 1000).shouldFetch, false)
+  assert.equal(ctrl.evaluate([ban1, ban2], atExpMs + 2000).shouldFetch, false)
+
+  // If refresh fails: UI shows "待核验" and DOES NOT spam retries on every second!
+  ctrl.markFailed(atExpMs + 2000)
+  assert.equal(ctrl.isFailed(), true)
+  const expRowFailed = getBanRowDisplayState(ban1, atExpMs + 3000, 'verified', ctrl.isFailed())
+  assert.ok(expRowFailed.statusLabel.includes('待核验'))
+  assert.ok(expRowFailed.kernelBadgeLabel.includes('待核验'))
+  assert.ok(!expRowFailed.kernelBadgeLabel.includes('已核验生效'))
+  for (let s = 3; s <= 59; s++) {
+    assert.equal(ctrl.evaluate([ban1, ban2], atExpMs + s * 1000).shouldFetch, false)
+  }
+
+  // After full 60s cooldown, at most 1 bounded retry is permitted, then stops retrying
+  const dRetry = ctrl.evaluate([ban1, ban2], atExpMs + 62_000)
+  assert.equal(dRetry.shouldFetch, true)
+  ctrl.markStarted(dRetry.signature, atExpMs + 62_000)
+  ctrl.markFailed(atExpMs + 63_000)
+  assert.equal(ctrl.evaluate([ban1, ban2], atExpMs + 180_000).shouldFetch, false)
+
+  // Once server expires both bans (manual or later refresh succeeds), expired history retains original reason
+  const expiredBan1: IPGuardBan = { ...ban1, status: 'expired', kernel_enforced: false, ended_at: ban1.expires_at }
+  const expiredBan2: IPGuardBan = { ...ban2, status: 'expired', kernel_enforced: false, ended_at: ban2.expires_at }
+  ctrl.markSucceeded([expiredBan1, expiredBan2], atExpMs + 181_000)
+  assert.equal(ctrl.isFailed(), false)
+  const histRow = getBanRowDisplayState(expiredBan1, atExpMs + 181_000, 'verified', false)
+  assert.equal(histRow.statusLabel, '已到期')
+  assert.equal(histRow.showKernelBadge, false)
+  assert.equal(expiredBan1.reason, '持续探测关闭端口 #101')
 })
