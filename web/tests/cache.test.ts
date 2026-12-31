@@ -180,13 +180,19 @@ test('Mutation invalidation clears dependent resources while preserving unrelate
   assert.equal(peekApiCache('/api/member/devices'), undefined)
   assert.equal(peekApiCache('/api/admin/users'), undefined)
 
-  // Mutating IP guard invalidates IP guard overview and IP details without affecting unrelated caches
+  // Mutating IP guard invalidates IP guard overview, bans, anomalies, and IP details without affecting unrelated caches
   await seed('/api/admin/ip-guard/overview', 'ipg-v1')
+  await seed('/api/admin/ip-guard/bans?status=history', 'ipg-bans-v1')
+  await seed('/api/admin/ip-guard/anomalies', 'ipg-anom-v1')
   await seed('/api/admin/ip-guard/ips/198.51.100.5', 'ipg-detail-v1')
   const ipgInv = invalidateForMutation('/api/admin/ip-guard/bans')
   assert.ok(ipgInv.includes('/api/admin/ip-guard/overview'))
+  assert.ok(ipgInv.includes('/api/admin/ip-guard/bans'))
+  assert.ok(ipgInv.includes('/api/admin/ip-guard/anomalies'))
   assert.ok(ipgInv.includes('/api/admin/ip-guard/ips'))
   assert.equal(peekApiCache('/api/admin/ip-guard/overview'), undefined)
+  assert.equal(peekApiCache('/api/admin/ip-guard/bans?status=history'), undefined)
+  assert.equal(peekApiCache('/api/admin/ip-guard/anomalies'), undefined)
   assert.equal(peekApiCache('/api/admin/ip-guard/ips/198.51.100.5'), undefined)
   assert.equal(peekApiCache('/api/admin/tutorials'), 'tutorials-v1')
 })

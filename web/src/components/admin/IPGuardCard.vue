@@ -36,7 +36,7 @@
           type="button"
           class="btn btn-outline-primary btn-sm"
           data-testid="ip-guard-open-ban-btn"
-          :disabled="!overview"
+          :disabled="!overview || submittingBan"
           @click="openBlankBanModal"
         >
           手动封禁
@@ -69,11 +69,21 @@
           <span class="ipg-metric-label">当前封禁</span>
           <strong class="ipg-metric-val mono">{{ overview.summary.active_ban_count }}</strong>
           <span class="ipg-metric-sub">
-            <template v-if="overview.status.enforcer.available">
-              内核专表 {{ overview.status.enforcer.kernel_active_count }} / {{ overview.status.enforcer.db_active_count }}
-              · {{ overview.status.enforcer.in_sync ? '已同步' : '待核对' }}
+            <template v-if="overview.status.enforcer.residual_table">
+              检测到残留专表（{{ overview.status.enforcer.kernel_active_count }} IP），需手动清理
             </template>
-            <template v-else>内核执行不可用</template>
+            <template v-else-if="!overview.status.enforcer.available">
+              内核执行不可用
+            </template>
+            <template v-else-if="overview.status.enforcer.kernel_verify_state === 'unverified'">
+              内核回读失败 · 待核验
+            </template>
+            <template v-else-if="overview.status.enforcer.kernel_verify_state === 'mismatch'">
+              内核 {{ overview.status.enforcer.kernel_active_count }} / 数据库 {{ overview.status.enforcer.db_active_count }} · 规则不匹配
+            </template>
+            <template v-else>
+              内核专表 {{ overview.status.enforcer.kernel_active_count }} / {{ overview.status.enforcer.db_active_count }} · 已核验同步
+            </template>
           </span>
         </div>
 
@@ -116,22 +126,16 @@
 
           <span
             class="badge"
-            :class="
-              overview.status.enforcer.available
-                ? overview.status.enforcer.in_sync
-                  ? 'badge-success'
-                  : 'badge-warning'
-                : 'badge-danger'
+            :class="enforcerBadge.badgeClass"
+            data-testid="ip-guard-enforcer-badge"
+            :title="
+              overview.status.enforcer.last_read_error ||
+              overview.status.enforcer.error ||
+              overview.status.enforcer.last_sync_error ||
+              overview.status.enforcer.table_name
             "
-            :title="overview.status.enforcer.error || overview.status.enforcer.last_sync_error || overview.status.enforcer.table_name"
           >
-            nftables 专表：{{
-              !overview.status.enforcer.available
-                ? '不可用'
-                : overview.status.enforcer.in_sync
-                  ? '已同步'
-                  : '未同步'
-            }}
+            nftables 专表：{{ enforcerBadge.label }}
           </span>
         </div>
         <div class="ipg-scope-hint">
@@ -139,14 +143,25 @@
         </div>
       </div>
 
-      <!-- 不可用 / 配置冲突 / 同步异常诚实提示 -->
+      <!-- 不可用 / 配置冲突 / 残留专表 / 回读待核验诚实提示 -->
       <div
         v-if="headline.issues.length > 0"
         class="banner ipg-diag-banner"
-        :class="overview.status.enforcer.config_conflict || !overview.status.enforcer.available ? 'banner-danger' : 'banner-warning'"
+        :class="
+          overview.status.enforcer.config_conflict ||
+          overview.status.enforcer.residual_table ||
+          !overview.status.enforcer.available ||
+          overview.status.enforcer.kernel_verify_state === 'mismatch'
+            ? 'banner-danger'
+            : 'banner-warning'
+        "
         data-testid="ip-guard-unavailable-banner"
       >
-        <span class="banner-icon" :class="overview.status.enforcer.config_conflict ? '' : 'banner-icon-warning'" aria-hidden="true">!</span>
+        <span
+          class="banner-icon"
+          :class="overview.status.enforcer.config_conflict || overview.status.enforcer.residual_table ? '' : 'banner-icon-warning'"
+          aria-hidden="true"
+        >!</span>
         <div class="ipg-diag-lines">
           <div v-for="(msg, idx) in headline.issues" :key="idx">{{ msg }}</div>
         </div>
@@ -164,7 +179,7 @@
             data-testid="ip-guard-tab-anomalies"
             @click="activeTab = 'anomalies'"
           >
-            异常记录 ({{ overview.anomalies.length }})
+            异常记录 ({{ overview.summary.anomaly_count }})
           </button>
           <button
             type="button"
@@ -175,44 +190,54 @@
             data-testid="ip-guard-tab-bans"
             @click="activeTab = 'bans'"
           >
-            封禁列表 ({{ overview.bans.length }})
+            封禁列表 ({{ totalBanCount }})
           </button>
         </div>
 
-        <div v-if="activeTab === 'bans'" class="ipg-filter-pills" role="group" aria-label="封禁状态筛选">
-          <button
-            type="button"
-            class="ipg-pill-btn"
-            :class="{ active: banFilter === 'all' }"
-            data-testid="ip-guard-filter-all"
-            @click="banFilter = 'all'"
-          >
-            全部 ({{ overview.bans.length }})
-          </button>
-          <button
-            type="button"
-            class="ipg-pill-btn"
-            :class="{ active: banFilter === 'active' }"
-            data-testid="ip-guard-filter-active"
-            @click="banFilter = 'active'"
-          >
-            生效中 ({{ overview.summary.active_ban_count }})
-          </button>
-          <button
-            type="button"
-            class="ipg-pill-btn"
-            :class="{ active: banFilter === 'history' }"
-            data-testid="ip-guard-filter-history"
-            @click="banFilter = 'history'"
-          >
-            历史 ({{ overview.summary.history_ban_count }})
-          </button>
+        <div v-if="activeTab === 'bans'" class="ipg-bans-toolbar">
+          <input
+            v-model="banSearch"
+            type="text"
+            class="input ipg-search-input mono"
+            placeholder="按 IP 筛选"
+            aria-label="按 IP 筛选封禁列表"
+            data-testid="ip-guard-ban-search"
+          />
+          <div class="ipg-filter-pills" role="group" aria-label="封禁状态筛选">
+            <button
+              type="button"
+              class="ipg-pill-btn"
+              :class="{ active: banFilter === 'all' }"
+              data-testid="ip-guard-filter-all"
+              @click="banFilter = 'all'"
+            >
+              全部 ({{ totalBanCount }})
+            </button>
+            <button
+              type="button"
+              class="ipg-pill-btn"
+              :class="{ active: banFilter === 'active' }"
+              data-testid="ip-guard-filter-active"
+              @click="banFilter = 'active'"
+            >
+              生效中 ({{ overview.summary.active_ban_count }})
+            </button>
+            <button
+              type="button"
+              class="ipg-pill-btn"
+              :class="{ active: banFilter === 'history' }"
+              data-testid="ip-guard-filter-history"
+              @click="banFilter = 'history'"
+            >
+              历史 ({{ overview.summary.history_ban_count }})
+            </button>
+          </div>
         </div>
       </div>
 
       <!-- Tab 1: 异常记录 -->
       <div v-if="activeTab === 'anomalies'" data-testid="ip-guard-anomalies-panel">
-        <div v-if="overview.anomalies.length === 0" class="ipg-empty">
+        <div v-if="allAnomalies.length === 0" class="ipg-empty">
           近 {{ overview.config.anomaly_retention_days }} 天暂无被拒关闭 TCP 端口异常记录。
         </div>
         <div v-else class="table-wrap">
@@ -228,7 +253,7 @@
               </tr>
             </thead>
             <tbody>
-              <template v-for="row in overview.anomalies" :key="row.ip">
+              <template v-for="row in allAnomalies" :key="row.ip">
                 <tr :data-testid="`anomaly-row-${row.ip}`">
                   <td>
                     <button
@@ -285,6 +310,7 @@
                     <button
                       type="button"
                       class="btn btn-soft-danger btn-sm"
+                      :disabled="submittingBan"
                       :data-testid="`anomaly-ban-btn-${row.ip}`"
                       @click="openBanModalFromAnomaly(row)"
                     >
@@ -377,10 +403,22 @@
               </template>
             </tbody>
           </table>
+
+          <div v-if="hasMoreAnomalies" class="ipg-load-more">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="loadingMoreAnomalies"
+              data-testid="ip-guard-load-more-anomalies"
+              @click="onLoadMoreAnomalies"
+            >
+              {{ loadingMoreAnomalies ? '加载中...' : `加载更多异常（已显示 ${allAnomalies.length} / ${overview.summary.anomaly_count}）` }}
+            </button>
+          </div>
         </div>
       </div>
 
-      <!-- Tab 2: 封禁列表（生效中 + 历史） -->
+      <!-- Tab 2: 封禁列表（全部生效中 + 分页历史） -->
       <div v-else data-testid="ip-guard-bans-panel">
         <div v-if="filteredBans.length === 0" class="ipg-empty">
           当前筛选条件下暂无封禁记录。
@@ -455,7 +493,13 @@
                     </div>
                     <div v-if="b.status === 'active'" class="ipg-kernel-flag">
                       <span class="badge" :class="b.kernel_enforced ? 'badge-success' : 'badge-warning'">
-                        {{ b.kernel_enforced ? '内核已生效' : '内核未确认' }}
+                        {{
+                          b.kernel_enforced
+                            ? '内核已核验生效'
+                            : overview.status.enforcer.kernel_verify_state === 'unverified'
+                              ? '内核待核验'
+                              : '内核未确认生效'
+                        }}
                       </span>
                     </div>
                   </td>
@@ -464,7 +508,7 @@
                       v-if="b.status === 'active'"
                       type="button"
                       class="btn btn-sm"
-                      :disabled="unbanningID === b.id"
+                      :disabled="unbanningID !== null"
                       :data-testid="`unban-btn-${b.id}`"
                       @click="onUnban(b)"
                     >
@@ -474,6 +518,7 @@
                       v-else
                       type="button"
                       class="btn btn-outline-primary btn-sm"
+                      :disabled="submittingBan"
                       :data-testid="`reban-btn-${b.id}`"
                       @click="openBanModalFromIP(b.ip)"
                     >
@@ -562,16 +607,28 @@
               </template>
             </tbody>
           </table>
+
+          <div v-if="banFilter !== 'active' && hasMoreHistory" class="ipg-load-more">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="loadingMoreHistory"
+              data-testid="ip-guard-load-more-history"
+              @click="onLoadMoreHistory"
+            >
+              {{ loadingMoreHistory ? '加载中...' : `加载更多历史（已加载 ${loadedHistoryCount} / ${overview.summary.history_ban_count}）` }}
+            </button>
+          </div>
         </div>
       </div>
     </template>
 
     <!--
       手动封禁子面板：
-      - 严格仅允许右上角 X 关闭
+      - 严格仅允许右上角 X 关闭（提交在途期间锁定防误关与防改草稿）
       - 外点、拖选和 Esc 均不关闭
       - 有未保存修改点击 X 先确认放弃
-      - 保存后保留面板并刷新列表
+      - 保存后保留面板，无新改动禁止重复提交，按真实内核回读结果给出反馈
     -->
     <div
       v-if="banModalOpen"
@@ -598,7 +655,8 @@
             type="button"
             class="ipg-close-btn"
             aria-label="关闭子面板"
-            title="关闭"
+            :title="submittingBan ? '提交中，请稍候' : '关闭'"
+            :disabled="submittingBan"
             data-testid="ip-guard-modal-close"
             @click="onClickModalCloseX"
           >
@@ -618,6 +676,7 @@
             <button
               type="button"
               class="btn btn-sm"
+              :disabled="submittingBan"
               data-testid="ip-guard-discard-keep"
               @click="discardConfirmVisible = false"
             >
@@ -626,6 +685,7 @@
             <button
               type="button"
               class="btn btn-danger btn-sm"
+              :disabled="submittingBan"
               data-testid="ip-guard-discard-confirm-btn"
               @click="confirmDiscardAndClose"
             >
@@ -643,14 +703,15 @@
           <div>{{ overview.status.enforcer.error || '当前无法写入 nftables 专表，提交封禁将被拒绝。' }}</div>
         </div>
 
-        <!-- 保存成功保留面板反馈 -->
+        <!-- 保存保留面板反馈（仅内核真实核验通过显示成功，否则提示待核验告警） -->
         <div
-          v-if="modalSuccessMsg"
-          class="ipg-modal-feedback is-success"
+          v-if="modalFeedbackMsg"
+          class="ipg-modal-feedback"
+          :class="modalFeedbackKind === 'warning' ? 'is-warning' : 'is-success'"
           role="status"
-          data-testid="ip-guard-modal-success"
+          :data-testid="modalFeedbackKind === 'warning' ? 'ip-guard-modal-warning' : 'ip-guard-modal-success'"
         >
-          {{ modalSuccessMsg }}
+          {{ modalFeedbackMsg }}
         </div>
 
         <!-- 校验或提交错误反馈 -->
@@ -673,6 +734,7 @@
               class="input mono"
               placeholder="例如 198.51.100.25 或 2001:db8::25"
               autocomplete="off"
+              :disabled="submittingBan"
               data-testid="ip-guard-input-ip"
             />
           </div>
@@ -686,8 +748,9 @@
                 type="button"
                 class="ipg-duration-btn"
                 :class="{ active: banForm.duration === opt.value }"
+                :disabled="submittingBan"
                 :data-testid="`ip-guard-duration-${opt.value}`"
-                @click="banForm.duration = opt.value"
+                @click="!submittingBan && (banForm.duration = opt.value)"
               >
                 {{ opt.label }}
               </button>
@@ -703,6 +766,7 @@
               rows="3"
               maxlength="500"
               placeholder="请输入具体的封禁理由，例如：持续探测多个关闭端口"
+              :disabled="submittingBan"
               data-testid="ip-guard-input-reason"
             />
           </div>
@@ -712,10 +776,16 @@
             <button
               type="submit"
               class="btn btn-danger"
-              :disabled="submittingBan"
+              :disabled="!canSubmitBan"
               data-testid="ip-guard-ban-submit"
             >
-              {{ submittingBan ? '提交中...' : '保存封禁' }}
+              {{
+                submittingBan
+                  ? '提交中...'
+                  : hasSavedCurrentForm && !isBanFormDirty
+                    ? '已保存（修改后可再提交）'
+                    : '保存封禁'
+              }}
             </button>
           </div>
         </form>
@@ -730,7 +800,9 @@ import { apiGet, apiGetCached, apiPost, apiPut, peekApiCache, setApiCacheData } 
 import { showToast } from '../../stores/auth'
 import type {
   IPGuardAnomaly,
+  IPGuardAnomalyListPageResponse,
   IPGuardBan,
+  IPGuardBanListPageResponse,
   IPGuardBanMutationResponse,
   IPGuardIPDetailResponse,
   IPGuardOverviewResponse,
@@ -741,11 +813,14 @@ import {
   anomalyStatusLabel,
   banSourceLabel,
   banStatusLabel,
+  canSubmitManualBan,
   computeLiveRemainingSeconds,
   createEmptyManualBanForm,
   createPrefilledBanFormFromAnomaly,
   createPrefilledBanFormFromIP,
   durationLabel,
+  enforcerBadgeInfo,
+  formatManualBanSaveFeedback,
   formatRemainingDuration,
   formatWindowRange,
   getGuardHeadlineState,
@@ -763,11 +838,23 @@ const togglingAuto = ref(false)
 const unbanningID = ref<number | null>(null)
 const overview = ref<IPGuardOverviewResponse | null>(cachedOverview || null)
 
+const extraHistoryBans = ref<IPGuardBan[]>([])
+const loadingMoreHistory = ref(false)
+const extraAnomalies = ref<IPGuardAnomaly[]>([])
+const loadingMoreAnomalies = ref(false)
+
 const activeTab = ref<'anomalies' | 'bans'>('anomalies')
 const banFilter = ref<'all' | 'active' | 'history'>('all')
+const banSearch = ref('')
 const expandedKey = ref<string | null>(null)
 const detailLoading = ref(false)
 const ipDetailCache = reactive<Record<string, IPGuardIPDetailResponse>>({})
+
+// Request ordering & mutation epoch guards: late GET/refresh responses NEVER overwrite newer mutation results.
+let overviewSeq = 0
+let mutationEpoch = 0
+let overviewAbortCtrl: AbortController | null = null
+const detailReqSeq: Record<string, number> = {}
 
 // Synced clock for live remaining countdown without browser clock skew
 const serverClockOffsetMs = ref(0)
@@ -775,23 +862,80 @@ const nowTickMs = ref(Date.now())
 let tickTimer: ReturnType<typeof setInterval> | null = null
 let unmounted = false
 
-// Manual ban sub-panel state
+// Manual ban sub-panel state (in-flight mutex + draft protection + no duplicate submit after clean save)
 const banModalOpen = ref(false)
 const submittingBan = ref(false)
+const hasSavedCurrentForm = ref(false)
 const discardConfirmVisible = ref(false)
 const modalErrorMsg = ref('')
-const modalSuccessMsg = ref('')
+const modalFeedbackMsg = ref('')
+const modalFeedbackKind = ref<'success' | 'warning'>('success')
 const banForm = reactive<ManualBanFormState>(createEmptyManualBanForm())
 const initialBanForm = reactive<ManualBanFormState>(createEmptyManualBanForm())
+let modalSessionSeq = 0
 
 const isBanFormDirty = computed(() => isManualBanFormDirty(banForm, initialBanForm))
+const canSubmitBan = computed(() => canSubmitManualBan(submittingBan.value, hasSavedCurrentForm.value, isBanFormDirty.value))
 const headline = computed(() => getGuardHeadlineState(overview.value))
+const enforcerBadge = computed(() =>
+  overview.value
+    ? enforcerBadgeInfo(overview.value.status.enforcer)
+    : { label: '加载中', badgeClass: 'badge-muted' },
+)
+
+const totalBanCount = computed(() => {
+  if (!overview.value) return 0
+  return overview.value.summary.active_ban_count + overview.value.summary.history_ban_count
+})
+
+const mergedBans = computed(() => {
+  const base = overview.value?.bans || []
+  if (extraHistoryBans.value.length === 0) return base
+  const seen = new Set(base.map((b) => b.id))
+  const out = [...base]
+  for (const h of extraHistoryBans.value) {
+    if (!seen.has(h.id)) {
+      seen.add(h.id)
+      out.push(h)
+    }
+  }
+  return out
+})
+
+const loadedHistoryCount = computed(() => mergedBans.value.filter((b) => b.status !== 'active').length)
+
+const hasMoreHistory = computed(() => {
+  if (!overview.value) return false
+  return loadedHistoryCount.value < overview.value.summary.history_ban_count
+})
+
+const allAnomalies = computed(() => {
+  const base = overview.value?.anomalies || []
+  if (extraAnomalies.value.length === 0) return base
+  const seen = new Set(base.map((a) => a.ip))
+  const out = [...base]
+  for (const a of extraAnomalies.value) {
+    if (!seen.has(a.ip)) {
+      seen.add(a.ip)
+      out.push(a)
+    }
+  }
+  return out
+})
+
+const hasMoreAnomalies = computed(() => {
+  if (!overview.value) return false
+  return allAnomalies.value.length < overview.value.summary.anomaly_count
+})
 
 const autoBanSwitchTitle = computed(() => {
   if (!overview.value) return ''
-  if (overview.value.config.auto_ban_enabled) return '点击关闭自动封禁（不影响已有封禁记录）'
+  if (overview.value.config.auto_ban_enabled) return '点击关闭自动封禁（不影响已有封禁记录，也不会清空内核专表）'
   if (!overview.value.status.log_source.available) {
     return `日志源不可用：${overview.value.status.log_source.error || '未配置'}`
+  }
+  if (!overview.value.status.listening_ports_available) {
+    return `监听端口探测不可用：${overview.value.status.listening_ports_error || '无法读取'}`
   }
   if (!overview.value.status.enforcer.available) {
     return `nftables 执行不可用：${overview.value.status.enforcer.error || '未就绪'}`
@@ -800,14 +944,13 @@ const autoBanSwitchTitle = computed(() => {
 })
 
 const filteredBans = computed(() => {
-  const list = overview.value?.bans || []
-  if (banFilter.value === 'active') {
-    return list.filter((b) => b.status === 'active')
-  }
-  if (banFilter.value === 'history') {
-    return list.filter((b) => b.status !== 'active')
-  }
-  return list
+  const q = banSearch.value.trim().toLowerCase()
+  return mergedBans.value.filter((b) => {
+    if (banFilter.value === 'active' && b.status !== 'active') return false
+    if (banFilter.value === 'history' && b.status === 'active') return false
+    if (q && !b.ip.toLowerCase().includes(q)) return false
+    return true
+  })
 })
 
 function syncServerClock(serverIso?: string) {
@@ -820,10 +963,23 @@ function syncServerClock(serverIso?: string) {
   }
 }
 
-function applyOverview(data: IPGuardOverviewResponse) {
+function applyOverview(data: IPGuardOverviewResponse, resetPages = true) {
   overview.value = data
+  if (resetPages) {
+    extraHistoryBans.value = []
+    extraAnomalies.value = []
+  }
   syncServerClock(data.server_time)
   setApiCacheData('/api/admin/ip-guard/overview', data)
+}
+
+function beginMutationGuard() {
+  mutationEpoch++
+  overviewSeq++
+  if (overviewAbortCtrl) {
+    overviewAbortCtrl.abort()
+    overviewAbortCtrl = null
+  }
 }
 
 function liveRemainingSeconds(b: IPGuardBan): number | null {
@@ -851,29 +1007,51 @@ function latestBanOf(ip: string): IPGuardBan | null {
 }
 
 async function loadOverview(force = false) {
+  if (overviewAbortCtrl) {
+    overviewAbortCtrl.abort()
+  }
+  const ctrl = new AbortController()
+  overviewAbortCtrl = ctrl
+  const reqSeq = ++overviewSeq
+  const reqMut = mutationEpoch
+
   if (!overview.value) {
     loading.value = true
   }
   try {
     const data = await apiGetCached<IPGuardOverviewResponse>('/api/admin/ip-guard/overview', {
       force,
+      signal: ctrl.signal,
       onRevalidate: (fresh) => {
-        if (!unmounted) applyOverview(fresh)
+        if (unmounted || reqMut !== mutationEpoch || reqSeq !== overviewSeq) return
+        applyOverview(fresh)
       },
     })
-    if (!unmounted) applyOverview(data)
+    if (unmounted || reqMut !== mutationEpoch || reqSeq !== overviewSeq) return
+    applyOverview(data)
   } catch (err: any) {
-    if (!unmounted) showToast(err?.message || '加载本机 IP 防护失败', 'error')
+    if (err?.name === 'AbortError' || unmounted || reqMut !== mutationEpoch || reqSeq !== overviewSeq) return
+    showToast(err?.message || '加载本机 IP 防护失败', 'error')
   } finally {
-    if (!unmounted) loading.value = false
+    if (!unmounted && reqSeq === overviewSeq) {
+      loading.value = false
+    }
   }
 }
 
 async function onRefresh() {
+  if (refreshing.value) return
+  if (overviewAbortCtrl) {
+    overviewAbortCtrl.abort()
+    overviewAbortCtrl = null
+  }
+  const reqSeq = ++overviewSeq
+  const reqMut = mutationEpoch
   refreshing.value = true
   try {
     const data = await apiPost<IPGuardOverviewResponse>('/api/admin/ip-guard/refresh')
-    if (unmounted) return
+    // A late refresh that raced with a newer mutation MUST NOT overwrite the mutation result.
+    if (unmounted || reqMut !== mutationEpoch || reqSeq !== overviewSeq) return
     applyOverview(data)
     if (expandedKey.value) {
       const expandedIP = resolveExpandedIP(expandedKey.value)
@@ -883,27 +1061,70 @@ async function onRefresh() {
     }
     showToast('已刷新本机 IP 防护状态')
   } catch (err: any) {
+    if (unmounted || reqMut !== mutationEpoch || reqSeq !== overviewSeq) return
     showToast(err?.message || '刷新 IP 防护失败', 'error')
   } finally {
-    refreshing.value = false
+    if (!unmounted) refreshing.value = false
+  }
+}
+
+async function onLoadMoreHistory() {
+  if (!overview.value || loadingMoreHistory.value || !hasMoreHistory.value) return
+  const reqMut = mutationEpoch
+  const offset = loadedHistoryCount.value
+  loadingMoreHistory.value = true
+  try {
+    const page = await apiGet<IPGuardBanListPageResponse>(
+      `/api/admin/ip-guard/bans?status=history&limit=100&offset=${offset}`,
+    )
+    if (unmounted || reqMut !== mutationEpoch) return
+    extraHistoryBans.value = [...extraHistoryBans.value, ...(page.items || [])]
+  } catch (err: any) {
+    showToast(err?.message || '加载更多封禁历史失败', 'error')
+  } finally {
+    if (!unmounted) loadingMoreHistory.value = false
+  }
+}
+
+async function onLoadMoreAnomalies() {
+  if (!overview.value || loadingMoreAnomalies.value || !hasMoreAnomalies.value) return
+  const reqMut = mutationEpoch
+  const offset = allAnomalies.value.length
+  loadingMoreAnomalies.value = true
+  try {
+    const page = await apiGet<IPGuardAnomalyListPageResponse>(
+      `/api/admin/ip-guard/anomalies?limit=100&offset=${offset}`,
+    )
+    if (unmounted || reqMut !== mutationEpoch) return
+    extraAnomalies.value = [...extraAnomalies.value, ...(page.items || [])]
+  } catch (err: any) {
+    showToast(err?.message || '加载更多异常记录失败', 'error')
+  } finally {
+    if (!unmounted) loadingMoreAnomalies.value = false
   }
 }
 
 async function onToggleAutoBan() {
   if (!overview.value || togglingAuto.value) return
   const next = !overview.value.config.auto_ban_enabled
+  beginMutationGuard()
   togglingAuto.value = true
   try {
     const data = await apiPut<IPGuardOverviewResponse>('/api/admin/ip-guard/config', {
       auto_ban_enabled: next,
     })
     if (unmounted) return
+    beginMutationGuard()
     applyOverview(data)
-    showToast(next ? '已开启自动封禁（连续 2×5 分钟各 ≥10 关闭端口触发 1 小时封禁）' : '已关闭自动封禁')
+    showToast(
+      next
+        ? '已开启自动封禁（仅针对开启后的连续 2×5 分钟达标流量）'
+        : '已关闭自动封禁（已有封禁与内核专表保持不变）',
+    )
   } catch (err: any) {
     showToast(err?.message || '切换自动封禁状态失败', 'error')
   } finally {
-    togglingAuto.value = false
+    if (!unmounted) togglingAuto.value = false
   }
 }
 
@@ -911,7 +1132,7 @@ function resolveExpandedIP(key: string): string {
   if (key.startsWith('anom:')) return key.slice(5)
   if (key.startsWith('ban:')) {
     const id = Number(key.slice(4))
-    const found = overview.value?.bans.find((b) => b.id === id)
+    const found = mergedBans.value.find((b) => b.id === id)
     return found?.ip || ''
   }
   return ''
@@ -928,24 +1149,34 @@ async function toggleExpandIP(key: string, ip: string) {
 
 async function fetchIPDetail(ip: string, force = false) {
   if (!force && ipDetailCache[ip]) return
+  const seq = (detailReqSeq[ip] || 0) + 1
+  detailReqSeq[ip] = seq
   detailLoading.value = true
   try {
     const detail = await apiGet<IPGuardIPDetailResponse>(`/api/admin/ip-guard/ips/${encodeURIComponent(ip)}`)
-    if (!unmounted) {
+    if (!unmounted && detailReqSeq[ip] === seq) {
       ipDetailCache[ip] = detail
     }
   } catch (err: any) {
-    showToast(err?.message || '加载 IP 详情失败', 'error')
+    if (!unmounted && detailReqSeq[ip] === seq) {
+      showToast(err?.message || '加载 IP 详情失败', 'error')
+    }
   } finally {
-    if (!unmounted) detailLoading.value = false
+    if (!unmounted && detailReqSeq[ip] === seq) {
+      detailLoading.value = false
+    }
   }
 }
 
 function openBanModalWith(state: ManualBanFormState) {
+  if (submittingBan.value) return
+  modalSessionSeq++
   Object.assign(banForm, state)
   Object.assign(initialBanForm, state)
+  hasSavedCurrentForm.value = false
   modalErrorMsg.value = ''
-  modalSuccessMsg.value = ''
+  modalFeedbackMsg.value = ''
+  modalFeedbackKind.value = 'success'
   discardConfirmVisible.value = false
   banModalOpen.value = true
 }
@@ -963,26 +1194,34 @@ function openBanModalFromIP(ip: string) {
 }
 
 function onClickModalCloseX() {
+  if (submittingBan.value) return
   if (isBanFormDirty.value) {
     discardConfirmVisible.value = true
     return
   }
+  modalSessionSeq++
   banModalOpen.value = false
   discardConfirmVisible.value = false
+  hasSavedCurrentForm.value = false
   modalErrorMsg.value = ''
-  modalSuccessMsg.value = ''
+  modalFeedbackMsg.value = ''
 }
 
 function confirmDiscardAndClose() {
+  if (submittingBan.value) return
+  modalSessionSeq++
   banModalOpen.value = false
   discardConfirmVisible.value = false
+  hasSavedCurrentForm.value = false
   modalErrorMsg.value = ''
-  modalSuccessMsg.value = ''
+  modalFeedbackMsg.value = ''
 }
 
 async function onSubmitManualBan() {
+  if (!canSubmitBan.value) return
+
   modalErrorMsg.value = ''
-  modalSuccessMsg.value = ''
+  modalFeedbackMsg.value = ''
   discardConfirmVisible.value = false
 
   const validationErr = validateManualBanForm(banForm)
@@ -991,51 +1230,78 @@ async function onSubmitManualBan() {
     return
   }
 
+  const submittedPayload: ManualBanFormState = {
+    ip: banForm.ip.trim(),
+    duration: banForm.duration,
+    reason: banForm.reason.trim(),
+  }
+  const reqSession = modalSessionSeq
+  beginMutationGuard()
   submittingBan.value = true
+
   try {
-    const res = await apiPost<IPGuardBanMutationResponse>('/api/admin/ip-guard/bans', {
-      ip: banForm.ip.trim(),
-      duration: banForm.duration,
-      reason: banForm.reason.trim(),
-    })
+    const res = await apiPost<IPGuardBanMutationResponse>('/api/admin/ip-guard/bans', submittedPayload)
     if (unmounted) return
+    beginMutationGuard()
     applyOverview(res.overview)
-    // Normalize form to persisted values & update baseline snapshot so panel stays open cleanly
-    const savedSnapshot: ManualBanFormState = {
-      ip: res.ban.ip,
-      duration: res.ban.duration_key,
-      reason: res.ban.reason,
+
+    // Guard against stale response touching a closed or newly-opened modal draft.
+    if (banModalOpen.value && reqSession === modalSessionSeq) {
+      const savedSnapshot: ManualBanFormState = {
+        ip: res.ban.ip,
+        duration: res.ban.duration_key,
+        reason: res.ban.reason,
+      }
+      Object.assign(banForm, savedSnapshot)
+      Object.assign(initialBanForm, savedSnapshot)
+      hasSavedCurrentForm.value = true
+
+      const feedback = formatManualBanSaveFeedback(res)
+      modalFeedbackKind.value = feedback.kind
+      modalFeedbackMsg.value = feedback.message
+      showToast(
+        feedback.kind === 'success' ? `已封禁 ${res.ban.ip}（内核已核验生效）` : `已保存封禁 ${res.ban.ip}（内核待核验）`,
+        feedback.kind === 'success' ? 'success' : 'info',
+      )
     }
-    Object.assign(banForm, savedSnapshot)
-    Object.assign(initialBanForm, savedSnapshot)
-    modalSuccessMsg.value = `已保存封禁：${res.ban.ip}（${durationLabel(res.ban.duration_key)}），已同步至专表。面板保持打开。`
-    showToast(`已封禁 ${res.ban.ip}`)
+
     if (ipDetailCache[res.ban.ip]) {
       await fetchIPDetail(res.ban.ip, true)
     }
   } catch (err: any) {
-    modalErrorMsg.value = err?.message || '提交手动封禁失败'
-    showToast(modalErrorMsg.value, 'error')
+    if (unmounted) return
+    const errMsg = err?.message || '提交手动封禁失败'
+    if (banModalOpen.value && reqSession === modalSessionSeq) {
+      modalErrorMsg.value = errMsg
+    }
+    showToast(errMsg, 'error')
   } finally {
-    submittingBan.value = false
+    if (!unmounted) submittingBan.value = false
   }
 }
 
 async function onUnban(ban: IPGuardBan) {
   if (unbanningID.value !== null) return
+  beginMutationGuard()
   unbanningID.value = ban.id
   try {
     const res = await apiPost<IPGuardBanMutationResponse>(`/api/admin/ip-guard/bans/${ban.id}/unban`)
     if (unmounted) return
+    beginMutationGuard()
     applyOverview(res.overview)
     if (ipDetailCache[ban.ip]) {
       await fetchIPDetail(ban.ip, true)
     }
-    showToast(`已解封 ${ban.ip}（旧证据不会立即复封）`)
+    const enf = res.overview.status.enforcer
+    if (enf.in_sync && !enf.last_read_error) {
+      showToast(`已解封 ${ban.ip}（内核已核验同步，旧证据不会立即复封）`)
+    } else {
+      showToast(`已解封 ${ban.ip}，但内核状态待核验（请点击刷新或用 nft 命令核对）`, 'info')
+    }
   } catch (err: any) {
     showToast(err?.message || '解封失败', 'error')
   } finally {
-    unbanningID.value = null
+    if (!unmounted) unbanningID.value = null
   }
 }
 
@@ -1048,6 +1314,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   unmounted = true
+  if (overviewAbortCtrl) {
+    overviewAbortCtrl.abort()
+    overviewAbortCtrl = null
+  }
   if (tickTimer) {
     clearInterval(tickTimer)
     tickTimer = null
@@ -1183,6 +1453,20 @@ onBeforeUnmount(() => {
   flex: 1;
 }
 
+.ipg-bans-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ipg-search-input {
+  width: 156px;
+  height: 28px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
 .ipg-filter-pills {
   display: inline-flex;
   align-items: center;
@@ -1220,6 +1504,12 @@ onBeforeUnmount(() => {
 .ipg-table td {
   padding: 8px 10px;
   font-size: 13px;
+}
+
+.ipg-load-more {
+  margin-top: 10px;
+  display: flex;
+  justify-content: center;
 }
 
 .ipg-ip-btn {
@@ -1470,9 +1760,14 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-.ipg-close-btn:hover {
+.ipg-close-btn:hover:not(:disabled) {
   background: var(--surface-muted);
   color: var(--text);
+}
+
+.ipg-close-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .ipg-discard-bar {
@@ -1510,6 +1805,12 @@ onBeforeUnmount(() => {
   color: var(--success);
 }
 
+.ipg-modal-feedback.is-warning {
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+}
+
 .ipg-modal-feedback.is-error {
   background: var(--danger-soft);
   border: 1px solid var(--danger-border);
@@ -1534,8 +1835,13 @@ onBeforeUnmount(() => {
   transition: border-color 0.15s, background-color 0.15s, color 0.15s;
 }
 
-.ipg-duration-btn:hover {
+.ipg-duration-btn:hover:not(:disabled) {
   border-color: var(--accent);
+}
+
+.ipg-duration-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .ipg-duration-btn.active {
@@ -1564,6 +1870,10 @@ onBeforeUnmount(() => {
 
   .ipg-duration-group {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ipg-search-input {
+    width: 100%;
   }
 }
 </style>

@@ -136,7 +136,33 @@ func RenderNftRuleset(targetPorts []int, bans []DesiredBan, now time.Time) (stri
 	return sb.String(), nil
 }
 
-// ParseNftTableJSON parses the output of `nft -j list table inet portal_ip_guard`.
+// KernelRulesValidForPorts verifies that the live kernel table inet portal_ip_guard has the exact
+// expected filter input chain (policy accept), loopback & established/related accept guards, both
+// IPv4/IPv6 sets, zero unexpected drop rules, and exact target TCP port drop rules for v4 and v6.
+func KernelRulesValidForPorts(ks KernelState, targetPorts []int) bool {
+	if len(targetPorts) == 0 {
+		return false
+	}
+	if !ks.TablePresent || !ks.ChainValid || !ks.V4SetPresent || !ks.V6SetPresent {
+		return false
+	}
+	if !ks.LoopbackAcceptPresent || !ks.EstablishedAccept || ks.UnexpectedDropRules > 0 {
+		return false
+	}
+	return intSlicesEqual(ks.V4RulePorts, targetPorts) && intSlicesEqual(ks.V6RulePorts, targetPorts)
+}
+
+// IsIPEnforcedInKernel reports whether ipStr is truly enforced by a verified table, chain, ruleset,
+// and matching address-family set for targetPorts.
+func IsIPEnforcedInKernel(ks KernelState, ipStr string, targetPorts []int) bool {
+	if !KernelRulesValidForPorts(ks, targetPorts) {
+		return false
+	}
+	return ks.BlockedIPs[ipStr]
+}
+
+// ParseNftTableJSON strictly parses the output of `nft -j list table inet portal_ip_guard`,
+// verifying table, chain hook/policy, sets, loopback/established accept guards, and scoped TCP dport drop rules.
 func ParseNftTableJSON(raw []byte) (KernelState, error) {
 	state := KernelState{
 		BlockedIPs: make(map[string]bool),
@@ -152,7 +178,10 @@ func ParseNftTableJSON(raw []byte) (KernelState, error) {
 		return state, fmt.Errorf("parse nft json: %w", err)
 	}
 
-	portSet := make(map[int]struct{})
+	v4Ports := make(map[int]struct{})
+	v6Ports := make(map[int]struct{})
+	seenDropRule := false
+
 	for _, entry := range doc.Nftables {
 		if tblRaw, ok := entry["table"]; ok {
 			var tbl struct {
@@ -164,18 +193,51 @@ func ParseNftTableJSON(raw []byte) (KernelState, error) {
 			}
 		}
 
+		if chainRaw, ok := entry["chain"]; ok {
+			var ch struct {
+				Family string `json:"family"`
+				Table  string `json:"table"`
+				Name   string `json:"name"`
+				Type   string `json:"type"`
+				Hook   string `json:"hook"`
+				Policy string `json:"policy"`
+			}
+			if json.Unmarshal(chainRaw, &ch) == nil &&
+				ch.Family == TableFamily && ch.Table == TableName && ch.Name == ChainName &&
+				ch.Type == "filter" && ch.Hook == "input" && ch.Policy == "accept" {
+				state.TablePresent = true
+				state.ChainValid = true
+			}
+		}
+
 		if setRaw, ok := entry["set"]; ok {
 			var st struct {
 				Family string            `json:"family"`
 				Table  string            `json:"table"`
 				Name   string            `json:"name"`
+				Type   any               `json:"type"`
 				Elem   []json.RawMessage `json:"elem"`
 			}
-			if json.Unmarshal(setRaw, &st) == nil && st.Table == TableName && (st.Name == SetNameV4 || st.Name == SetNameV6) {
-				state.TablePresent = true
-				for _, elemRaw := range st.Elem {
-					if ipStr := extractNftElemIP(elemRaw); ipStr != "" {
-						state.BlockedIPs[ipStr] = true
+			if json.Unmarshal(setRaw, &st) == nil && st.Family == TableFamily && st.Table == TableName {
+				if st.Name == SetNameV4 && nftSetTypeIs(st.Type, "ipv4_addr") {
+					state.TablePresent = true
+					state.V4SetPresent = true
+					for _, elemRaw := range st.Elem {
+						if ipStr := extractNftElemIP(elemRaw); ipStr != "" {
+							if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is4() {
+								state.BlockedIPs[ipStr] = true
+							}
+						}
+					}
+				} else if st.Name == SetNameV6 && nftSetTypeIs(st.Type, "ipv6_addr") {
+					state.TablePresent = true
+					state.V6SetPresent = true
+					for _, elemRaw := range st.Elem {
+						if ipStr := extractNftElemIP(elemRaw); ipStr != "" {
+							if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is6() {
+								state.BlockedIPs[ipStr] = true
+							}
+						}
 					}
 				}
 			}
@@ -183,28 +245,237 @@ func ParseNftTableJSON(raw []byte) (KernelState, error) {
 
 		if ruleRaw, ok := entry["rule"]; ok {
 			var rule struct {
-				Table string            `json:"table"`
-				Chain string            `json:"chain"`
-				Expr  []json.RawMessage `json:"expr"`
+				Family string            `json:"family"`
+				Table  string            `json:"table"`
+				Chain  string            `json:"chain"`
+				Expr   []json.RawMessage `json:"expr"`
 			}
-			if json.Unmarshal(ruleRaw, &rule) == nil && rule.Table == TableName && rule.Chain == ChainName {
-				for _, exprRaw := range rule.Expr {
-					for _, p := range extractNftTCPDports(exprRaw) {
-						portSet[p] = struct{}{}
-					}
+			if json.Unmarshal(ruleRaw, &rule) != nil || rule.Family != TableFamily || rule.Table != TableName || rule.Chain != ChainName {
+				continue
+			}
+			kind, ports := classifyNftInputRule(rule.Expr)
+			switch kind {
+			case nftRuleLoopbackAccept:
+				if !seenDropRule {
+					state.LoopbackAcceptPresent = true
 				}
+			case nftRuleEstablishedAccept:
+				if !seenDropRule {
+					state.EstablishedAccept = true
+				}
+			case nftRuleDropV4:
+				seenDropRule = true
+				for _, p := range ports {
+					v4Ports[p] = struct{}{}
+				}
+			case nftRuleDropV6:
+				seenDropRule = true
+				for _, p := range ports {
+					v6Ports[p] = struct{}{}
+				}
+			case nftRuleUnexpectedDrop:
+				seenDropRule = true
+				state.UnexpectedDropRules++
 			}
 		}
 	}
 
-	if len(portSet) > 0 {
-		state.TargetPorts = make([]int, 0, len(portSet))
-		for p := range portSet {
-			state.TargetPorts = append(state.TargetPorts, p)
-		}
-		sort.Ints(state.TargetPorts)
+	if len(v4Ports) > 0 {
+		state.V4RulePorts = sortedPortKeys(v4Ports)
+	}
+	if len(v6Ports) > 0 {
+		state.V6RulePorts = sortedPortKeys(v6Ports)
+	}
+	if len(state.V4RulePorts) > 0 && intSlicesEqual(state.V4RulePorts, state.V6RulePorts) {
+		state.TargetPorts = append([]int(nil), state.V4RulePorts...)
 	}
 	return state, nil
+}
+
+type nftRuleKind int
+
+const (
+	nftRuleOther nftRuleKind = iota
+	nftRuleLoopbackAccept
+	nftRuleEstablishedAccept
+	nftRuleDropV4
+	nftRuleDropV6
+	nftRuleUnexpectedDrop
+)
+
+func nftSetTypeIs(raw any, want string) bool {
+	if s, ok := raw.(string); ok {
+		return s == want
+	}
+	return false
+}
+
+func sortedPortKeys(m map[int]struct{}) []int {
+	out := make([]int, 0, len(m))
+	for p := range m {
+		out = append(out, p)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func classifyNftInputRule(exprs []json.RawMessage) (nftRuleKind, []int) {
+	var (
+		hasAccept      bool
+		hasDropOrRej   bool
+		hasLoMatch     bool
+		hasEstRelMatch bool
+		hasCTNew       bool
+		tcpDports      []int
+		saddrV4Set     bool
+		saddrV6Set     bool
+		unknownMatch   bool
+	)
+
+	for _, raw := range exprs {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		if _, ok := obj["accept"]; ok {
+			hasAccept = true
+			continue
+		}
+		if _, ok := obj["drop"]; ok {
+			hasDropOrRej = true
+			continue
+		}
+		if _, ok := obj["reject"]; ok {
+			hasDropOrRej = true
+			continue
+		}
+		matchRaw, ok := obj["match"]
+		if !ok {
+			continue
+		}
+
+		var m struct {
+			Op   string `json:"op"`
+			Left struct {
+				Meta *struct {
+					Key string `json:"key"`
+				} `json:"meta"`
+				CT *struct {
+					Key string `json:"key"`
+				} `json:"ct"`
+				Payload *struct {
+					Protocol string `json:"protocol"`
+					Field    string `json:"field"`
+				} `json:"payload"`
+			} `json:"left"`
+			Right json.RawMessage `json:"right"`
+		}
+		if json.Unmarshal(matchRaw, &m) != nil {
+			unknownMatch = true
+			continue
+		}
+
+		switch {
+		case m.Left.Meta != nil && m.Left.Meta.Key == "iifname" && m.Op == "==":
+			var iface string
+			if json.Unmarshal(m.Right, &iface) == nil && iface == "lo" {
+				hasLoMatch = true
+			} else {
+				unknownMatch = true
+			}
+
+		case m.Left.CT != nil && m.Left.CT.Key == "state" && (m.Op == "in" || m.Op == "=="):
+			states := extractNftStringSet(m.Right)
+			if containsAll(states, "established", "related") {
+				hasEstRelMatch = true
+			} else if len(states) == 1 && states[0] == "new" {
+				hasCTNew = true
+			} else {
+				unknownMatch = true
+			}
+
+		case m.Left.Payload != nil && m.Left.Payload.Protocol == "tcp" && m.Left.Payload.Field == "dport" && m.Op == "==":
+			ports := extractNftPortValues(m.Right)
+			if len(ports) > 0 {
+				tcpDports = append(tcpDports, ports...)
+			} else {
+				unknownMatch = true
+			}
+
+		case m.Left.Payload != nil && m.Left.Payload.Protocol == "ip" && m.Left.Payload.Field == "saddr" && m.Op == "==":
+			var ref string
+			if json.Unmarshal(m.Right, &ref) == nil && ref == "@"+SetNameV4 {
+				saddrV4Set = true
+			} else {
+				unknownMatch = true
+			}
+
+		case m.Left.Payload != nil && m.Left.Payload.Protocol == "ip6" && m.Left.Payload.Field == "saddr" && m.Op == "==":
+			var ref string
+			if json.Unmarshal(m.Right, &ref) == nil && ref == "@"+SetNameV6 {
+				saddrV6Set = true
+			} else {
+				unknownMatch = true
+			}
+
+		default:
+			unknownMatch = true
+		}
+	}
+
+	if hasAccept && !hasDropOrRej && !unknownMatch {
+		if hasLoMatch {
+			return nftRuleLoopbackAccept, nil
+		}
+		if hasEstRelMatch {
+			return nftRuleEstablishedAccept, nil
+		}
+	}
+
+	if hasDropOrRej {
+		if !unknownMatch && hasCTNew && len(tcpDports) > 0 {
+			if saddrV4Set && !saddrV6Set {
+				return nftRuleDropV4, tcpDports
+			}
+			if saddrV6Set && !saddrV4Set {
+				return nftRuleDropV6, tcpDports
+			}
+		}
+		return nftRuleUnexpectedDrop, nil
+	}
+
+	return nftRuleOther, nil
+}
+
+func extractNftStringSet(raw json.RawMessage) []string {
+	var single string
+	if json.Unmarshal(raw, &single) == nil && single != "" {
+		return []string{single}
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return list
+	}
+	var setObj struct {
+		Set []string `json:"set"`
+	}
+	if json.Unmarshal(raw, &setObj) == nil {
+		return setObj.Set
+	}
+	return nil
+}
+
+func containsAll(list []string, wants ...string) bool {
+	set := make(map[string]bool, len(list))
+	for _, s := range list {
+		set[s] = true
+	}
+	for _, w := range wants {
+		if !set[w] {
+			return false
+		}
+	}
+	return true
 }
 
 func extractNftElemIP(raw json.RawMessage) string {
@@ -229,32 +500,15 @@ func extractNftElemIP(raw json.RawMessage) string {
 	return ""
 }
 
-func extractNftTCPDports(raw json.RawMessage) []int {
-	var m struct {
-		Match *struct {
-			Left struct {
-				Payload *struct {
-					Protocol string `json:"protocol"`
-					Field    string `json:"field"`
-				} `json:"payload"`
-			} `json:"left"`
-			Right json.RawMessage `json:"right"`
-		} `json:"match"`
-	}
-	if json.Unmarshal(raw, &m) != nil || m.Match == nil || m.Match.Left.Payload == nil {
-		return nil
-	}
-	if m.Match.Left.Payload.Protocol != "tcp" || m.Match.Left.Payload.Field != "dport" {
-		return nil
-	}
+func extractNftPortValues(raw json.RawMessage) []int {
 	var single int
-	if json.Unmarshal(m.Match.Right, &single) == nil && single >= 1 && single <= 65535 {
+	if json.Unmarshal(raw, &single) == nil && single >= 1 && single <= 65535 {
 		return []int{single}
 	}
 	var setObj struct {
 		Set []int `json:"set"`
 	}
-	if json.Unmarshal(m.Match.Right, &setObj) == nil {
+	if json.Unmarshal(raw, &setObj) == nil {
 		var out []int
 		for _, p := range setObj.Set {
 			if p >= 1 && p <= 65535 {

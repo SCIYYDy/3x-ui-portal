@@ -73,14 +73,27 @@ func (f *apiFakeEnforcer) Sync(_ context.Context, targetPorts []int, bans []ipgu
 func (f *apiFakeEnforcer) ReadState(context.Context) (ipguard.KernelState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !f.tablePresent {
+		return ipguard.KernelState{
+			TablePresent: false,
+			BlockedIPs:   make(map[string]bool),
+		}, nil
+	}
 	cp := make(map[string]bool, len(f.blocked))
 	for k, v := range f.blocked {
 		cp[k] = v
 	}
 	return ipguard.KernelState{
-		TablePresent: f.tablePresent,
-		TargetPorts:  append([]int(nil), f.targetPorts...),
-		BlockedIPs:   cp,
+		TablePresent:          true,
+		ChainValid:            true,
+		V4SetPresent:          true,
+		V6SetPresent:          true,
+		LoopbackAcceptPresent: true,
+		EstablishedAccept:     true,
+		V4RulePorts:           append([]int(nil), f.targetPorts...),
+		V6RulePorts:           append([]int(nil), f.targetPorts...),
+		TargetPorts:           append([]int(nil), f.targetPorts...),
+		BlockedIPs:            cp,
 	}, nil
 }
 
@@ -120,6 +133,9 @@ func setupIPGuardTestServer(t *testing.T, targetPorts []int, sshPorts []int) (*s
 
 	fake := newAPIFakeEnforcer()
 	srv.IPGuard().SetEnforcer(fake)
+	srv.IPGuard().SetListeningTCPPortsFunc(func() (map[int]bool, error) {
+		return map[int]bool{22: true, 443: true, 8080: true, 8443: true}, nil
+	})
 	_ = srv.IPGuard().Init(context.Background())
 
 	ctx := context.Background()
@@ -190,6 +206,8 @@ func TestIPGuardAdminPermissionsAndFullWorkflow(t *testing.T) {
 		body   any
 	}{
 		{http.MethodGet, "/api/admin/ip-guard/overview", nil},
+		{http.MethodGet, "/api/admin/ip-guard/bans?status=history&limit=50&offset=0", nil},
+		{http.MethodGet, "/api/admin/ip-guard/anomalies?limit=50&offset=0", nil},
 		{http.MethodPost, "/api/admin/ip-guard/refresh", nil},
 		{http.MethodPut, "/api/admin/ip-guard/config", map[string]any{"auto_ban_enabled": true}},
 		{http.MethodPost, "/api/admin/ip-guard/bans", map[string]any{"ip": "198.51.100.5", "duration": "1h", "reason": "test"}},
@@ -317,6 +335,18 @@ func TestIPGuardAdminPermissionsAndFullWorkflow(t *testing.T) {
 	_ = resp.Body.Close()
 	if ov.Summary.ActiveBanCount != 1 || fake.syncCalls == 0 {
 		t.Fatalf("expected only IPv6 manual ban active (no re-ban of unbanned IP), got active=%d", ov.Summary.ActiveBanCount)
+	}
+
+	// 7. Paginated history endpoint returns the unbanned record accurately.
+	resp = doIPGuardReq(t, ts.URL, http.MethodGet, "/api/admin/ip-guard/bans?status=history&limit=10&offset=0&q=198.51.100.66", adminToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /bans history status=%d", resp.StatusCode)
+	}
+	var histPage ipguard.BanListPageResponse
+	_ = json.NewDecoder(resp.Body).Decode(&histPage)
+	_ = resp.Body.Close()
+	if histPage.Total != 1 || len(histPage.Items) != 1 || histPage.Items[0].Status != "unbanned" {
+		t.Fatalf("unexpected history page: %+v", histPage)
 	}
 }
 

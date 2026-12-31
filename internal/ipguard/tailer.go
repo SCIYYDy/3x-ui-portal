@@ -17,8 +17,17 @@ const (
 	maxRecentLineHashes          = 256
 )
 
-// LogTailer incrementally reads a firewall log file while persisting cursor state
-// (inode + offset + recent tail hashes) to handle restarts, rotations, and truncations safely.
+// TailerState is an immutable cursor snapshot produced by ReadNewLines and committed
+// ONLY after downstream SQLite persistence succeeds (prevents lost events or restart duplicates).
+type TailerState struct {
+	inode        uint64
+	offset       int64
+	initialized  bool
+	recentHashes []string
+	changed      bool
+}
+
+// LogTailer incrementally reads a firewall log file while keeping cursor updates transactional.
 type LogTailer struct {
 	path            string
 	maxBytesPerScan int64
@@ -68,90 +77,120 @@ func (t *LogTailer) RestoreCursor(cur store.IPGuardLogCursor) bool {
 	return true
 }
 
-// SnapshotCursor returns the current cursor state for SQLite persistence.
+// CommitState advances the in-memory tailer state after SQLite commit succeeds.
+func (t *LogTailer) CommitState(st TailerState) {
+	t.inode = st.inode
+	t.offset = st.offset
+	t.initialized = st.initialized
+	t.recentHashes = append([]string(nil), st.recentHashes...)
+	t.rebuildHashIndex()
+}
+
+// SnapshotCursor returns the current in-memory cursor state for SQLite persistence.
 func (t *LogTailer) SnapshotCursor(lastEventTS *time.Time, now time.Time) store.IPGuardLogCursor {
-	hashes := make([]string, len(t.recentHashes))
-	copy(hashes, t.recentHashes)
+	return t.SnapshotFromState(TailerState{
+		inode:        t.inode,
+		offset:       t.offset,
+		initialized:  t.initialized,
+		recentHashes: t.recentHashes,
+	}, lastEventTS, now)
+}
+
+// SnapshotFromState converts a prepared TailerState into a persistable SQLite cursor.
+func (t *LogTailer) SnapshotFromState(st TailerState, lastEventTS *time.Time, now time.Time) store.IPGuardLogCursor {
+	hashes := make([]string, len(st.recentHashes))
+	copy(hashes, st.recentHashes)
 	return store.IPGuardLogCursor{
 		Path:         t.path,
-		Inode:        t.inode,
-		Offset:       t.offset,
+		Inode:        st.inode,
+		Offset:       st.offset,
 		LastEventTS:  lastEventTS,
 		RecentHashes: hashes,
 		UpdatedAt:    now.UTC(),
 	}
 }
 
-// SkipExisting seeks to current EOF so cold startup never ingests pre-existing historical logs.
-func (t *LogTailer) SkipExisting() error {
+// PrepareSkipExisting computes a cold-start EOF cursor without mutating in-memory state yet.
+func (t *LogTailer) PrepareSkipExisting() (TailerState, error) {
 	if t.path == "" {
-		return nil
+		return TailerState{}, nil
 	}
 	info, err := os.Stat(t.path)
 	if err != nil {
-		return err
+		return TailerState{}, err
 	}
-	// Verify file is actually readable (e.g. non-root container UID 10001 read permission check).
 	f, err := os.Open(t.path)
 	if err != nil {
-		return err
+		return TailerState{}, err
 	}
 	_ = f.Close()
 
-	t.inode = fileInode(info)
-	t.offset = info.Size()
-	t.initialized = true
-	return nil
+	return TailerState{
+		inode:       fileInode(info),
+		offset:      info.Size(),
+		initialized: true,
+		changed:     true,
+	}, nil
 }
 
-// ReadNewLines reads newly appended complete lines since the last cursor position.
-// On log rotation (inode change) or copytruncate (file shrank), offset resets to 0 and
-// any replayed lines matching recent tail hashes from the previous file are skipped.
-func (t *LogTailer) ReadNewLines() ([]string, bool, error) {
-	if t.path == "" {
-		return nil, false, nil
+// ReadNewLines reads newly appended complete lines WITHOUT mutating t's cursor in place.
+// Callers MUST persist events + SnapshotFromState(nextState) atomically, then call CommitState(nextState).
+func (t *LogTailer) ReadNewLines() ([]string, TailerState, bool, error) {
+	baseState := TailerState{
+		inode:        t.inode,
+		offset:       t.offset,
+		initialized:  t.initialized,
+		recentHashes: append([]string(nil), t.recentHashes...),
+		changed:      false,
 	}
+	if t.path == "" {
+		return nil, baseState, false, nil
+	}
+
 	f, err := os.Open(t.path)
 	if err != nil {
-		return nil, false, err
+		return nil, baseState, false, err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, false, err
+		return nil, baseState, false, err
 	}
 
 	curInode := fileInode(info)
 	curSize := info.Size()
+	next := baseState
 	rotated := false
 
-	if !t.initialized {
-		// Cold start safety: skip historical content rather than replaying old logs.
-		t.inode = curInode
-		t.offset = curSize
-		t.initialized = true
-		return nil, false, nil
+	if !next.initialized {
+		next.inode = curInode
+		next.offset = curSize
+		next.initialized = true
+		next.changed = true
+		return nil, next, false, nil
 	}
 
-	if (curInode != 0 && t.inode != 0 && curInode != t.inode) || curSize < t.offset {
+	if (curInode != 0 && next.inode != 0 && curInode != next.inode) || curSize < next.offset {
 		rotated = true
-		t.inode = curInode
-		t.offset = 0
+		next.inode = curInode
+		next.offset = 0
+		next.changed = true
 	}
 
-	if curSize <= t.offset {
-		return nil, rotated, nil
+	if curSize <= next.offset {
+		return nil, next, rotated, nil
 	}
 
 	skippedPartial := false
-	if t.maxBytesPerScan > 0 && curSize-t.offset > t.maxBytesPerScan {
-		t.offset = curSize - t.maxBytesPerScan
+	if t.maxBytesPerScan > 0 && curSize-next.offset > t.maxBytesPerScan {
+		next.offset = curSize - t.maxBytesPerScan
 		skippedPartial = true
+		next.changed = true
 	}
 
-	if _, err := f.Seek(t.offset, io.SeekStart); err != nil {
-		return nil, rotated, err
+	if _, err := f.Seek(next.offset, io.SeekStart); err != nil {
+		return nil, baseState, rotated, err
 	}
 
 	var reader io.Reader = f
@@ -167,11 +206,16 @@ func (t *LogTailer) ReadNewLines() ([]string, bool, error) {
 		dedupWindow = rotated
 	)
 
-	// Capture old hash set snapshot for rotation/truncation replay deduplication.
+	// Build a local hash ring copy so in-memory state stays untouched until CommitState.
+	hashList := append([]string(nil), next.recentHashes...)
+	hashIdx := make(map[string]struct{}, len(hashList))
+	for _, h := range hashList {
+		hashIdx[h] = struct{}{}
+	}
 	var prevHashes map[string]struct{}
-	if dedupWindow && len(t.recentHashIndex) > 0 {
-		prevHashes = make(map[string]struct{}, len(t.recentHashIndex))
-		for k := range t.recentHashIndex {
+	if dedupWindow && len(hashIdx) > 0 {
+		prevHashes = make(map[string]struct{}, len(hashIdx))
+		for k := range hashIdx {
 			prevHashes[k] = struct{}{}
 		}
 	}
@@ -179,7 +223,6 @@ func (t *LogTailer) ReadNewLines() ([]string, bool, error) {
 	for {
 		line, readErr := br.ReadString('\n')
 		if len(line) > 0 {
-			// If EOF reached mid-line without trailing '\n', do not advance past partial line.
 			if readErr == io.EOF && !strings.HasSuffix(line, "\n") {
 				break
 			}
@@ -197,7 +240,15 @@ func (t *LogTailer) ReadNewLines() ([]string, bool, error) {
 							continue
 						}
 					}
-					t.recordHash(h)
+					if _, exists := hashIdx[h]; !exists {
+						hashIdx[h] = struct{}{}
+						hashList = append(hashList, h)
+						if len(hashList) > maxRecentLineHashes {
+							evict := hashList[0]
+							hashList = hashList[1:]
+							delete(hashIdx, evict)
+						}
+					}
 					lines = append(lines, trimmed)
 				}
 			}
@@ -207,29 +258,17 @@ func (t *LogTailer) ReadNewLines() ([]string, bool, error) {
 			if readErr == io.EOF {
 				break
 			}
-			t.offset += bytesRead
-			return lines, rotated, readErr
+			next.offset += bytesRead
+			next.recentHashes = hashList
+			next.changed = next.changed || bytesRead > 0
+			return lines, next, rotated, readErr
 		}
 	}
 
-	t.offset += bytesRead
-	return lines, rotated, nil
-}
-
-func (t *LogTailer) recordHash(h string) {
-	if t.recentHashIndex == nil {
-		t.recentHashIndex = make(map[string]struct{})
-	}
-	if _, exists := t.recentHashIndex[h]; exists {
-		return
-	}
-	t.recentHashIndex[h] = struct{}{}
-	t.recentHashes = append(t.recentHashes, h)
-	if len(t.recentHashes) > maxRecentLineHashes {
-		evict := t.recentHashes[0]
-		t.recentHashes = t.recentHashes[1:]
-		delete(t.recentHashIndex, evict)
-	}
+	next.offset += bytesRead
+	next.recentHashes = hashList
+	next.changed = next.changed || bytesRead > 0
+	return lines, next, rotated, nil
 }
 
 func (t *LogTailer) rebuildHashIndex() {

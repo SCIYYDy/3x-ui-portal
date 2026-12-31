@@ -249,6 +249,8 @@ func (s *Server) setupRoutes() {
 			adm.Post("/traffic/sample", s.handleAdminTrafficSample)
 
 			adm.Get("/ip-guard/overview", s.handleAdminIPGuardOverview)
+			adm.Get("/ip-guard/bans", s.handleAdminIPGuardListBans)
+			adm.Get("/ip-guard/anomalies", s.handleAdminIPGuardListAnomalies)
 			adm.Post("/ip-guard/refresh", s.handleAdminIPGuardRefresh)
 			adm.Put("/ip-guard/config", s.handleAdminIPGuardUpdateConfig)
 			adm.Post("/ip-guard/bans", s.handleAdminIPGuardCreateBan)

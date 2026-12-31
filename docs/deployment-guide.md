@@ -1085,7 +1085,7 @@ sudo nginx -t && sudo systemctl enable --now nginx && sudo systemctl reload ngin
 | `PORTAL_TRAFFIC_SAMPLE_INTERVAL` | `300` | 三层网卡流量监控采样周期（秒，最低 `30`；亦可后台动态调整） |
 | `PORTAL_ACCESS_LOG_PATH` | *（空）* | 可选：Nginx / Caddy 访问日志只读路径（留空关闭，用于 L2 反代来源 IP 归因） |
 | `PORTAL_CONNTRACK_MODE` | `auto` | Linux 内核 `nf_conntrack` 连接记账模式：`auto`（自动检测并优雅降级）\| `off` |
-| `PORTAL_IP_GUARD_LOG_PATH` | *（空）* | 可选：宿主机防火墙拒绝日志只读路径（如 `/var/log/ufw.log`），详见 [本机 IP 防护说明](./local-ip-guard.md) |
+| `PORTAL_IP_GUARD_LOG_PATH` | *（空）* | 可选：宿主机防火墙拒绝日志专用目录内的只读日志路径（如 `/var/log/portal-ip-guard/ufw.log`），详见 [本机 IP 防护说明](./local-ip-guard.md) |
 | `PORTAL_IP_GUARD_TARGET_PORTS` | *（空）* | 可选：本机 IP 防护作用的直连业务 TCP 端口列表（如 `8443`）；留空或与受保护端口冲突时禁止写入 |
 | `PORTAL_IP_GUARD_SSH_PORTS` | `22` | 受保护且从异常日志排除的 SSH 端口列表（`22` 始终自动包含） |
 | `PORTAL_IP_GUARD_PROTECTED_PORTS` | *（空）* | 额外受保护端口列表（`443`、SSH、门户端口与 `3x-ui` 面板端口始终受保护） |

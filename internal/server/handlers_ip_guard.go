@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -22,6 +23,70 @@ func (s *Server) handleAdminIPGuardOverview(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, ov)
+}
+
+func (s *Server) handleAdminIPGuardListBans(w http.ResponseWriter, r *http.Request) {
+	if s.ipGuard == nil {
+		writeError(w, http.StatusServiceUnavailable, "本机 IP 防护模块未初始化")
+		return
+	}
+	q := r.URL.Query()
+	statusFilter := strings.TrimSpace(q.Get("status"))
+	if statusFilter == "" {
+		statusFilter = "all"
+	}
+	switch statusFilter {
+	case "all", "active", "history":
+	default:
+		writeError(w, http.StatusBadRequest, "无效的 status 参数，仅支持 all、active、history")
+		return
+	}
+	limit := parseIntQuery(q.Get("limit"), ipguard.DefaultHistoryPage, 1, ipguard.MaxPageLimit)
+	offset := parseIntQuery(q.Get("offset"), 0, 0, 1_000_000)
+	queryIP := strings.TrimSpace(q.Get("q"))
+
+	page, err := s.ipGuard.ListBans(r.Context(), statusFilter, limit, offset, queryIP)
+	if err != nil {
+		writeIPGuardError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleAdminIPGuardListAnomalies(w http.ResponseWriter, r *http.Request) {
+	if s.ipGuard == nil {
+		writeError(w, http.StatusServiceUnavailable, "本机 IP 防护模块未初始化")
+		return
+	}
+	q := r.URL.Query()
+	limit := parseIntQuery(q.Get("limit"), ipguard.DefaultAnomalyPage, 1, ipguard.MaxPageLimit)
+	offset := parseIntQuery(q.Get("offset"), 0, 0, 1_000_000)
+	queryIP := strings.TrimSpace(q.Get("q"))
+
+	page, err := s.ipGuard.ListAnomalies(r.Context(), limit, offset, queryIP)
+	if err != nil {
+		writeIPGuardError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func parseIntQuery(raw string, def, minVal, maxVal int) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	if n < minVal {
+		return minVal
+	}
+	if n > maxVal {
+		return maxVal
+	}
+	return n
 }
 
 func (s *Server) handleAdminIPGuardRefresh(w http.ResponseWriter, r *http.Request) {

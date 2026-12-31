@@ -153,15 +153,27 @@ func (s *Store) SaveIPGuardLogCursor(ctx context.Context, cur IPGuardLogCursor) 
 	return s.SetRawSetting(ctx, settingKeyIPGuardLogCursor, string(b))
 }
 
-// RecordIPGuardEvents atomically records a batch of rejected closed-port TCP events
-// into anomaly, per-port, and 5-minute deduplicated window tables.
+// RecordIPGuardEvents atomically records a batch of rejected closed-port TCP events.
 func (s *Store) RecordIPGuardEvents(
 	ctx context.Context,
 	events []IPGuardEventInput,
 	minDistinctPorts int,
 	now time.Time,
 ) ([]IPGuardTouchedWindow, error) {
-	if len(events) == 0 {
+	return s.RecordIPGuardEventsWithCursor(ctx, events, minDistinctPorts, nil, now)
+}
+
+// RecordIPGuardEventsWithCursor atomically persists both parsed anomaly events AND the
+// updated log tailer cursor in a single SQLite transaction, eliminating lost counts on
+// DB failure and duplicate counts across restarts.
+func (s *Store) RecordIPGuardEventsWithCursor(
+	ctx context.Context,
+	events []IPGuardEventInput,
+	minDistinctPorts int,
+	cursor *IPGuardLogCursor,
+	now time.Time,
+) ([]IPGuardTouchedWindow, error) {
+	if len(events) == 0 && cursor == nil {
 		return nil, nil
 	}
 	if minDistinctPorts <= 0 {
@@ -233,7 +245,6 @@ func (s *Store) RecordIPGuardEvents(
 		touchedIPs[ev.IP] = struct{}{}
 	}
 
-	// Recompute distinct port counts for touched IPs and mark suspicious when any touched window >= minDistinctPorts.
 	for ip := range touchedIPs {
 		var distinctCount int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM ip_guard_anomaly_ports WHERE ip = ?`, ip).Scan(&distinctCount); err != nil {
@@ -276,6 +287,19 @@ func (s *Store) RecordIPGuardEvents(
 		})
 	}
 
+	if cursor != nil {
+		b, err := json.Marshal(*cursor)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+		`, settingKeyIPGuardLogCursor, string(b), nowStr); err != nil {
+			return nil, err
+		}
+	}
+
 	sort.Slice(touched, func(i, j int) bool {
 		if touched[i].WindowStart != touched[j].WindowStart {
 			return touched[i].WindowStart < touched[j].WindowStart
@@ -289,31 +313,31 @@ func (s *Store) RecordIPGuardEvents(
 	return touched, nil
 }
 
-// CountIPGuardWindowPortsAfter counts distinct rejected ports for ip in windowStart
-// whose last_seen_at is strictly after cutoff (when cutoff != nil).
-func (s *Store) CountIPGuardWindowPortsAfter(
+// CountIPGuardWindowPortsQualified counts distinct rejected ports for ip in windowStart
+// that satisfy both anti-replay cutoffs:
+//   - strictly after evidenceCutoff (when non-nil, set on manual unban)
+//   - at or after enabledAt (when non-nil, set when auto-ban switch is turned on)
+func (s *Store) CountIPGuardWindowPortsQualified(
 	ctx context.Context,
 	ip string,
 	windowStart int64,
-	cutoff *time.Time,
+	evidenceCutoff *time.Time,
+	enabledAt *time.Time,
 ) (int, time.Time, error) {
+	query := `SELECT COUNT(*), MAX(last_seen_at) FROM ip_guard_window_ports WHERE ip = ? AND window_start = ?`
+	args := []any{ip, windowStart}
+	if evidenceCutoff != nil && !evidenceCutoff.IsZero() {
+		query += ` AND last_seen_at > ?`
+		args = append(args, formatTime(*evidenceCutoff))
+	}
+	if enabledAt != nil && !enabledAt.IsZero() {
+		query += ` AND last_seen_at >= ?`
+		args = append(args, formatTime(*enabledAt))
+	}
+
 	var count int
 	var maxSeen sql.NullString
-	var err error
-	if cutoff != nil && !cutoff.IsZero() {
-		err = s.db.QueryRowContext(ctx, `
-			SELECT COUNT(*), MAX(last_seen_at)
-			FROM ip_guard_window_ports
-			WHERE ip = ? AND window_start = ? AND last_seen_at > ?
-		`, ip, windowStart, formatTime(*cutoff)).Scan(&count, &maxSeen)
-	} else {
-		err = s.db.QueryRowContext(ctx, `
-			SELECT COUNT(*), MAX(last_seen_at)
-			FROM ip_guard_window_ports
-			WHERE ip = ? AND window_start = ?
-		`, ip, windowStart).Scan(&count, &maxSeen)
-	}
-	if err != nil {
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&count, &maxSeen); err != nil {
 		return 0, time.Time{}, err
 	}
 	return count, parseTime(maxSeen.String), nil
@@ -340,6 +364,52 @@ func (s *Store) CountIPGuardTodaySuspiciousIPs(ctx context.Context, dayStartUnix
 	return cnt, err
 }
 
+// CountIPGuardTotals returns exact SQLite counts (never truncated by page limits).
+func (s *Store) CountIPGuardTotals(ctx context.Context) (activeBans, historyBans, anomalies int, err error) {
+	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ip_guard_bans WHERE status = ?`, IPGuardBanStatusActive).Scan(&activeBans); err != nil {
+		return 0, 0, 0, err
+	}
+	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ip_guard_bans WHERE status != ?`, IPGuardBanStatusActive).Scan(&historyBans); err != nil {
+		return 0, 0, 0, err
+	}
+	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ip_guard_anomalies`).Scan(&anomalies); err != nil {
+		return 0, 0, 0, err
+	}
+	return activeBans, historyBans, anomalies, nil
+}
+
+// CountIPGuardBansByIPs returns exact historical ban counts from the full ip_guard_bans table for the given IPs.
+func (s *Store) CountIPGuardBansByIPs(ctx context.Context, ips []string) (map[string]int, error) {
+	out := make(map[string]int, len(ips))
+	if len(ips) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(ips))
+	args := make([]any, len(ips))
+	for i, ip := range ips {
+		placeholders[i] = "?"
+		args[i] = ip
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ip, COUNT(*) FROM ip_guard_bans
+		WHERE ip IN (`+strings.Join(placeholders, ",")+`)
+		GROUP BY ip
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ip string
+		var cnt int
+		if err := rows.Scan(&ip, &cnt); err != nil {
+			return nil, err
+		}
+		out[ip] = cnt
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetIPGuardIPMeta(ctx context.Context, ip string) (IPGuardIPMeta, error) {
 	var cutoff sql.NullString
 	var lastWin int64
@@ -360,22 +430,6 @@ func (s *Store) GetIPGuardIPMeta(ctx context.Context, ip string) (IPGuardIPMeta,
 		LastAutoBanWindowStart: lastWin,
 		UpdatedAt:              parseTime(updatedRaw),
 	}, nil
-}
-
-func (s *Store) SetIPGuardLastAutoBanWindow(ctx context.Context, ip string, windowStart int64, now time.Time) error {
-	nowStr := formatTime(now)
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO ip_guard_ip_meta (ip, evidence_cutoff_at, last_auto_ban_window_start, updated_at)
-		VALUES (?, NULL, ?, ?)
-		ON CONFLICT(ip) DO UPDATE SET
-			last_auto_ban_window_start = CASE
-				WHEN excluded.last_auto_ban_window_start > ip_guard_ip_meta.last_auto_ban_window_start
-				THEN excluded.last_auto_ban_window_start
-				ELSE ip_guard_ip_meta.last_auto_ban_window_start
-			END,
-			updated_at = excluded.updated_at
-	`, ip, windowStart, nowStr)
-	return err
 }
 
 // CreateIPGuardBan inserts a new active ban, optionally superseding any existing active ban for the same IP.
@@ -502,6 +556,7 @@ func (s *Store) GetIPGuardActiveBanByIP(ctx context.Context, ip string) (IPGuard
 	return row, true, nil
 }
 
+// ListIPGuardActiveBans returns ALL active bans without truncation so every active ban can be viewed and unbanned.
 func (s *Store) ListIPGuardActiveBans(ctx context.Context) ([]IPGuardBanRow, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+ipGuardBanColumns+`
@@ -525,18 +580,56 @@ func (s *Store) ListIPGuardActiveBans(ctx context.Context) ([]IPGuardBanRow, err
 	return out, rows.Err()
 }
 
-func (s *Store) ListIPGuardBans(ctx context.Context, limit int) ([]IPGuardBanRow, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
+// ListIPGuardBansPage queries bans by statusFilter ("all" | "active" | "history") with pagination and optional IP search.
+func (s *Store) ListIPGuardBansPage(ctx context.Context, statusFilter string, limit, offset int, queryIP string) ([]IPGuardBanRow, int, error) {
+	if limit <= 0 {
+		limit = 100
 	}
+	if limit > 500 {
+		limit = 500
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	whereParts := make([]string, 0, 2)
+	args := make([]any, 0, 4)
+
+	switch strings.ToLower(strings.TrimSpace(statusFilter)) {
+	case "active":
+		whereParts = append(whereParts, "status = ?")
+		args = append(args, IPGuardBanStatusActive)
+	case "history":
+		whereParts = append(whereParts, "status != ?")
+		args = append(args, IPGuardBanStatusActive)
+	}
+
+	q := strings.TrimSpace(queryIP)
+	if q != "" {
+		whereParts = append(whereParts, "ip LIKE ?")
+		args = append(args, "%"+q+"%")
+	}
+
+	whereSQL := ""
+	if len(whereParts) > 0 {
+		whereSQL = "WHERE " + strings.Join(whereParts, " AND ")
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ip_guard_bans `+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	queryArgs := append(append([]any(nil), args...), limit, offset)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+ipGuardBanColumns+`
 		FROM ip_guard_bans
+		`+whereSQL+`
 		ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC, created_at DESC, id DESC
-		LIMIT ?
-	`, limit)
+		LIMIT ? OFFSET ?
+	`, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -544,11 +637,11 @@ func (s *Store) ListIPGuardBans(ctx context.Context, limit int) ([]IPGuardBanRow
 	for rows.Next() {
 		item, err := scanIPGuardBan(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 // MarkIPGuardBanUnbanned transitions an active ban to unbanned and advances the IP's evidence_cutoff_at
@@ -586,7 +679,6 @@ func (s *Store) MarkIPGuardBanUnbanned(ctx context.Context, id int64, operator s
 		existing.UnbannedAt = &unbanUTC
 	}
 
-	// Advance evidence_cutoff_at for this IP so prior window counts never re-trigger auto-ban.
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO ip_guard_ip_meta (ip, evidence_cutoff_at, last_auto_ban_window_start, updated_at)
 		VALUES (?, ?, 0, ?)
@@ -611,6 +703,20 @@ func (s *Store) MarkIPGuardBanUnbanned(ctx context.Context, id int64, operator s
 func (s *Store) ExpireIPGuardBans(ctx context.Context, now time.Time) ([]IPGuardBanRow, error) {
 	nowUTC := now.UTC()
 	nowStr := formatTime(nowUTC)
+
+	// Fast read-only pre-check to avoid empty write transactions on periodic ticks.
+	var hasDue int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM ip_guard_bans
+			WHERE status = ? AND expires_at IS NOT NULL AND expires_at <= ?
+		)
+	`, IPGuardBanStatusActive, nowStr).Scan(&hasDue); err != nil {
+		return nil, err
+	}
+	if hasDue == 0 {
+		return nil, nil
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -680,18 +786,39 @@ func (s *Store) CountIPGuardTodayAutoBans(ctx context.Context, dayStart, dayEnd 
 	return cnt, err
 }
 
-func (s *Store) ListIPGuardAnomalies(ctx context.Context, limit int) ([]IPGuardAnomalyRow, error) {
-	if limit <= 0 || limit > 500 {
+func (s *Store) ListIPGuardAnomaliesPage(ctx context.Context, limit, offset int, queryIP string) ([]IPGuardAnomalyRow, int, error) {
+	if limit <= 0 {
 		limit = 200
 	}
+	if limit > 500 {
+		limit = 500
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	whereSQL := ""
+	var args []any
+	if q := strings.TrimSpace(queryIP); q != "" {
+		whereSQL = "WHERE ip LIKE ?"
+		args = append(args, "%"+q+"%")
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ip_guard_anomalies `+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	queryArgs := append(append([]any(nil), args...), limit, offset)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT ip, first_seen_at, last_seen_at, hit_count, distinct_port_count, suspicious, last_suspicious_at
 		FROM ip_guard_anomalies
+		`+whereSQL+`
 		ORDER BY suspicious DESC, last_seen_at DESC, ip ASC
-		LIMIT ?
-	`, limit)
+		LIMIT ? OFFSET ?
+	`, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -704,7 +831,7 @@ func (s *Store) ListIPGuardAnomalies(ctx context.Context, limit int) ([]IPGuardA
 		if err := rows.Scan(
 			&item.IP, &firstRaw, &lastRaw, &item.HitCount, &item.DistinctPortCount, &suspInt, &lastSuspRaw,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		item.FirstSeenAt = parseTime(firstRaw)
 		item.LastSeenAt = parseTime(lastRaw)
@@ -713,10 +840,9 @@ func (s *Store) ListIPGuardAnomalies(ctx context.Context, limit int) ([]IPGuardA
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	// Populate top rejected ports preview (up to 8 per IP) for compact table rendering.
 	for i := range out {
 		portRows, err := s.db.QueryContext(ctx, `
 			SELECT dst_port, hit_count, first_seen_at, last_seen_at
@@ -726,14 +852,14 @@ func (s *Store) ListIPGuardAnomalies(ctx context.Context, limit int) ([]IPGuardA
 			LIMIT 8
 		`, out[i].IP)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for portRows.Next() {
 			var p IPGuardAnomalyPort
 			var fRaw, lRaw string
 			if err := portRows.Scan(&p.DstPort, &p.HitCount, &fRaw, &lRaw); err != nil {
 				_ = portRows.Close()
-				return nil, err
+				return nil, 0, err
 			}
 			p.FirstSeenAt = parseTime(fRaw)
 			p.LastSeenAt = parseTime(lRaw)
@@ -742,7 +868,7 @@ func (s *Store) ListIPGuardAnomalies(ctx context.Context, limit int) ([]IPGuardA
 		_ = portRows.Close()
 	}
 
-	return out, nil
+	return out, total, nil
 }
 
 func (s *Store) GetIPGuardIPDetail(ctx context.Context, ip string) (IPGuardIPDetailData, error) {
@@ -823,13 +949,37 @@ func (s *Store) GetIPGuardIPDetail(ctx context.Context, ip string) (IPGuardIPDet
 	return detail, nil
 }
 
-// PruneIPGuardAnomalies deletes anomaly records, per-port records, and 5-minute window rows
-// older than cutoff (7-day retention). Ban history in ip_guard_bans is preserved.
-func (s *Store) PruneIPGuardAnomalies(ctx context.Context, cutoff time.Time) (int64, error) {
+// PruneIPGuardAnomalies deletes anomaly/window records older than cutoff (7-day retention)
+// and accurately recomputes hit_count, first_seen_at, last_seen_at, distinct_port_count,
+// per-port stats, suspicious, and last_suspicious_at strictly from remaining 7-day windows
+// ONLY for affected IPs. When nothing is expired, performs ZERO SQLite writes.
+func (s *Store) PruneIPGuardAnomalies(ctx context.Context, cutoff time.Time, minDistinctPorts int, now time.Time) (int64, error) {
+	if minDistinctPorts <= 0 {
+		minDistinctPorts = 10
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	cutoffUTC := cutoff.UTC()
 	cutoffStr := formatTime(cutoffUTC)
 	cutoffWindowStart := cutoffUTC.Truncate(5 * time.Minute).Unix()
 
+	// Fast read-only check: avoid write transactions entirely when nothing has expired.
+	var hasExpired int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT CASE WHEN
+			EXISTS(SELECT 1 FROM ip_guard_window_ports WHERE window_start < ?) OR
+			EXISTS(SELECT 1 FROM ip_guard_anomalies WHERE last_seen_at < ?) OR
+			EXISTS(SELECT 1 FROM ip_guard_anomaly_ports WHERE last_seen_at < ?)
+		THEN 1 ELSE 0 END
+	`, cutoffWindowStart, cutoffStr, cutoffStr).Scan(&hasExpired); err != nil {
+		return 0, err
+	}
+	if hasExpired == 0 {
+		return 0, nil
+	}
+
+	nowStr := formatTime(now.UTC())
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -838,35 +988,118 @@ func (s *Store) PruneIPGuardAnomalies(ctx context.Context, cutoff time.Time) (in
 		_ = tx.Rollback()
 	}()
 
-	res1, err := tx.ExecContext(ctx, `DELETE FROM ip_guard_anomalies WHERE last_seen_at < ?`, cutoffStr)
-	if err != nil {
+	// Collect ONLY IPs touched by expiration so unaffected IPs are never rewritten.
+	affectedSet := make(map[string]struct{})
+	collect := func(query string, arg any) error {
+		rows, qErr := tx.QueryContext(ctx, query, arg)
+		if qErr != nil {
+			return qErr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ip string
+			if sErr := rows.Scan(&ip); sErr != nil {
+				return sErr
+			}
+			affectedSet[ip] = struct{}{}
+		}
+		return rows.Err()
+	}
+	if err := collect(`SELECT DISTINCT ip FROM ip_guard_window_ports WHERE window_start < ?`, cutoffWindowStart); err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM ip_guard_anomaly_ports WHERE last_seen_at < ?`, cutoffStr); err != nil {
+	if err := collect(`SELECT DISTINCT ip FROM ip_guard_anomalies WHERE last_seen_at < ?`, cutoffStr); err != nil {
 		return 0, err
 	}
+	if err := collect(`SELECT DISTINCT ip FROM ip_guard_anomaly_ports WHERE last_seen_at < ?`, cutoffStr); err != nil {
+		return 0, err
+	}
+
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ip_guard_window_ports WHERE window_start < ?`, cutoffWindowStart); err != nil {
 		return 0, err
 	}
-	// Keep anomaly distinct_port_count & suspicious flag consistent after old ports/windows expire.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE ip_guard_anomalies
-		SET distinct_port_count = (
-			SELECT COUNT(*) FROM ip_guard_anomaly_ports p WHERE p.ip = ip_guard_anomalies.ip
-		),
-		suspicious = CASE WHEN EXISTS (
-			SELECT 1 FROM ip_guard_window_ports w
-			WHERE w.ip = ip_guard_anomalies.ip
-			GROUP BY w.window_start
-			HAVING COUNT(*) >= 10
-		) THEN 1 ELSE 0 END
-	`); err != nil {
-		return 0, err
+
+	var prunedIPs int64
+	for ip := range affectedSet {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM ip_guard_anomaly_ports WHERE ip = ?`, ip); err != nil {
+			return 0, err
+		}
+
+		var (
+			distinctPorts int
+			totalHits     int64
+			minFirstRaw   sql.NullString
+			maxLastRaw    sql.NullString
+		)
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(DISTINCT dst_port), COALESCE(SUM(hit_count), 0), MIN(first_seen_at), MAX(last_seen_at)
+			FROM ip_guard_window_ports
+			WHERE ip = ?
+		`, ip).Scan(&distinctPorts, &totalHits, &minFirstRaw, &maxLastRaw); err != nil {
+			return 0, err
+		}
+
+		if totalHits == 0 || !minFirstRaw.Valid || !maxLastRaw.Valid {
+			res, err := tx.ExecContext(ctx, `DELETE FROM ip_guard_anomalies WHERE ip = ?`, ip)
+			if err != nil {
+				return 0, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				prunedIPs += n
+			}
+			continue
+		}
+
+		// Rebuild per-port stats for this IP strictly from remaining 7-day window rows.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO ip_guard_anomaly_ports (ip, dst_port, hit_count, first_seen_at, last_seen_at)
+			SELECT ip, dst_port, SUM(hit_count), MIN(first_seen_at), MAX(last_seen_at)
+			FROM ip_guard_window_ports
+			WHERE ip = ?
+			GROUP BY ip, dst_port
+		`, ip); err != nil {
+			return 0, err
+		}
+
+		var lastSuspRaw sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT MAX(win_last_seen) FROM (
+				SELECT MAX(last_seen_at) AS win_last_seen
+				FROM ip_guard_window_ports
+				WHERE ip = ?
+				GROUP BY window_start
+				HAVING COUNT(*) >= ?
+			)
+		`, ip, minDistinctPorts).Scan(&lastSuspRaw); err != nil {
+			return 0, err
+		}
+
+		suspInt := 0
+		var lastSuspVal any
+		if lastSuspRaw.Valid && lastSuspRaw.String != "" {
+			suspInt = 1
+			lastSuspVal = lastSuspRaw.String
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO ip_guard_anomalies (
+				ip, first_seen_at, last_seen_at, hit_count, distinct_port_count, suspicious, last_suspicious_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(ip) DO UPDATE SET
+				first_seen_at = excluded.first_seen_at,
+				last_seen_at = excluded.last_seen_at,
+				hit_count = excluded.hit_count,
+				distinct_port_count = excluded.distinct_port_count,
+				suspicious = excluded.suspicious,
+				last_suspicious_at = excluded.last_suspicious_at,
+				updated_at = excluded.updated_at
+		`, ip, minFirstRaw.String, maxLastRaw.String, totalHits, distinctPorts, suspInt, lastSuspVal, nowStr); err != nil {
+			return 0, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	n, _ := res1.RowsAffected()
-	return n, nil
+	return prunedIPs, nil
 }

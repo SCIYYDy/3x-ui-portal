@@ -24,12 +24,20 @@ const (
 	AnomalyRetention      = 7 * 24 * time.Hour
 	AnomalyRetentionDays  = 7
 	MaxReasonRunes        = 500
-	DefaultMaxListEntries = 200
+	DefaultHistoryPage    = 100
+	DefaultAnomalyPage    = 200
+	MaxPageLimit          = 500
 
 	Duration1H        = "1h"
 	Duration24H       = "24h"
 	Duration7D        = "7d"
 	DurationPermanent = "permanent"
+
+	KernelVerifyVerified    = "verified"
+	KernelVerifyUnverified  = "unverified"
+	KernelVerifyMismatch    = "mismatch"
+	KernelVerifyResidual    = "residual"
+	KernelVerifyUnavailable = "unavailable"
 )
 
 var (
@@ -104,7 +112,6 @@ func isForbiddenIP(addr netip.Addr) bool {
 	}
 	if addr.Is4() {
 		b := addr.As4()
-		// 0.0.0.0/8 ("this network") and 255.255.255.255 limited broadcast
 		if b[0] == 0 || (b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255) {
 			return true
 		}
@@ -118,14 +125,22 @@ type DesiredBan struct {
 	ExpiresAt *time.Time // nil = permanent
 }
 
-// KernelState describes the live contents of table inet portal_ip_guard observed in the kernel.
+// KernelState describes the full verified structure of table inet portal_ip_guard in the kernel.
 type KernelState struct {
-	TablePresent bool
-	TargetPorts  []int
-	BlockedIPs   map[string]bool
+	TablePresent          bool
+	ChainValid            bool
+	V4SetPresent          bool
+	V6SetPresent          bool
+	LoopbackAcceptPresent bool
+	EstablishedAccept     bool
+	V4RulePorts           []int
+	V6RulePorts           []int
+	UnexpectedDropRules   int
+	TargetPorts           []int
+	BlockedIPs            map[string]bool
 }
 
-// SummaryDTO holds the top-level counters for the Admin Overview card.
+// SummaryDTO holds the exact top-level counters for the Admin Overview card.
 type SummaryDTO struct {
 	TodaySuspiciousCount int `json:"today_suspicious_count"`
 	ActiveBanCount       int `json:"active_ban_count"`
@@ -158,7 +173,7 @@ type LogSourceStatusDTO struct {
 	TotalIgnored int64      `json:"total_ignored"`
 }
 
-// EnforcerStatusDTO reports dedicated nftables enforcement readiness and kernel sync state.
+// EnforcerStatusDTO reports dedicated nftables enforcement readiness and kernel verification state.
 type EnforcerStatusDTO struct {
 	Available          bool       `json:"available"`
 	Backend            string     `json:"backend"`
@@ -173,15 +188,20 @@ type EnforcerStatusDTO struct {
 	KernelActiveCount  int        `json:"kernel_active_count"`
 	DBActiveCount      int        `json:"db_active_count"`
 	InSync             bool       `json:"in_sync"`
+	KernelVerifyState  string     `json:"kernel_verify_state"`
+	ResidualTable      bool       `json:"residual_table,omitempty"`
 	LastSyncAt         *time.Time `json:"last_sync_at,omitempty"`
 	LastSyncError      string     `json:"last_sync_error,omitempty"`
+	LastReadError      string     `json:"last_read_error,omitempty"`
 }
 
-// StatusDTO combines log source, enforcer, and active exclusion info.
+// StatusDTO combines log source, listening-port discovery, enforcer, and active exclusion info.
 type StatusDTO struct {
-	LogSource     LogSourceStatusDTO `json:"log_source"`
-	Enforcer      EnforcerStatusDTO  `json:"enforcer"`
-	ExcludedPorts []int              `json:"excluded_ports"`
+	LogSource               LogSourceStatusDTO `json:"log_source"`
+	Enforcer                EnforcerStatusDTO  `json:"enforcer"`
+	ListeningPortsAvailable bool               `json:"listening_ports_available"`
+	ListeningPortsError     string             `json:"listening_ports_error,omitempty"`
+	ExcludedPorts           []int              `json:"excluded_ports"`
 }
 
 // AnomalyDTO extends store.IPGuardAnomalyRow with live ban status for UI tables.
@@ -200,7 +220,7 @@ type AnomalyDTO struct {
 	BanCount          int                        `json:"ban_count"`
 }
 
-// BanDTO extends store.IPGuardBanRow with live remaining seconds and kernel verification flag.
+// BanDTO extends store.IPGuardBanRow with live remaining seconds and verified kernel enforcement flag.
 type BanDTO struct {
 	ID                  int64      `json:"id"`
 	IP                  string     `json:"ip"`
@@ -225,12 +245,31 @@ type BanDTO struct {
 }
 
 // OverviewResponse is returned by GET /api/admin/ip-guard/overview and POST /refresh.
+// Bans always includes ALL active bans (no truncation) plus the first page of historical bans.
 type OverviewResponse struct {
-	Summary    SummaryDTO   `json:"summary"`
-	Config     ConfigDTO    `json:"config"`
-	Status     StatusDTO    `json:"status"`
-	Anomalies  []AnomalyDTO `json:"anomalies"`
-	Bans       []BanDTO     `json:"bans"`
+	Summary          SummaryDTO   `json:"summary"`
+	Config           ConfigDTO    `json:"config"`
+	Status           StatusDTO    `json:"status"`
+	Anomalies        []AnomalyDTO `json:"anomalies"`
+	Bans             []BanDTO     `json:"bans"`
+	HasMoreHistory   bool         `json:"has_more_history"`
+	HasMoreAnomalies bool         `json:"has_more_anomalies"`
+	ServerTime       time.Time    `json:"server_time"`
+}
+
+// BanListPageResponse is returned by GET /api/admin/ip-guard/bans for accessing full ban history.
+type BanListPageResponse struct {
+	Items      []BanDTO  `json:"items"`
+	Total      int       `json:"total"`
+	HasMore    bool      `json:"has_more"`
+	ServerTime time.Time `json:"server_time"`
+}
+
+// AnomalyListPageResponse is returned by GET /api/admin/ip-guard/anomalies for paging anomalies.
+type AnomalyListPageResponse struct {
+	Items      []AnomalyDTO `json:"items"`
+	Total      int          `json:"total"`
+	HasMore    bool         `json:"has_more"`
 	ServerTime time.Time    `json:"server_time"`
 }
 

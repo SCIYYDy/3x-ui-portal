@@ -4,19 +4,22 @@ import {
   anomalyStatusLabel,
   banSourceLabel,
   banStatusLabel,
+  canSubmitManualBan,
   computeLiveRemainingSeconds,
   createEmptyManualBanForm,
   createPrefilledBanFormFromAnomaly,
   durationLabel,
+  enforcerBadgeInfo,
+  formatManualBanSaveFeedback,
   formatRemainingDuration,
   formatWindowRange,
   getGuardHeadlineState,
   isManualBanFormDirty,
   validateManualBanForm,
 } from '../src/utils/ipGuard.ts'
-import type { IPGuardAnomaly, IPGuardBan, IPGuardOverviewResponse } from '../src/types.ts'
+import type { IPGuardAnomaly, IPGuardBan, IPGuardBanMutationResponse, IPGuardOverviewResponse } from '../src/types.ts'
 
-test('prefilled ban form from anomaly is editable and tracks dirty state cleanly', () => {
+test('prefilled ban form from anomaly is editable, tracks dirty state, and prevents duplicate clean re-submit', () => {
   const anomaly: IPGuardAnomaly = {
     ip: '198.51.100.42',
     status: 'suspicious',
@@ -37,15 +40,19 @@ test('prefilled ban form from anomaly is editable and tracks dirty state cleanly
   assert.ok(current.reason.includes('14'))
   assert.equal(isManualBanFormDirty(current, initial), false)
 
-  // Editing reason, IP, or duration marks form dirty for close-confirm guard
+  // Before saving: submit allowed when not in-flight; in-flight blocks duplicate triggers
+  assert.equal(canSubmitManualBan(false, false, false), true)
+  assert.equal(canSubmitManualBan(true, false, false), false)
+
+  // After clean save without further edits: duplicate submit is blocked
+  assert.equal(canSubmitManualBan(false, true, false), false)
+  // Once user edits form after save: submit re-enables and dirty guard activates
   current.reason = '确认恶意端口扫描'
   assert.equal(isManualBanFormDirty(current, initial), true)
+  assert.equal(canSubmitManualBan(false, true, true), true)
 
-  const editedIP = { ...initial, ip: '198.51.100.99' }
-  assert.equal(isManualBanFormDirty(editedIP, initial), true)
-
-  const editedDur = { ...initial, duration: '7d' as const }
-  assert.equal(isManualBanFormDirty(editedDur, initial), true)
+  assert.equal(isManualBanFormDirty({ ...initial, ip: '198.51.100.99' }, initial), true)
+  assert.equal(isManualBanFormDirty({ ...initial, duration: '7d' }, initial), true)
 })
 
 test('manual ban form validation enforces single IP, supported duration, and non-empty reason', () => {
@@ -87,12 +94,10 @@ test('remaining duration, labels, and window range formatting', () => {
   }
   assert.equal(computeLiveRemainingSeconds(activeTempBan, Date.parse('2026-12-31T10:30:00Z')), 1800)
   assert.equal(computeLiveRemainingSeconds({ ...activeTempBan, expires_at: null }, Date.parse('2026-12-31T10:30:00Z')), null)
-
-  const rangeText = formatWindowRange('2026-12-31T10:00:00Z', '2026-12-31T10:05:00Z')
-  assert.ok(rangeText.includes('–'))
+  assert.ok(formatWindowRange('2026-12-31T10:00:00Z', '2026-12-31T10:05:00Z').includes('–'))
 })
 
-test('headline status honestly reflects conflict, unavailable, degraded, and active states', () => {
+test('headline status and post-save feedback honestly reflect read failures, rule mismatches, residual tables, and listening-port failures', () => {
   const baseOverview: IPGuardOverviewResponse = {
     summary: { today_suspicious_count: 0, active_ban_count: 0, today_auto_ban_count: 0, anomaly_count: 0, history_ban_count: 0 },
     config: {
@@ -105,7 +110,8 @@ test('headline status honestly reflects conflict, unavailable, degraded, and act
       anomaly_retention_days: 7,
     },
     status: {
-      log_source: { configured: true, available: true, path: '/var/log/ufw.log', total_parsed: 0, total_ignored: 0 },
+      log_source: { configured: true, available: true, path: '/var/log/portal-ip-guard/ufw.log', total_parsed: 0, total_ignored: 0 },
+      listening_ports_available: true,
       enforcer: {
         available: true,
         backend: 'nftables',
@@ -117,32 +123,86 @@ test('headline status honestly reflects conflict, unavailable, degraded, and act
         kernel_active_count: 0,
         db_active_count: 0,
         in_sync: true,
+        kernel_verify_state: 'verified',
       },
       excluded_ports: [22, 443, 8080, 8443],
     },
     anomalies: [],
     bans: [],
+    has_more_history: false,
+    has_more_anomalies: false,
     server_time: '2026-12-31T10:00:00Z',
   }
 
   assert.equal(getGuardHeadlineState(baseOverview).label, '就绪（自动封禁已关）')
-  assert.equal(getGuardHeadlineState(baseOverview).issues.length, 0)
+  assert.equal(enforcerBadgeInfo(baseOverview.status.enforcer).label, '已核验同步')
 
-  const conflictOverview: IPGuardOverviewResponse = {
+  // ReadState failure right after Sync MUST produce warning feedback, NOT misleading "已同步"
+  const unverifiedRes: IPGuardBanMutationResponse = {
+    ban: {
+      id: 9,
+      ip: '198.51.100.9',
+      source: 'manual',
+      status: 'active',
+      duration_key: '1h',
+      reason: 'test',
+      created_by: 'admin',
+      created_at: '2026-12-31T10:00:00Z',
+      expires_at: '2026-12-31T11:00:00Z',
+      kernel_enforced: false,
+    },
+    overview: {
+      ...baseOverview,
+      status: {
+        ...baseOverview.status,
+        enforcer: {
+          ...baseOverview.status.enforcer,
+          in_sync: false,
+          kernel_verify_state: 'unverified',
+          last_read_error: 'netlink EPERM',
+        },
+      },
+    },
+  }
+  const fbWarn = formatManualBanSaveFeedback(unverifiedRes)
+  assert.equal(fbWarn.kind, 'warning')
+  assert.ok(fbWarn.message.includes('待核验') && fbWarn.message.includes('netlink EPERM'))
+  assert.equal(getGuardHeadlineState(unverifiedRes.overview).label, '内核待核验')
+  assert.equal(enforcerBadgeInfo(unverifiedRes.overview.status.enforcer).label, '回读失败（待核验）')
+
+  // Verified save produces success feedback
+  const verifiedRes: IPGuardBanMutationResponse = {
+    ban: { ...unverifiedRes.ban, kernel_enforced: true },
+    overview: baseOverview,
+  }
+  const fbOk = formatManualBanSaveFeedback(verifiedRes)
+  assert.equal(fbOk.kind, 'success')
+  assert.ok(fbOk.message.includes('回读核验生效'))
+
+  // Residual table + port conflict + listening ports error
+  const residualOverview: IPGuardOverviewResponse = {
     ...baseOverview,
     status: {
       ...baseOverview.status,
+      listening_ports_available: false,
+      listening_ports_error: 'open /proc/net/tcp: permission denied',
       enforcer: {
         ...baseOverview.status.enforcer,
         available: false,
         config_conflict: true,
         conflict_ports: [443],
-        error: '目标业务端口与受保护入口冲突：443',
+        residual_table: true,
+        kernel_table_present: true,
+        kernel_active_count: 2,
+        in_sync: false,
+        kernel_verify_state: 'residual',
+        error: '目标业务端口与受保护入口冲突：443；检测到内核仍残留专表 inet portal_ip_guard',
       },
     },
   }
-  const conflictHead = getGuardHeadlineState(conflictOverview)
-  assert.equal(conflictHead.label, '端口冲突不可用')
-  assert.equal(conflictHead.badgeClass, 'badge-danger')
-  assert.ok(conflictHead.issues.some((m) => m.includes('443')))
+  const headRes = getGuardHeadlineState(residualOverview)
+  assert.equal(headRes.label, '端口冲突不可用')
+  assert.ok(headRes.issues.some((i) => i.includes('监听端口探测不可用')))
+  assert.ok(headRes.issues.some((i) => i.includes('残留专表')))
+  assert.equal(enforcerBadgeInfo(residualOverview.status.enforcer).label, '残留专表（需手动清理）')
 })

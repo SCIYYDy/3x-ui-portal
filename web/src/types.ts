@@ -503,6 +503,13 @@ export interface IPGuardLogSourceStatus {
   total_ignored: number
 }
 
+export type IPGuardKernelVerifyState =
+  | 'verified'
+  | 'unverified'
+  | 'mismatch'
+  | 'residual'
+  | 'unavailable'
+
 export interface IPGuardEnforcerStatus {
   available: boolean
   backend: string
@@ -517,13 +524,18 @@ export interface IPGuardEnforcerStatus {
   kernel_active_count: number
   db_active_count: number
   in_sync: boolean
+  kernel_verify_state: IPGuardKernelVerifyState
+  residual_table?: boolean
   last_sync_at?: string | null
   last_sync_error?: string
+  last_read_error?: string
 }
 
 export interface IPGuardStatus {
   log_source: IPGuardLogSourceStatus
   enforcer: IPGuardEnforcerStatus
+  listening_ports_available: boolean
+  listening_ports_error?: string
   excluded_ports: number[]
 }
 
@@ -571,6 +583,22 @@ export interface IPGuardOverviewResponse {
   status: IPGuardStatus
   anomalies: IPGuardAnomaly[]
   bans: IPGuardBan[]
+  has_more_history: boolean
+  has_more_anomalies: boolean
+  server_time: string
+}
+
+export interface IPGuardBanListPageResponse {
+  items: IPGuardBan[]
+  total: number
+  has_more: boolean
+  server_time: string
+}
+
+export interface IPGuardAnomalyListPageResponse {
+  items: IPGuardAnomaly[]
+  total: number
+  has_more: boolean
   server_time: string
 }
 

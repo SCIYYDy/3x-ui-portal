@@ -229,7 +229,12 @@ const MUTATION_INVALIDATION_RULES: Array<{ match: (path: string) => boolean; pre
   },
   {
     match: (p) => matchesPrefix(p, '/api/admin/ip-guard'),
-    prefixes: ['/api/admin/ip-guard/overview', '/api/admin/ip-guard/ips'],
+    prefixes: [
+      '/api/admin/ip-guard/overview',
+      '/api/admin/ip-guard/bans',
+      '/api/admin/ip-guard/anomalies',
+      '/api/admin/ip-guard/ips',
+    ],
   },
   {
     match: (p) =>
