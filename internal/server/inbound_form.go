@@ -156,6 +156,12 @@ func prepareInbound(req adminInboundRequest, existing *xui.Inbound) (xui.Inbound
 	if mut.Total < 0 {
 		return mut, errors.New("总流量不能为负")
 	}
+	// An advanced edit may omit the stored REALITY client version. Validate
+	// the merged wire document, since serializing that merge can also change
+	// the order of case-insensitive JSON fields.
+	if existing != nil && req.RawStreamSettings != "" {
+		mut.StreamSettings = xui.MergeInboundStreamSettingsPreservingReality(existing.StreamSettings, mut.StreamSettings)
+	}
 	if err := validateXHTTPDownload(mut.StreamSettings); err != nil {
 		return mut, err
 	}

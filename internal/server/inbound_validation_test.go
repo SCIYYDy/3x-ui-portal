@@ -15,7 +15,7 @@ func TestInboundValidationBeforeUpstreamWrite(t *testing.T) {
 	mock := newInboundTestMockXUI()
 	mock.inbounds[0].Port = 0 // An imported ordinary listener with an old zero port.
 	mock.inbounds[0].StreamSettings = `{"method":"ws","wsSettings":{"path":"/before"},"sockopt":{"tcpKeepAliveIdle":41},"extension":{"keep":true}}`
-	mock.inbounds[1].StreamSettings = `{"network":"xhttp","xhttpSettings":{"mode":"stream-one","extra":{"downloadSettings":{}}}}`
+	mock.inbounds[1].StreamSettings = `{"network":"xhttp","security":"reality","realitySettings":{"minClientVer":"0.0.0"},"xhttpSettings":{"mode":"stream-one","extra":{"downloadSettings":{}}}}`
 	var writes atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -67,6 +67,11 @@ func TestInboundValidationBeforeUpstreamWrite(t *testing.T) {
 	// Metadata-only editing revalidates an imported XHTTP configuration.
 	meta := map[string]any{"protocol": "vless", "native": true, "port": 18443, "remark": "renamed"}
 	check("PUT", api+"/2", meta, 400, "downloadSettings")
+	// The stored REALITY version is carried forward on edit. Validate the
+	// document after that merge even if advanced fields use different casing.
+	advanced := map[string]any{"protocol": "vless", "port": 18443, "network": "xhttp", "security": "reality",
+		"raw_stream_settings": `{"network":"xhttp","security":"reality","realitySettings":{},"xhttpSettings":{"mode":"stream-one","Mode":"auto","downloadSettings":{}}}`}
+	check("PUT", api+"/2", advanced, 400, "downloadSettings")
 	flat := map[string]any{"protocol": "trojan", "network": "grpc", "listen": "127.0.0.1", "port": 0}
 	check("PUT", api+"/1", flat, 400, "监听端口")
 	flat["protocol"] = "vless"
