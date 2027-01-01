@@ -4,6 +4,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
+COPY internal/server/inbound_combinations.json /src/internal/server/inbound_combinations.json
 RUN npm run build
 
 # Stage 2: Build single static Go binary with embedded frontend
