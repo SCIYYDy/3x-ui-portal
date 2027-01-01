@@ -33,7 +33,13 @@
           /></label>
           <label class="form-group"
             ><span class="form-label">监听端口</span
-            ><input v-model.number="draft.port" required type="number" min="0" max="65535" class="input mono"
+            ><input
+              v-model.number="draft.port"
+              required
+              type="number"
+              :min="portMinimum"
+              max="65535"
+              class="input mono"
           /></label>
           <label v-if="draft.network" class="form-group"
             ><span class="form-label">传输方式</span>
@@ -74,6 +80,7 @@
           <InboundFields
             :object="streamObj"
             :fields="streamControls"
+            :errors="{ 'xhttpSettings.mode': downloadError }"
             @change="updateStream"
             @pending="fieldPending"
           />
@@ -92,7 +99,17 @@
           </div>
           <label v-for="section in rawSections" :key="section.key" class="form-group">
             <span class="form-label">{{ section.label }}</span>
-            <textarea v-model="draft[section.key]" class="input mono" rows="5" spellcheck="false" />
+            <textarea
+              v-model="draft[section.key]"
+              :class="{ 'is-invalid': section.key === 'stream' && downloadError }"
+              :aria-invalid="section.key === 'stream' && downloadError ? true : undefined"
+              class="input mono"
+              rows="5"
+              spellcheck="false"
+            />
+            <span v-if="section.key === 'stream' && downloadError" class="form-error">{{
+              downloadError
+            }}</span>
           </label>
         </details>
         <div v-if="error" class="banner banner-danger" role="alert">{{ error }}</div>
@@ -119,6 +136,8 @@ import {
   setXhttpMode,
   hasSniffing,
   makeDraft,
+  minimumInboundPort,
+  xhttpDownloadError,
   networks,
   objectFrom,
   pretty,
@@ -184,6 +203,10 @@ function parsed(raw: string) {
 }
 const settingsObj = computed(() => parsed(draft.settings))
 const streamObj = computed(() => parsed(draft.stream))
+const portMinimum = computed(() =>
+  minimumInboundPort(draft.listen, props.source ? baseline.value : undefined),
+)
+const downloadError = computed(() => xhttpDownloadError(streamObj.value))
 const protocolList = computed(() => [...new Set([...protocols, draft.protocol])])
 const networkList = computed(() => [...new Set([...networks(draft.protocol), draft.network])])
 const securityList = computed(() => [

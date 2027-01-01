@@ -5,6 +5,9 @@
       <select
         v-if="field.kind === 'select'"
         class="select"
+        v-field-error="errors?.[field.path]"
+        :class="{ 'is-invalid': errors?.[field.path] }"
+        :aria-invalid="errors?.[field.path] ? true : undefined"
         :value="get(field)"
         @change="onInput(field, $event)"
       >
@@ -44,14 +47,19 @@
         :placeholder="field.hint"
         @input="onInput(field, $event)"
       />
+      <span v-if="errors?.[field.path]" class="form-error" role="alert">{{ errors[field.path] }}</span>
     </label>
   </div>
 </template>
 
 <script setup lang="ts">
+import type { FunctionDirective } from 'vue'
 import { fieldValue, type InboundField } from '../../utils/inboundFields'
 import type { JsonObject } from '../../utils/inboundForm'
-const props = defineProps<{ fields: InboundField[]; object: JsonObject }>()
+const props = defineProps<{ fields: InboundField[]; object: JsonObject; errors?: Record<string, string> }>()
+const vFieldError: FunctionDirective<HTMLSelectElement, string | undefined> = (element, binding) => {
+  element.setCustomValidity(binding.value || '')
+}
 const emit = defineEmits<{ change: [path: string, value: any]; pending: [path: string, dirty: boolean] }>()
 const get = (field: InboundField) => fieldValue(props.object, field.path)
 const jsonText = (v: unknown) => (v == null ? '' : JSON.stringify(v, null, 2))

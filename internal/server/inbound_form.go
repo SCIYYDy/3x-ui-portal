@@ -145,11 +145,20 @@ func prepareInbound(req adminInboundRequest, existing *xui.Inbound) (xui.Inbound
 			}
 		}
 	}
-	if mut.Port < 0 || mut.Port > 65535 || mut.Total < 0 {
-		return mut, errors.New("端口应为 0 至 65535，总流量不能为负")
+	minPort := 1
+	if strings.HasPrefix(mut.Listen, "/") || strings.HasPrefix(mut.Listen, "@") ||
+		(existing != nil && existing.Port == 0 && strings.TrimSpace(existing.Listen) == mut.Listen && existing.Protocol == mut.Protocol) {
+		minPort = 0
+	}
+	if mut.Port < minPort || mut.Port > 65535 {
+		return mut, fmt.Errorf("监听端口必须为 %d 至 65535 的整数", minPort)
+	}
+	if mut.Total < 0 {
+		return mut, errors.New("总流量不能为负")
 	}
 	if existing != nil && req.Native && req.RawSettings == "" && req.RawStreamSettings == "" && req.RawSniffing == "" {
-		return mut, nil
+		stream, _ := readObject(mut.StreamSettings)
+		return mut, validateXHTTPDownload(stream)
 	}
 	settings, err := readObject(mut.Settings)
 	if err != nil {
@@ -243,7 +252,39 @@ func mergeLegacyObject(oldRaw, newRaw string, override, stream bool) string {
 	return string(b)
 }
 
+func validateXHTTPDownload(stream inboundObject) error {
+	network := textField(stream, "method")
+	if network == "" {
+		network = textField(stream, "network")
+	}
+	if network != "xhttp" && network != "splithttp" {
+		return nil
+	}
+	cfg := objField(stream, "xhttpSettings")
+	if cfg == nil {
+		cfg = objField(stream, "splithttpSettings")
+	}
+	if textField(cfg, "mode") != "stream-one" {
+		return nil
+	}
+	if extra, present := cfg["extra"]; present {
+		if extra == nil {
+			return nil
+		}
+		if wrapped, ok := extra.(map[string]any); ok {
+			cfg = wrapped
+		}
+	}
+	if cfg["downloadSettings"] != nil {
+		return errors.New("xhttpSettings.downloadSettings 与 stream-one 不兼容")
+	}
+	return nil
+}
+
 func checkInboundStream(protocol string, settings, stream inboundObject, native bool) error {
+	if err := validateXHTTPDownload(stream); err != nil {
+		return err
+	}
 	options, ok := inboundCombinations[protocol]
 	if !ok {
 		return fmt.Errorf("未知的入站协议 %q", protocol)

@@ -176,12 +176,44 @@ export type InboundDraft = ReturnType<typeof makeDraft>
 export function switchNetwork(draft: InboundDraft, network: string) {
   const choices = securities(draft.protocol, network, objectFrom(draft.settings).network)
   const security = choices.includes(draft.security) ? draft.security : choices[0] || 'none'
-  const old = objectFrom(draft.stream)
-  const stream = streamSettings(draft.protocol, network, security)
-  if (old.security === security && security !== 'none' && old[security + 'Settings']) {
-    const cfg = old[security + 'Settings']
-    if (security === 'tls') cfg.alpn = stream.tlsSettings.alpn
-    stream[security + 'Settings'] = cfg
+  if (network === draft.network) return
+  const stream = objectFrom(draft.stream)
+  const defaults = streamSettings(draft.protocol, network, security)
+  // Switch only the transport slice. Sockopt, unrelated masks and unknown
+  // top-level extensions belong to the stream, not to the previous transport.
+  const previous = stream.method ?? stream.network ?? draft.network
+  for (const n of [...networks(draft.protocol), previous, 'raw', 'splithttp']) delete stream[n + 'Settings']
+  delete stream.method
+  stream.network = network
+  stream[network + 'Settings'] = defaults[network + 'Settings']
+  if (network !== 'xdrive') {
+    delete stream.address
+    delete stream.port
+  }
+  const udp = stream.finalmask?.udp
+  if (network === 'kcp') {
+    stream.finalmask ??= {}
+    if (!Array.isArray(udp) || !udp.some((m) => m?.type === 'mkcp-legacy'))
+      stream.finalmask.udp = [...(Array.isArray(udp) ? udp : []), ...defaults.finalmask.udp]
+  } else if (Array.isArray(udp) && udp.some((m) => m?.type === 'mkcp-legacy')) {
+    const remaining = udp.filter((m) => m?.type !== 'mkcp-legacy')
+    if (remaining.length) stream.finalmask.udp = remaining
+    else delete stream.finalmask.udp
+    if (!Object.keys(stream.finalmask).length) delete stream.finalmask
+  }
+  stream.security = security
+  for (const kind of ['tls', 'reality']) {
+    if (kind !== security) delete stream[kind + 'Settings']
+  }
+  if (security !== 'none') stream[security + 'Settings'] ??= defaults[security + 'Settings']
+  if (security === 'tls') {
+    if (network === 'ws' || network === 'httpupgrade') stream.tlsSettings.alpn = ['http/1.1']
+    if (
+      network === 'grpc' &&
+      Array.isArray(stream.tlsSettings.alpn) &&
+      !stream.tlsSettings.alpn.includes('h2')
+    )
+      stream.tlsSettings.alpn = ['h2', ...stream.tlsSettings.alpn]
   }
   Object.assign(draft, { network, security, stream: pretty(stream) })
   clearInactiveFallbacks(draft)
@@ -221,6 +253,24 @@ export function switchSecurity(draft: InboundDraft, security: string) {
   clearInactiveFallbacks(draft)
 }
 
+export function minimumInboundPort(listen: string, baseline?: Pick<InboundDraft, 'port' | 'listen'>) {
+  const address = listen.trim()
+  // Editing an unrelated field must not rewrite an imported zero-port row.
+  if (baseline?.port === 0 && baseline.listen.trim() === address) return 0
+  return address.startsWith('/') || address.startsWith('@') ? 0 : 1
+}
+
+export function xhttpDownloadError(stream: JsonObject | null): string {
+  if (!stream || canonicalNetwork(stream.method ?? stream.network) !== 'xhttp') return ''
+  const xhttp = stream.xhttpSettings ?? stream.splithttpSettings
+  if (xhttp?.mode !== 'stream-one') return ''
+  // Xray's wrapped form takes host, path and mode from the outer object.
+  const cfg = typeof xhttp.extra === 'object' && !Array.isArray(xhttp.extra) ? xhttp.extra : xhttp
+  return cfg?.downloadSettings != null
+    ? 'xhttpSettings.downloadSettings 与 stream-one 不兼容。请选择其他 XHTTP 模式，或移除独立下载配置。'
+    : ''
+}
+
 export function buildPayload(draft: InboundDraft, baseline?: InboundDraft) {
   const settings = objectFrom(draft.settings)
   const stream = objectFrom(draft.stream)
@@ -232,6 +282,11 @@ export function buildPayload(draft: InboundDraft, baseline?: InboundDraft) {
     )
       throw Error('streamSettings 中的传输与安全模式必须与表单选择一致')
   }
+  const min = minimumInboundPort(draft.listen, baseline)
+  if (!Number.isInteger(draft.port) || draft.port < min || draft.port > 65535)
+    throw Error('监听端口必须为 ' + min + ' 至 65535 的整数')
+  const issue = xhttpDownloadError(stream)
+  if (issue) throw Error(issue)
   const sniffing = objectFrom(draft.sniffing)
   return {
     native: true,

@@ -399,10 +399,6 @@ func cleanStringList(items []string) []string {
 }
 
 func buildInboundMutation(req adminInboundRequest, defaultEnable bool, defaultRealityMinClientVer bool) (xui.InboundMutation, error) {
-	if req.Port < 1 || req.Port > 65535 {
-		return xui.InboundMutation{}, errors.New("端口必须在 1-65535 之间")
-	}
-
 	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
 	switch proto {
 	case "vless", "vmess", "trojan", "shadowsocks":
