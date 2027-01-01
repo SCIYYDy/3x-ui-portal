@@ -72,11 +72,18 @@ func defaultInboundDisplayName(in xui.Inbound) string {
 	return fmt.Sprintf("Inbound #%d", in.ID)
 }
 
+func hasSubscriptionFormat(protocol string) bool {
+	switch strings.ToLower(protocol) {
+	case "vless", "vmess", "trojan", "shadowsocks", "ss":
+		return true
+	default:
+		return false
+	}
+}
+
 // Distribution describes the combinations the portal can actually export in both formats.
 func distribution(p xui.ParsedNode) (string, string) {
-	switch p.Protocol {
-	case "vless", "vmess", "trojan", "shadowsocks", "ss":
-	default:
+	if !hasSubscriptionFormat(p.Protocol) {
 		return "unsupported", "订阅生成器不支持该入站协议"
 	}
 	if p.SubscriptionIssue != "" {
@@ -1086,7 +1093,7 @@ func ResolvePlanBindingsForInbounds(ctx context.Context, st *store.Store, plan m
 	out := make([]model.PlanInboundBinding, 0, len(plan.InboundBindings))
 	for _, b := range plan.InboundBindings {
 		in, ok := inMap[b.InboundID]
-		if !ok || !in.Enable {
+		if !ok || !in.Enable || !hasSubscriptionFormat(in.Protocol) {
 			continue
 		}
 		out = append(out, b)

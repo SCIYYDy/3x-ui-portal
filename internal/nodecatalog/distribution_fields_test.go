@@ -1,6 +1,7 @@
 package nodecatalog_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -54,5 +55,15 @@ func TestDistributionRequiredFields(t *testing.T) {
 				t.Fatalf("validated=%v ready=%v nodes=%d reason=%s", err == nil, v.Ready, v.NodeCount, v.Reason)
 			}
 		})
+	}
+}
+
+func TestLegacyBindingProjectionExcludesManagementOnlyProtocols(t *testing.T) {
+	bindings := []model.PlanInboundBinding{{InboundID: 1, PublicHost: "original.example.org"}, {InboundID: 2}, {InboundID: 3}}
+	plan := model.Plan{InboundBindings: bindings}
+	inbounds := []xui.Inbound{{ID: 1, Enable: true, Protocol: "vless"}, {ID: 2, Enable: true, Protocol: "http"}, {ID: 3, Enable: true, Protocol: "wireguard"}}
+	effective := nodecatalog.ResolvePlanBindingsForInbounds(context.Background(), nil, plan, inbounds, true)
+	if len(effective) != 1 || effective[0] != bindings[0] || len(plan.InboundBindings) != 3 {
+		t.Fatalf("effective=%+v saved=%+v", effective, plan.InboundBindings)
 	}
 }

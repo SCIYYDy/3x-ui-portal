@@ -91,7 +91,8 @@
               </td>
               <td>
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-                  <span class="badge badge-success mono">{{ planDisplayNodeCount(p) }} 个节点</span>
+                  <span v-if="isPlanLegacyUnmigrated(p)" class="badge badge-muted mono">{{ p.inbound_bindings?.length }} 条历史绑定</span>
+                  <span v-else class="badge badge-success mono">{{ planDisplayNodeCount(p) }} 个节点</span>
                   <span v-if="p.node_ids && p.node_ids.length > 0" class="form-hint" style="margin: 0;">
                     {{ p.node_ids.length }} 条入站
                   </span>
@@ -201,7 +202,7 @@
             data-testid="btn-plan-sync-recheck"
             @click="requestPlanPreviewNow"
           >
-            核对后重新计算预览
+            {{ converting ? '重新预览转换' : '核对后重新计算预览' }}
           </button>
         </div>
       </div>
@@ -921,9 +922,6 @@ const filteredPlans = computed(() => {
 })
 
 function planDisplayNodeCount(p: Plan): number {
-  if (Array.isArray(p.inbound_bindings) && p.inbound_bindings.length > 0) {
-    return p.inbound_bindings.length
-  }
   if (Array.isArray(p.node_ids) && p.node_ids.length > 0) {
     return computePlanNodePreview(p.node_ids, catalog.value.nodes, catalog.value.pool).totalNodes
   }
@@ -1351,7 +1349,7 @@ function onFormSubmit() {
 }
 
 function onRetryPlanSync() {
-  if (!syncFailure.value?.canDirectRetry) return
+  if (converting.value || !syncFailure.value?.canDirectRetry) return
   void onSave()
 }
 
@@ -1426,6 +1424,7 @@ async function onSave() {
     if (editingId.value) {
       const targetId = editingId.value
       const confirmed = confirmedPlanUpdate(payload, converting.value, previewState.data)
+      if (converting.value) invalidatePlanPreview()
       const res = await apiPut<{ plan?: Plan; sync?: PlanSyncSummary }>(`/api/admin/plans/${targetId}`, confirmed)
       if (unmounted) return
       syncFailure.value = null
@@ -1475,7 +1474,7 @@ async function onSave() {
       }
     }
   } catch (err: any) {
-    const failureState = extractPlanSyncFailureState(err)
+    const failureState = extractPlanSyncFailureState(err, converting.value)
     syncFailure.value = failureState
     const msg = failureState?.message || err?.message || '保存套餐失败'
     actionError.value = msg
@@ -1484,6 +1483,10 @@ async function onSave() {
       actionError.value = '转换预览已失效。草稿已保留，请核对最新节点与成员影响，再次确认转换。'
       await loadCatalog(true)
       await requestPlanPreviewNow()
+      return
+    }
+    if (converting.value && !failureState) {
+      actionError.value = `${msg} 草稿已保留，请核对套餐当前状态，重新预览后再次确认转换。`
       return
     }
     if (failureState?.isCheckpointAnomaly) {

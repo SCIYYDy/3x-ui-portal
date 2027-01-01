@@ -680,15 +680,36 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		}
 		req.conversion = &conversionCatalogSnapshot{}
 	}
+	// A conversion ticket is single-use even if validation, the panel or the
+	// database fails later. Never instruct clients to replay that PUT.
+	fail := func(status int, message string, summary *PlanSyncSummary) {
+		response := map[string]any{}
+		if req.conversion != nil {
+			response["requires_conversion_preview"] = true
+			if message != staleConversion {
+				message += " 请重新预览并再次确认转换。"
+			}
+			if summary != nil {
+				summary.Retryable = false
+			}
+		}
+		response["error"] = message
+		if summary != nil {
+			response["sync"] = summary
+		}
+		writeJSON(w, status, response)
+	}
 	preCat, _ := s.store.GetNodeCatalog(ctx)
 	prePool, _ := s.store.GetCFPool(ctx)
 
 	targetPlan, err := s.resolvePlanFromRequest(ctx, req, &existing)
 	if err != nil {
-		if req.conversion != nil && !errors.Is(err, errXUIUpstream) {
-			writeError(w, http.StatusConflict, staleConversion)
-		} else {
+		if req.conversion == nil {
 			s.writePlanBuildError(w, err)
+		} else if errors.Is(err, errXUIUpstream) {
+			fail(http.StatusBadGateway, strings.TrimPrefix(err.Error(), errXUIUpstream.Error()+": "), nil)
+		} else {
+			fail(http.StatusConflict, staleConversion, nil)
 		}
 		return
 	}
@@ -697,31 +718,31 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 	targetPlan.ResetCycle = syncer.NormalizeResetCycle(targetPlan.ResetCycle)
 
 	if nameConflict, err := s.store.PlanNameExistsExcludingID(ctx, targetPlan.Name, id); err != nil {
-		writeError(w, http.StatusInternalServerError, "校验套餐名称失败")
+		fail(http.StatusInternalServerError, "校验套餐名称失败", nil)
 		return
 	} else if nameConflict {
 		if req.conversion != nil {
-			writeError(w, http.StatusConflict, staleConversion)
+			fail(http.StatusConflict, staleConversion, nil)
 			return
 		}
-		writeError(w, http.StatusConflict, "同名套餐已存在")
+		fail(http.StatusConflict, "同名套餐已存在", nil)
 		return
 	}
 
 	pending, err := s.store.GetPlanSyncState(ctx, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
+		fail(http.StatusInternalServerError, "读取套餐同步状态失败", nil)
 		return
 	}
 
 	users, err := s.store.ListUsersByPlanID(ctx, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "查询绑定成员失败")
+		fail(http.StatusInternalServerError, "查询绑定成员失败", nil)
 		return
 	}
 	overrides, err := s.store.ListUserQuotaOverridesByPlanID(ctx, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "查询成员自定义配额失败")
+		fail(http.StatusInternalServerError, "查询成员自定义配额失败", nil)
 		return
 	}
 
@@ -734,15 +755,15 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 	if req.conversion != nil {
 		digest, err := req.conversion.digest(existing, targetPlan, users, overrides, pending)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "读取转换快照失败")
+			fail(http.StatusInternalServerError, "读取转换快照失败", nil)
 			return
 		}
 		if !s.nowFunc().Before(review.expires) || review.digest != digest {
-			writeError(w, http.StatusConflict, staleConversion)
+			fail(http.StatusConflict, staleConversion, nil)
 			return
 		}
 		if err := s.store.BackupPlanConversion(ctx, existing); err != nil {
-			writeError(w, http.StatusInternalServerError, "备份历史套餐失败")
+			fail(http.StatusInternalServerError, "备份历史套餐失败", nil)
 			return
 		}
 	}
@@ -751,30 +772,27 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 	if len(users) == 0 {
 		updatedPlan, err := s.commitPlanSyncFinalGuarded(ctx, targetPlan, preCat.Version, prePool.Version, nil)
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "套餐不存在")
+			fail(http.StatusNotFound, "套餐不存在", nil)
 			return
 		}
 		if errors.Is(err, store.ErrConflict) {
-			writeError(w, http.StatusConflict, "同名套餐已存在")
+			fail(http.StatusConflict, "同名套餐已存在", nil)
 			return
 		}
 		if errors.Is(err, model.ErrInvalidTrafficRate) {
-			writeError(w, http.StatusBadRequest, err.Error())
+			fail(http.StatusBadRequest, err.Error(), nil)
 			return
 		}
 		if err != nil {
 			s.logger.Error("commit plan update without users failed", "plan_id", id, "error", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{
-				"error": "发布套餐或清理同步检查点失败，套餐未更新: " + err.Error(),
-				"sync": PlanSyncSummary{
-					Status:            "failed",
-					Retryable:         false,
-					CheckpointError:   err.Error(),
-					AffectedUsers:     0,
-					SyncedUsers:       0,
-					AddedInboundIDs:   topDiff.AddedInboundIDs,
-					RemovedInboundIDs: topDiff.RemovedInboundIDs,
-				},
+			fail(http.StatusInternalServerError, "发布套餐或清理同步检查点失败，套餐未更新: "+err.Error(), &PlanSyncSummary{
+				Status:            "failed",
+				Retryable:         false,
+				CheckpointError:   err.Error(),
+				AffectedUsers:     0,
+				SyncedUsers:       0,
+				AddedInboundIDs:   topDiff.AddedInboundIDs,
+				RemovedInboundIDs: topDiff.RemovedInboundIDs,
 			})
 			return
 		}
@@ -884,23 +902,20 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				httpStatus = http.StatusGatewayTimeout
 			}
-			writeJSON(w, httpStatus, map[string]any{
-				"error": "无法连接 3x-ui 获取入站状态，套餐与绑定成员均未修改: " + err.Error(),
-				"sync": PlanSyncSummary{
-					Status:            "failed",
-					Retryable:         true,
-					AffectedUsers:     len(users),
-					SyncedUsers:       0,
-					FailedUsers:       0,
-					PendingUsers:      len(users),
-					AddedInboundIDs:   topDiff.AddedInboundIDs,
-					RemovedInboundIDs: topDiff.RemovedInboundIDs,
-				},
+			fail(httpStatus, "无法连接 3x-ui 获取入站状态，套餐与绑定成员均未修改: "+err.Error(), &PlanSyncSummary{
+				Status:            "failed",
+				Retryable:         true,
+				AffectedUsers:     len(users),
+				SyncedUsers:       0,
+				FailedUsers:       0,
+				PendingUsers:      len(users),
+				AddedInboundIDs:   topDiff.AddedInboundIDs,
+				RemovedInboundIDs: topDiff.RemovedInboundIDs,
 			})
 			return
 		}
 		if !snap.XUIConfigured && needXUIClientSync {
-			writeError(w, http.StatusBadRequest, "3x-ui 未配置，无法为绑定成员同步入站客户端变更")
+			fail(http.StatusBadRequest, "3x-ui 未配置，无法为绑定成员同步入站客户端变更", nil)
 			return
 		}
 		if snap.XUIConfigured && len(allAddedInboundSet) > 0 {
@@ -912,7 +927,7 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 			}
 			if len(missingIDs) > 0 {
 				sort.Ints(missingIDs)
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("目标 3x-ui 入站 %s 不存在，套餐与绑定成员均未修改", formatInboundIDList(missingIDs)))
+				fail(http.StatusBadRequest, fmt.Sprintf("目标 3x-ui 入站 %s 不存在，套餐与绑定成员均未修改", formatInboundIDList(missingIDs)), nil)
 				return
 			}
 		}
@@ -1006,16 +1021,13 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 			resolvedU, resolvedPlan, _, pdErr := s.syncer.ReconcilePendingDeleteForUser(ctx, u, basePlan, pending, snap.InboundMap)
 			if pdErr != nil {
 				s.logger.Error("reconcile pending delete before plan sync failed", "plan_id", id, "user", u.Username, "error", pdErr)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{
-					"error": "恢复上次中途删除入站检查点失败，请排查数据库后重试: " + pdErr.Error(),
-					"sync": PlanSyncSummary{
-						Status:            "failed",
-						Retryable:         false,
-						CheckpointError:   pdErr.Error(),
-						AffectedUsers:     len(users),
-						AddedInboundIDs:   topDiff.AddedInboundIDs,
-						RemovedInboundIDs: topDiff.RemovedInboundIDs,
-					},
+				fail(http.StatusInternalServerError, "恢复上次中途删除入站检查点失败，请排查数据库后重试: "+pdErr.Error(), &PlanSyncSummary{
+					Status:            "failed",
+					Retryable:         false,
+					CheckpointError:   pdErr.Error(),
+					AffectedUsers:     len(users),
+					AddedInboundIDs:   topDiff.AddedInboundIDs,
+					RemovedInboundIDs: topDiff.RemovedInboundIDs,
 				})
 				return
 			}
@@ -1312,6 +1324,8 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 				"同步绑定成员失败且本地数据库或检查点写入异常（已同步 %d/%d，失败 %d，未处理 %d）：%s。无法保证直接重试安全，请先排查数据库错误并核对 3x-ui 与成员状态后再决定是否重试。",
 				syncedCount, len(users), failedCount, pendingCount, cpDetail,
 			)
+		} else if req.conversion != nil {
+			errMsg = fmt.Sprintf("套餐转换尚未发布（已同步 %d/%d，失败 %d，未处理 %d）：%s。已完成成员的进度已保存。", syncedCount, len(users), failedCount, pendingCount, lastErr)
 		} else if canceledOccurred {
 			errMsg = fmt.Sprintf(
 				"同步绑定成员中途请求取消或超时（已可靠保存 %d/%d，中止 %d，未处理 %d）：%s。已完成成员的有效套餐与结算基线已持久化，可重试原保存请求继续同步剩余成员。",
@@ -1339,10 +1353,7 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		if checkpointErr != nil {
 			summary.CheckpointError = checkpointErr.Error()
 		}
-		writeJSON(w, httpStatus, map[string]any{
-			"error": errMsg,
-			"sync":  summary,
-		})
+		fail(httpStatus, errMsg, &summary)
 		return
 	}
 
@@ -1370,20 +1381,17 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		if syncedCount > 0 {
 			statusLabel = "partial_failure"
 		}
-		writeJSON(w, statusCode, map[string]any{
-			"error": errText,
-			"sync": PlanSyncSummary{
-				Status:            statusLabel,
-				Retryable:         false,
-				CheckpointError:   err.Error(),
-				AffectedUsers:     len(users),
-				SyncedUsers:       syncedCount,
-				FailedUsers:       0,
-				PendingUsers:      0,
-				OverQuotaUsers:    overQuotaCount,
-				AddedInboundIDs:   topDiff.AddedInboundIDs,
-				RemovedInboundIDs: topDiff.RemovedInboundIDs,
-			},
+		fail(statusCode, errText, &PlanSyncSummary{
+			Status:            statusLabel,
+			Retryable:         false,
+			CheckpointError:   err.Error(),
+			AffectedUsers:     len(users),
+			SyncedUsers:       syncedCount,
+			FailedUsers:       0,
+			PendingUsers:      0,
+			OverQuotaUsers:    overQuotaCount,
+			AddedInboundIDs:   topDiff.AddedInboundIDs,
+			RemovedInboundIDs: topDiff.RemovedInboundIDs,
 		})
 		return
 	}

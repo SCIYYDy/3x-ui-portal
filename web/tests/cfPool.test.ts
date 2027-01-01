@@ -3,7 +3,7 @@ import test from 'node:test'
 import { invalidateForMutation } from '../src/api/cache.ts'
 import { buildSourceChange, checkPoolPreview, protectLastAddress, readPoolSnapshot, rebaseField, type PoolPreview } from '../src/utils/cfPool.ts'
 import { applyNodeModeTransition, buildNodeConfigDraft, distributionFor, switchNodeDraftMode, validateAndBuildNodeCatalogPayload } from '../src/utils/nodeCatalog.ts'
-import { confirmedPlanUpdate, validatePlanPreviewResponse, type PlanSubmitPayload } from '../src/utils/planEditor.ts'
+import { confirmedPlanUpdate, extractPlanSyncFailureState, validatePlanPreviewResponse, type PlanSubmitPayload } from '../src/utils/planEditor.ts'
 import type { NodeCatalogItem, XUIInboundSummary } from '../src/types.ts'
 
 const entry = { address: 'one.example.org', manual: true, source: false, enabled: true, deleted: false }
@@ -134,4 +134,17 @@ test('PUT sends the exact conversion ticket only for an explicit conversion and 
   assert.deepEqual(confirmedPlanUpdate(draft, true, preview), { ...draft, conversion_preview_id: 'snapshot-a' })
   assert.equal(confirmedPlanUpdate(draft, false, preview), draft)
   assert.equal('conversion_preview_id' in draft, false)
+})
+
+test('conversion failures cannot replay a consumed ticket, including failures from older servers', () => {
+  for (const status of [502, 504]) {
+    const err = { status, data: { sync: { status: 'partial_failure', synced_users: 1, retryable: true } } }
+    assert.equal(extractPlanSyncFailureState(err)?.canDirectRetry, true)
+    const conversion = extractPlanSyncFailureState(err, true)
+    assert.equal(conversion?.canDirectRetry, false)
+    assert.equal(conversion?.syncedUsers, 1)
+    assert.equal(conversion?.isCheckpointAnomaly, false)
+    assert.equal(extractPlanSyncFailureState({ ...err, data: { ...err.data, requires_conversion_preview: true } })?.canDirectRetry, false)
+    assert.equal(extractPlanSyncFailureState({ ...err, status: 500 }, true)?.isCheckpointAnomaly, true)
+  }
 })

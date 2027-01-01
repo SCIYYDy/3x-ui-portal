@@ -1,12 +1,15 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -18,7 +21,7 @@ import (
 )
 
 func TestLegacyConversionReviewedSnapshot(t *testing.T) {
-	for _, scenario := range []string{"same_count_pool", "default_domain", "selected_node", "original_plan", "changed_members", "converted_elsewhere", "scheduled_same_count", "upstream_params", "missing_token", "expired", "different_request"} {
+	for _, scenario := range []string{"same_count_pool", "default_domain", "selected_node", "original_plan", "changed_members", "converted_elsewhere", "scheduled_same_count", "upstream_params", "missing_token", "expired", "different_request", "panel_unavailable"} {
 		t.Run(scenario, func(t *testing.T) {
 			e := newPortalV1TestEnv(t)
 			e.seedDefaultCatalog()
@@ -67,6 +70,8 @@ func TestLegacyConversionReviewedSnapshot(t *testing.T) {
 			}
 			v := preview()
 			switch scenario {
+			case "panel_unavailable":
+				e.xuiTS.Close()
 			case "same_count_pool":
 				request("PUT", "/api/admin/cf-pool", map[string]any{"addresses": []string{"198.51.100.20", "198.51.100.21", "198.51.100.22"}}, 200, nil)
 			case "scheduled_same_count":
@@ -126,10 +131,21 @@ func TestLegacyConversionReviewedSnapshot(t *testing.T) {
 			after, _ := e.store.GetPlan(ctx, p.ID)
 			afterUser, _ := e.store.GetUserByID(ctx, member.ID)
 			t.Logf("HTTP %d preview_nodes=%d saved_nodes=%d saved_equals_preview=%v plan_changed=%v member_changed=%v panel_writes_changed=%v backups_delta=%d", resp.StatusCode, len(v.After), len(after.InboundBindings), reflect.DeepEqual(v.After, after.InboundBindings), !reflect.DeepEqual(before, after), !reflect.DeepEqual(beforeUser, afterUser), oldWrites != mutations(), backups()-oldBackups)
-			if resp.StatusCode != http.StatusConflict || !strings.Contains(string(b), "重新预览") || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(beforeUser, afterUser) || oldBackups != backups() || oldWrites != mutations() {
+			expected := http.StatusConflict
+			if scenario == "panel_unavailable" {
+				expected = http.StatusBadGateway
+				var problem struct {
+					NewPreview bool `json:"requires_conversion_preview"`
+				}
+				if json.Unmarshal(b, &problem) != nil || !problem.NewPreview {
+					t.Fatalf("missing recovery advice: %s", b)
+				}
+				request("PUT", path, body, http.StatusConflict, nil)
+			}
+			if resp.StatusCode != expected || !strings.Contains(string(b), "重新预览") || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(beforeUser, afterUser) || oldBackups != backups() || oldWrites != mutations() {
 				t.Fatal("stale confirmation accepted or caused side effects")
 			}
-			if scenario == "converted_elsewhere" {
+			if scenario == "converted_elsewhere" || scenario == "panel_unavailable" {
 				return
 			}
 			fresh := preview()
@@ -198,6 +214,14 @@ func TestReviewReverseReferenceAndOfflineSource(t *testing.T) {
 }
 
 func TestLegacyConversionCheckpointAndPoolReview(t *testing.T) {
+	for _, scenario := range []string{"panel_error", "request_canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			testLegacyConversionRecovery(t, scenario == "request_canceled")
+		})
+	}
+}
+
+func testLegacyConversionRecovery(t *testing.T, cancelRequest bool) {
 	e := newPortalV1TestEnv(t)
 	e.seedDefaultCatalog()
 	ctx := context.Background()
@@ -208,7 +232,7 @@ func TestLegacyConversionCheckpointAndPoolReview(t *testing.T) {
 	_, first := e.registerMember(plan.ID, "conversion_first")
 	_, second := e.registerMember(plan.ID, "conversion_second")
 	path := "/api/admin/plans/" + itoa(int(plan.ID))
-	body := map[string]any{"name": plan.Name, "node_ids": []int{1, 2}}
+	body := map[string]any{"name": plan.Name, "node_ids": []int{1, 2}, "traffic_rate": 2}
 	preview := func() {
 		t.Helper()
 		resp, raw := e.req(e.adminCli, "POST", path+"/preview", body)
@@ -220,12 +244,56 @@ func TestLegacyConversionCheckpointAndPoolReview(t *testing.T) {
 		}
 		body["conversion_preview_id"] = v.ID
 	}
+	const mb = 1 << 20
+	for _, u := range []model.User{first, second} {
+		e.xuiMock.setTraffic(1, u.XUIEmail+"-in1", 0, 2*mb)
+	}
 	preview()
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	e.xuiMock.mu.Lock()
-	e.xuiMock.failAddHook = func(id int, email string) bool { return id == 2 && email == second.XUIEmail+"-in2" }
+	target := func(id int, email string) bool { return id == 2 && email == second.XUIEmail+"-in2" }
+	expectedStatus := http.StatusBadGateway
+	if cancelRequest {
+		expectedStatus = http.StatusGatewayTimeout
+		e.xuiMock.beforeAddHook = func(upstreamCtx context.Context, id int, email string) {
+			if target(id, email) {
+				cancel()
+				<-upstreamCtx.Done()
+			}
+		}
+	} else {
+		e.xuiMock.failAddHook = target
+	}
 	e.xuiMock.mu.Unlock()
-	r, b := e.req(e.adminCli, "PUT", path, body)
-	if r.StatusCode != 502 || !strings.Contains(string(b), "partial_failure") {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(requestCtx, "PUT", path, bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	origin, err := url.Parse(e.portalTS.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range e.adminCli.Jar.Cookies(origin) {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	e.srv.ServeHTTP(rec, req)
+	r, b := rec.Result(), rec.Body.Bytes()
+	defer r.Body.Close()
+	var failure struct {
+		Error           string
+		RequiresPreview bool `json:"requires_conversion_preview"`
+		Sync            struct {
+			Status      string
+			Retryable   bool
+			SyncedUsers int `json:"synced_users"`
+		}
+	}
+	if r.StatusCode != expectedStatus || json.Unmarshal(b, &failure) != nil || failure.Sync.Status != "partial_failure" ||
+		failure.Sync.Retryable || !failure.RequiresPreview || failure.Sync.SyncedUsers != 1 || !strings.Contains(failure.Error, "重新预览") {
 		t.Fatalf("partial conversion %d %s", r.StatusCode, b)
 	}
 	checkpoint, err := e.store.GetPlanSyncState(ctx, plan.ID)
@@ -239,9 +307,32 @@ func TestLegacyConversionCheckpointAndPoolReview(t *testing.T) {
 	}
 	e.xuiMock.mu.Lock()
 	e.xuiMock.failAddHook = nil
+	e.xuiMock.beforeAddHook = nil
 	e.xuiMock.mu.Unlock()
+	r, _ = e.req(e.adminCli, "PUT", path, body)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("consumed ticket before restart: HTTP %d", r.StatusCode)
+	}
 	e.closeServer()
 	e.openServer(false)
+	checkMember := func(u model.User, count int, billed int64) {
+		t.Helper()
+		clash, uris := fetchSubNodes(t, e.portalTS.URL, u.SubToken)
+		current, err := e.store.GetUserByID(ctx, u.ID)
+		if err != nil || len(clash) != count || len(uris) != count || current.TrafficUsedBytes != billed {
+			t.Fatalf("member %d: clash=%d uri=%d billed=%d err=%v", u.ID, len(clash), len(uris), current.TrafficUsedBytes, err)
+		}
+	}
+	checkMember(first, 6, 2*mb)
+	checkMember(second, 1, 0)
+	e.xuiMock.setTraffic(1, first.XUIEmail+"-in1", 0, 3*mb)
+	e.xuiMock.setTraffic(2, first.XUIEmail+"-in2", 0, mb)
+	e.xuiMock.setTraffic(1, second.XUIEmail+"-in1", 0, 4*mb)
+	if _, err := e.syncer.SyncOnce(ctx, e.nowFunc().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	checkMember(first, 6, 6*mb)
+	checkMember(second, 1, 4*mb)
 	r, b = e.req(e.adminCli, "PUT", path, body)
 	if r.StatusCode != 409 {
 		t.Fatalf("old confirmation after restart %d %s", r.StatusCode, b)
@@ -283,5 +374,7 @@ func TestLegacyConversionCheckpointAndPoolReview(t *testing.T) {
 	if r.StatusCode != 409 {
 		t.Fatalf("pool apply after conversion %d %s", r.StatusCode, b)
 	}
-	t.Log("partial_failure 502; checkpoint and original backup survived restart; consumed ticket 409; new review 200; one successful add per member; pool preview before completed conversion returned 409")
+	checkMember(first, 6, 6*mb)
+	checkMember(second, 6, 4*mb)
+	t.Logf("partial_failure %d, consumed confirmation 409, fresh confirmation 200; backup preserved, one successful add per member, billed 6/4 MiB; subscriptions 6/1 -> 6/6", expectedStatus)
 }

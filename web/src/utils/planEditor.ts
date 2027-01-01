@@ -583,9 +583,9 @@ export interface PlanSyncFailureView {
   failures: PlanSyncUserFailure[]
 }
 
-export function extractPlanSyncFailureState(err: unknown): PlanSyncFailureView | null {
+export function extractPlanSyncFailureState(err: unknown, converting = false): PlanSyncFailureView | null {
   if (!err || typeof err !== 'object') return null
-  const errObj = err as { status?: unknown; message?: unknown; data?: { error?: unknown; sync?: unknown } }
+  const errObj = err as { status?: unknown; message?: unknown; data?: { error?: unknown; sync?: unknown; requires_conversion_preview?: boolean } }
   const rawSync = errObj.data?.sync
   if (!rawSync || typeof rawSync !== 'object' || Array.isArray(rawSync)) {
     return null
@@ -593,8 +593,9 @@ export function extractPlanSyncFailureState(err: unknown): PlanSyncFailureView |
   const sync = rawSync as Partial<PlanSyncSummary>
   const statusCode = typeof errObj.status === 'number' ? errObj.status : 0
   const checkpointError = typeof sync.checkpoint_error === 'string' ? sync.checkpoint_error.trim() : ''
-  const canDirectRetry = sync.retryable === true && !checkpointError
-  const isCheckpointAnomaly = !canDirectRetry && (Boolean(checkpointError) || statusCode === 500 || sync.retryable === false)
+  const needsReview = converting || errObj.data?.requires_conversion_preview === true
+  const canDirectRetry = sync.retryable === true && !checkpointError && !needsReview
+  const isCheckpointAnomaly = !canDirectRetry && (Boolean(checkpointError) || statusCode === 500 || (sync.retryable === false && !needsReview))
   const rawMessage =
     (typeof errObj.data?.error === 'string' && errObj.data.error.trim()) ||
     (typeof errObj.message === 'string' && errObj.message.trim()) ||
