@@ -1,6 +1,7 @@
 package model
 
 import (
+	"sort"
 	"strings"
 	"time"
 )
@@ -55,14 +56,15 @@ func (o NodeCatalogOverrides) IsEmpty() bool {
 
 // NodeCatalogEntry is the persisted reusable public configuration for one 3x-ui inbound.
 type NodeCatalogEntry struct {
-	InboundID      int                  `json:"inbound_id"`
-	Name           string               `json:"name"`
-	Mode           string               `json:"mode"` // "direct" | "cf_domain" | "cf_pool"
-	Host           string               `json:"host"` // business domain for CF modes; public host/IP for direct
-	Port           int                  `json:"port"` // 0 = mode default (443 for CF, inbound port for direct)
-	Overrides      NodeCatalogOverrides `json:"overrides,omitempty"`
-	AddressRemarks map[string]string    `json:"address_remarks,omitempty"` // optional lossless remark map preserved from legacy migration
-	UpdatedAt      time.Time            `json:"updated_at,omitempty"`
+	InheritCFDomain *bool                `json:"inherit_cf_domain,omitempty"`
+	InboundID       int                  `json:"inbound_id"`
+	Name            string               `json:"name"`
+	Mode            string               `json:"mode"` // "direct" | "cf_domain" | "cf_pool"
+	Host            string               `json:"host"` // business domain for CF modes; public host/IP for direct
+	Port            int                  `json:"port"` // 0 = mode default (443 for CF, inbound port for direct)
+	Overrides       NodeCatalogOverrides `json:"overrides,omitempty"`
+	AddressRemarks  map[string]string    `json:"address_remarks,omitempty"` // optional lossless remark map preserved from legacy migration
+	UpdatedAt       time.Time            `json:"updated_at,omitempty"`
 }
 
 // NodeCatalog is the persisted map of reusable node configs keyed by 3x-ui inbound ID.
@@ -73,16 +75,20 @@ type NodeCatalog struct {
 
 // CFPool is the persisted configuration and runtime status of the single shared Cloudflare address pool.
 type CFPool struct {
-	Version         int64      `json:"version,omitempty"`
-	SourceVersion   int64      `json:"source_version,omitempty"`
-	ManualAddresses []string   `json:"manual_addresses"`
-	RemoteAddresses []string   `json:"remote_addresses"`
-	SourceURL       string     `json:"source_url"`
-	AutoRefresh     bool       `json:"auto_refresh"`
-	IntervalHours   int        `json:"interval_hours"`
-	LastSuccessAt   *time.Time `json:"last_success_at,omitempty"`
-	LastError       string     `json:"last_error,omitempty"`
-	UpdatedAt       time.Time  `json:"updated_at,omitempty"`
+	Revision        int64  `json:"revision"`
+	DefaultCFDomain string `json:"default_cf_domain"`
+	// AddressState records user intent independently of the current feed membership.
+	AddressState    map[string]string `json:"address_state,omitempty"`
+	Version         int64             `json:"version,omitempty"`
+	SourceVersion   int64             `json:"source_version,omitempty"`
+	ManualAddresses []string          `json:"manual_addresses"`
+	RemoteAddresses []string          `json:"remote_addresses"`
+	SourceURL       string            `json:"source_url"`
+	AutoRefresh     bool              `json:"auto_refresh"`
+	IntervalHours   int               `json:"interval_hours"`
+	LastSuccessAt   *time.Time        `json:"last_success_at,omitempty"`
+	LastError       string            `json:"last_error,omitempty"`
+	UpdatedAt       time.Time         `json:"updated_at,omitempty"`
 }
 
 // PlanProjectionState records the latest catalog/pool versions projected into plans.inbound_bindings_json
@@ -94,26 +100,62 @@ type PlanProjectionState struct {
 	UpdatedAt             time.Time `json:"updated_at,omitempty"`
 }
 
-// EffectiveAddresses returns the deduplicated merged list of active CF pool addresses
-// (manual addresses first, followed by remote addresses, preserving order).
-func (p CFPool) EffectiveAddresses() []string {
-	out := make([]string, 0, len(p.ManualAddresses)+len(p.RemoteAddresses))
-	seen := make(map[string]struct{}, len(p.ManualAddresses)+len(p.RemoteAddresses))
-	add := func(list []string) {
-		for _, a := range list {
-			trimmed := strings.TrimSpace(a)
-			if trimmed == "" {
-				continue
-			}
-			key := strings.ToLower(trimmed)
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, trimmed)
+const (
+	CFAddressDisabled = "disabled"
+	CFAddressDeleted  = "deleted"
+)
+
+type CFPoolEntry struct {
+	Address string `json:"address"`
+	Manual  bool   `json:"manual"`
+	Source  bool   `json:"source"`
+	Enabled bool   `json:"enabled"`
+	Deleted bool   `json:"deleted"`
+}
+
+// Entries preserves manual then feed order, followed by retained deletion markers.
+func (p CFPool) Entries() []CFPoolEntry {
+	entries := []CFPoolEntry{}
+	index := map[string]int{}
+	add := func(address string, manual, source bool) {
+		address = strings.ToLower(strings.TrimSpace(address))
+		if address == "" {
+			return
+		}
+		if i, exists := index[address]; exists {
+			entries[i].Manual = entries[i].Manual || manual
+			entries[i].Source = entries[i].Source || source
+			return
+		}
+		state := p.AddressState[address]
+		index[address] = len(entries)
+		entries = append(entries, CFPoolEntry{Address: address, Manual: manual, Source: source, Enabled: state == "", Deleted: state == CFAddressDeleted})
+	}
+	for _, address := range p.ManualAddresses {
+		add(address, true, false)
+	}
+	for _, address := range p.RemoteAddresses {
+		add(address, false, true)
+	}
+	var deleted []string
+	for address, state := range p.AddressState {
+		if _, exists := index[address]; !exists && state == CFAddressDeleted {
+			deleted = append(deleted, address)
 		}
 	}
-	add(p.ManualAddresses)
-	add(p.RemoteAddresses)
+	sort.Strings(deleted)
+	for _, address := range deleted {
+		add(address, false, false)
+	}
+	return entries
+}
+
+func (p CFPool) EffectiveAddresses() []string {
+	out := []string{}
+	for _, entry := range p.Entries() {
+		if entry.Enabled {
+			out = append(out, entry.Address)
+		}
+	}
 	return out
 }

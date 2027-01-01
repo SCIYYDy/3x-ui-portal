@@ -173,6 +173,8 @@ func (s *Store) UpdatePlan(ctx context.Context, p model.Plan) (model.Plan, error
 }
 
 func (s *Store) DeletePlan(ctx context.Context, id int64) error {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
 	res, err := s.db.ExecContext(ctx, `DELETE FROM plans WHERE id = ?`, id)
 	if err != nil {
 		return err

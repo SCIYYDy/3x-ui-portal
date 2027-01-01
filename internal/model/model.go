@@ -321,6 +321,7 @@ type SiteSettings struct {
 // PlanInboundBinding maps a 3x-ui inbound into a plan with optional public endpoint overrides
 // (e.g. Cloudflare preferred host or Nginx reverse proxy on port 443).
 type PlanInboundBinding struct {
+	GRPCAuthority   string `json:"grpc_authority,omitempty"`
 	InboundID       int    `json:"inbound_id"`
 	Remark          string `json:"remark"`
 	PublicHost      string `json:"public_host"`

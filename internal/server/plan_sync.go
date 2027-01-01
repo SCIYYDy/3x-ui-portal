@@ -19,11 +19,16 @@ import (
 
 // PlanEditPreview is the read-only response for POST /api/admin/plans/{id}/preview.
 type PlanEditPreview struct {
-	AffectedUsers     int      `json:"affected_users"`
-	OverQuotaUsers    int      `json:"over_quota_users"`
-	AddedInboundIDs   []int    `json:"added_inbound_ids"`
-	RemovedInboundIDs []int    `json:"removed_inbound_ids"`
-	Warnings          []string `json:"warnings"`
+	ConversionPreviewID string                     `json:"conversion_preview_id,omitempty"`
+	BeforeNodes         int                        `json:"before_nodes"`
+	AfterNodes          int                        `json:"after_nodes"`
+	BeforeBindings      []model.PlanInboundBinding `json:"before_bindings"`
+	AfterBindings       []model.PlanInboundBinding `json:"after_bindings"`
+	AffectedUsers       int                        `json:"affected_users"`
+	OverQuotaUsers      int                        `json:"over_quota_users"`
+	AddedInboundIDs     []int                      `json:"added_inbound_ids"`
+	RemovedInboundIDs   []int                      `json:"removed_inbound_ids"`
+	Warnings            []string                   `json:"warnings"`
 }
 
 // PlanSyncUserFailure describes a per-user failure during multi-user plan synchronization.
@@ -348,6 +353,9 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if isLegacyConversion(existing, req) {
+		req.conversion = &conversionCatalogSnapshot{}
+	}
 	targetPlan, err := s.resolvePlanFromRequest(ctx, req, &existing)
 	if err != nil {
 		s.writePlanBuildError(w, err)
@@ -388,6 +396,8 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 	topDiff := syncer.DiffPlanInbounds(basePlan.InboundBindings, targetPlan.InboundBindings)
 
 	preview := PlanEditPreview{
+		BeforeBindings: basePlan.InboundBindings, AfterBindings: targetPlan.InboundBindings,
+		BeforeNodes: len(basePlan.InboundBindings), AfterNodes: len(targetPlan.InboundBindings),
 		AffectedUsers:     len(users),
 		OverQuotaUsers:    0,
 		AddedInboundIDs:   topDiff.AddedInboundIDs,
@@ -534,6 +544,14 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 		preview.Warnings = []string{}
 	}
 
+	if req.conversion != nil {
+		digest, err := req.conversion.digest(existing, targetPlan, users, overrides, pending)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "读取转换快照失败")
+			return
+		}
+		preview.ConversionPreviewID = s.conversionReviews.add(s.nowFunc(), digest)
+	}
 	writeJSON(w, http.StatusOK, preview)
 }
 
@@ -633,8 +651,16 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 	s.syncer.Lock()
 	defer s.syncer.Unlock()
 
+	if req.ConversionPreviewID != "" {
+		release := s.store.HoldCatalogForConversion()
+		defer release()
+	}
 	ctx := r.Context()
 	existing, err := s.store.GetPlan(ctx, id)
+	if errors.Is(err, store.ErrNotFound) && req.ConversionPreviewID != "" {
+		writeError(w, http.StatusConflict, staleConversion)
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "套餐不存在")
 		return
@@ -644,12 +670,26 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	var review conversionReview
+	if isLegacyConversion(existing, req) || req.ConversionPreviewID != "" {
+		var ok bool
+		review, ok = s.conversionReviews.take(req.ConversionPreviewID, s.nowFunc())
+		if !ok || !isLegacyConversion(existing, req) {
+			writeError(w, http.StatusConflict, staleConversion)
+			return
+		}
+		req.conversion = &conversionCatalogSnapshot{}
+	}
 	preCat, _ := s.store.GetNodeCatalog(ctx)
 	prePool, _ := s.store.GetCFPool(ctx)
 
 	targetPlan, err := s.resolvePlanFromRequest(ctx, req, &existing)
 	if err != nil {
-		s.writePlanBuildError(w, err)
+		if req.conversion != nil && !errors.Is(err, errXUIUpstream) {
+			writeError(w, http.StatusConflict, staleConversion)
+		} else {
+			s.writePlanBuildError(w, err)
+		}
 		return
 	}
 	targetPlan.ID = id
@@ -660,6 +700,10 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "校验套餐名称失败")
 		return
 	} else if nameConflict {
+		if req.conversion != nil {
+			writeError(w, http.StatusConflict, staleConversion)
+			return
+		}
 		writeError(w, http.StatusConflict, "同名套餐已存在")
 		return
 	}
@@ -686,6 +730,22 @@ func (s *Server) handleAdminUpdatePlanWithSync(w http.ResponseWriter, r *http.Re
 		basePlan = pending.BasePlan
 	}
 	topDiff := syncer.DiffPlanInbounds(basePlan.InboundBindings, targetPlan.InboundBindings)
+
+	if req.conversion != nil {
+		digest, err := req.conversion.digest(existing, targetPlan, users, overrides, pending)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "读取转换快照失败")
+			return
+		}
+		if !s.nowFunc().Before(review.expires) || review.digest != digest {
+			writeError(w, http.StatusConflict, staleConversion)
+			return
+		}
+		if err := s.store.BackupPlanConversion(ctx, existing); err != nil {
+			writeError(w, http.StatusInternalServerError, "备份历史套餐失败")
+			return
+		}
+	}
 
 	// Fast path: no bound users -> atomically update the plan (including node_ids_json) and clear any stale sync checkpoint.
 	if len(users) == 0 {

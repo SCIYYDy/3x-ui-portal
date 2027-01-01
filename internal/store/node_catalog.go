@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -254,8 +255,17 @@ func (s *Store) GetNodeCatalog(ctx context.Context) (model.NodeCatalog, error) {
 	return out, nil
 }
 
+// HoldCatalogForConversion keeps the reviewed inputs stable through member synchronization.
+// Pool fetches may proceed concurrently; their database commits wait for this conversion.
+func (s *Store) HoldCatalogForConversion() (release func()) {
+	s.catalogWrites.Lock()
+	return s.catalogWrites.Unlock
+}
+
 // SaveNodeCatalog persists the reusable node catalog atomically into settings, advancing Version.
 func (s *Store) SaveNodeCatalog(ctx context.Context, cat model.NodeCatalog) error {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
 	now := time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -284,6 +294,8 @@ func (s *Store) MutateNodeCatalog(
 	markBootstrapped bool,
 	fn func(cat *model.NodeCatalog, pool model.CFPool, plans []model.Plan) (changed bool, err error),
 ) (model.NodeCatalog, model.CFPool, []model.Plan, error) {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -363,6 +375,8 @@ func (s *Store) GetCFPool(ctx context.Context) (model.CFPool, error) {
 
 // SaveCFPool persists the single shared Cloudflare address pool atomically into settings.
 func (s *Store) SaveCFPool(ctx context.Context, pool model.CFPool) error {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
 	now := time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -375,7 +389,7 @@ func (s *Store) SaveCFPool(ctx context.Context, pool model.CFPool) error {
 		return err
 	}
 	normalizeCFPool(&pool)
-	if !stringSlicesEqual(prev.EffectiveAddresses(), pool.EffectiveAddresses()) && pool.Version <= prev.Version {
+	if (prev.DefaultCFDomain != pool.DefaultCFDomain || !stringSlicesEqual(prev.EffectiveAddresses(), pool.EffectiveAddresses())) && pool.Version <= prev.Version {
 		pool.Version = prev.Version + 1
 	} else if pool.Version < prev.Version {
 		pool.Version = prev.Version
@@ -385,6 +399,7 @@ func (s *Store) SaveCFPool(ctx context.Context, pool model.CFPool) error {
 	} else if pool.SourceVersion < prev.SourceVersion {
 		pool.SourceVersion = prev.SourceVersion
 	}
+	pool.Revision = prev.Revision + 1
 	if err := saveCFPoolTx(ctx, tx, pool, now); err != nil {
 		return err
 	}
@@ -400,6 +415,8 @@ func (s *Store) MutateCFPool(
 	markBootstrapped bool,
 	fn func(pool *model.CFPool, catalog model.NodeCatalog, plans []model.Plan) (changed bool, err error),
 ) (model.CFPool, model.NodeCatalog, []model.Plan, bool, error) {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -417,6 +434,7 @@ func (s *Store) MutateCFPool(
 	prevSourceVer := pool.SourceVersion
 	prevSourceURL := strings.TrimSpace(pool.SourceURL)
 	prevEffective := pool.EffectiveAddresses()
+	prevDomain := pool.DefaultCFDomain
 
 	catalog, err := getNodeCatalogTx(ctx, tx)
 	if err != nil {
@@ -434,13 +452,14 @@ func (s *Store) MutateCFPool(
 	effectiveChanged := false
 	if changed {
 		normalizeCFPool(&pool)
-		effectiveChanged = !stringSlicesEqual(prevEffective, pool.EffectiveAddresses())
+		effectiveChanged = prevDomain != pool.DefaultCFDomain || !stringSlicesEqual(prevEffective, pool.EffectiveAddresses())
 		if effectiveChanged && pool.Version <= prevVer {
 			pool.Version = prevVer + 1
 		}
 		if strings.TrimSpace(pool.SourceURL) != prevSourceURL && pool.SourceVersion <= prevSourceVer {
 			pool.SourceVersion = prevSourceVer + 1
 		}
+		pool.Revision++
 		if err := saveCFPoolTx(ctx, tx, pool, now); err != nil {
 			return model.CFPool{}, model.NodeCatalog{}, nil, false, err
 		}
@@ -540,6 +559,27 @@ func (s *Store) ApplyPlanBindingsProjection(
 		return 0, state, err
 	}
 
+	updatedCount, err := writePlanProjectionUpdates(ctx, tx, now, updates)
+	if err != nil {
+		return 0, state, err
+	}
+
+	if markApplied {
+		state.AppliedCatalogVersion = cat.Version
+		state.AppliedPoolVersion = pool.Version
+		state.LastError = ""
+		if err := savePlanProjectionStateTx(ctx, tx, state, now); err != nil {
+			return 0, state, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, state, err
+	}
+	return updatedCount, state, nil
+}
+
+func writePlanProjectionUpdates(ctx context.Context, tx *sql.Tx, now time.Time, updates []PlanProjectionUpdate) (int, error) {
 	updatedCount := 0
 	for _, u := range updates {
 		bindings := u.NewBindings
@@ -548,7 +588,7 @@ func (s *Store) ApplyPlanBindingsProjection(
 		}
 		bindJSON, err := json.Marshal(bindings)
 		if err != nil {
-			return 0, state, err
+			return 0, err
 		}
 		nextUpdated := now.UTC()
 		if prevT := parseTime(u.ExpectedUpdatedAt); !prevT.IsZero() && !nextUpdated.After(prevT) {
@@ -567,28 +607,75 @@ func (s *Store) ApplyPlanBindingsProjection(
 			  AND updated_at = ?
 		`, string(bindJSON), nextUpdatedRaw, u.PlanID, u.ExpectedNodeIDsJSON, u.ExpectedBindJSON, u.ExpectedUpdatedAt)
 		if err != nil {
-			return 0, state, err
+			return 0, err
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
-			return 0, state, ErrProjectionConflict
+			return 0, ErrProjectionConflict
 		}
 		updatedCount++
 	}
 
-	if markApplied {
-		state.AppliedCatalogVersion = cat.Version
-		state.AppliedPoolVersion = pool.Version
-		state.LastError = ""
-		if err := savePlanProjectionStateTx(ctx, tx, state, now); err != nil {
-			return 0, state, err
+	return updatedCount, nil
+}
+
+var ErrPoolStorage = errors.New("地址池存储操作失败")
+
+// WithPoolSnapshot evaluates a preview or commits its pool and affected plan projections
+// against exactly the same local database snapshot. A nil candidate is a read-only preview.
+func (s *Store) WithPoolSnapshot(ctx context.Context, now time.Time,
+	evaluate func(model.CFPool, model.NodeCatalog, []PlanRowSnapshot) (*model.CFPool, []PlanProjectionUpdate, error)) (resultErr error) {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
+	var evaluationErr error
+	defer func() {
+		if resultErr != nil && evaluationErr == nil {
+			resultErr = fmt.Errorf("%w: %w", ErrPoolStorage, resultErr)
+		}
+	}()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	pool, err := getCFPoolTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	cat, err := getNodeCatalogTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	rows, err := listPlanRowSnapshotsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	next, updates, evaluationErr := evaluate(pool, cat, rows)
+	if evaluationErr != nil || next == nil {
+		return evaluationErr
+	}
+	if err = saveCFPoolTx(ctx, tx, *next, now); err != nil {
+		return err
+	}
+	if _, err = writePlanProjectionUpdates(ctx, tx, now, updates); err != nil {
+		return err
+	}
+	state, err := getPlanProjectionStateTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	// Other outstanding projections still require the normal recovery path.
+	if state.AppliedCatalogVersion == cat.Version && state.AppliedPoolVersion == pool.Version && state.LastError == "" && pool.Version != next.Version {
+		state.AppliedPoolVersion = next.Version
+		if err = savePlanProjectionStateTx(ctx, tx, state, now); err != nil {
+			return err
 		}
 	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, state, err
+	if err = setRawSettingTx(ctx, tx, settingKeyNodeCatalogBootstrapped, "1", now); err != nil {
+		return err
 	}
-	return updatedCount, state, nil
+	return tx.Commit()
 }
 
 // IsNodeCatalogBootstrapped reports whether one-time legacy node/pool bootstrap has completed
@@ -684,6 +771,8 @@ func (s *Store) RunLegacyBootstrapAtomic(
 	now time.Time,
 	planFn func(bootstrapped bool, catalog model.NodeCatalog, pool model.CFPool, plans []model.Plan) (LegacyBootstrapMutation, error),
 ) error {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -742,6 +831,7 @@ func (s *Store) RunLegacyBootstrapAtomic(
 			p.Version = pool.Version + 1
 		}
 		finalPoolVer = p.Version
+		p.Revision = pool.Revision + 1
 		if err := saveCFPoolTx(ctx, tx, p, now); err != nil {
 			return err
 		}
@@ -812,6 +902,8 @@ func (s *Store) RunLegacyBootstrapAtomic(
 
 // RollbackLegacyPlansAtomic atomically restores backed-up plans to pure legacy bindings mode (node_ids=[]).
 func (s *Store) RollbackLegacyPlansAtomic(ctx context.Context, now time.Time) error {
+	s.catalogWrites.RLock()
+	defer s.catalogWrites.RUnlock()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -878,4 +970,16 @@ func (s *Store) UpdatePlanNodeBindings(ctx context.Context, planID int64, nodeID
 		return ErrNotFound
 	}
 	return nil
+}
+
+// BackupPlanConversion captures the exact legacy plan before explicit conversion starts.
+// Retries of a partial sync reuse its original backup, and distinct edits keep distinct backups.
+func (s *Store) BackupPlanConversion(ctx context.Context, plan model.Plan) error {
+	b, err := json.Marshal(plan)
+	if err != nil {
+		return err
+	}
+	key := fmt.Sprintf("migration.plan_conversion.%d.%d", plan.ID, plan.UpdatedAt.UnixNano())
+	_, err = s.db.ExecContext(ctx, `INSERT INTO settings(key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO NOTHING`, key, string(b), formatTime(time.Now().UTC()))
+	return err
 }

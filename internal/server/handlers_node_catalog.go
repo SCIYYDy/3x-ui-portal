@@ -109,6 +109,69 @@ func (s *Server) handleAdminUpsertNodeCatalogEntry(w http.ResponseWriter, r *htt
 	})
 }
 
+func (s *Server) handleAdminGetPool(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	in, known, _, _ := s.fetchXUIInboundsForCatalog(r.Context())
+	snap, err := s.nodeCatalog.BuildCurrentSnapshot(r.Context(), in, known)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"pool": snap.Pool})
+}
+
+func writePoolReview(w http.ResponseWriter, review nodecatalog.PoolReview, err error) {
+	if err == nil {
+		writeJSON(w, 200, review)
+		return
+	}
+	status := http.StatusBadRequest
+	switch {
+	case errors.Is(err, nodecatalog.ErrPoolPreviewStale), errors.Is(err, nodecatalog.ErrPoolReferenced), errors.Is(err, store.ErrProjectionConflict):
+		status = http.StatusConflict
+	case errors.Is(err, store.ErrPoolStorage):
+		writeError(w, http.StatusInternalServerError, store.ErrPoolStorage.Error())
+		return
+	case errors.Is(err, nodecatalog.ErrPoolFetch):
+		status = http.StatusBadGateway
+	case errors.Is(err, nodecatalog.ErrRateLimited):
+		status = http.StatusTooManyRequests
+	}
+	writeJSON(w, status, map[string]any{"error": err.Error(), "diff": review.Diff})
+}
+
+func (s *Server) handleAdminPoolPreview(w http.ResponseWriter, r *http.Request) {
+	var action nodecatalog.PoolAction
+	if err := decodeJSON(r, &action); err != nil {
+		writeError(w, 400, "请求格式错误")
+		return
+	}
+	in, known, _, err := s.fetchXUIInboundsForCatalog(r.Context())
+	if err != nil {
+		writeError(w, 502, "读取 3x-ui 入站快照失败")
+		return
+	}
+	result, err := s.nodeCatalog.PreviewPool(r.Context(), action, in, known)
+	writePoolReview(w, result, err)
+}
+
+func (s *Server) handleAdminPoolApply(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PreviewID string `json:"preview_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.PreviewID == "" {
+		writeError(w, 400, "需要 preview_id")
+		return
+	}
+	in, known, _, err := s.fetchXUIInboundsForCatalog(r.Context())
+	if err != nil {
+		writeError(w, 502, "读取 3x-ui 入站快照失败")
+		return
+	}
+	result, err := s.nodeCatalog.ApplyPool(r.Context(), req.PreviewID, in, known)
+	writePoolReview(w, result, err)
+}
+
 func (s *Server) handleAdminUpdateCFPool(w http.ResponseWriter, r *http.Request) {
 	var req nodecatalog.UpdateCFPoolRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -190,6 +253,9 @@ func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPl
 		expanded, err := nodecatalog.ExpandPlanNodes(cleanIDs, catalog, pool, inbounds, true)
 		if err != nil {
 			return nil, nil, err
+		}
+		if req.conversion != nil {
+			req.conversion.capture(catalog.Version, pool.Version, cleanIDs, inbounds)
 		}
 		return cleanIDs, expanded, nil
 	}

@@ -76,6 +76,15 @@ type ProbeTarget struct {
 	ProbeMode string // "tcp" | "tls"
 }
 
+// A TLS probe measures the handshake for a particular SNI, even when several
+// inherited and overridden domains use the same preferred IP and port.
+func (t ProbeTarget) cacheKey() string {
+	if t.UseTLS {
+		return t.Key + "/tls/" + strings.ToLower(t.SNI)
+	}
+	return t.Key
+}
+
 type targetState struct {
 	Target      ProbeTarget
 	Status      string
@@ -98,6 +107,7 @@ type nodeDescriptor struct {
 }
 
 type Prober struct {
+	requests          chan struct{}
 	store             *store.Store
 	defaultInterval   time.Duration
 	timeout           time.Duration
@@ -125,6 +135,7 @@ func New(st *store.Store, defaultInterval time.Duration, logger *slog.Logger) *P
 		logger = slog.Default()
 	}
 	return &Prober{
+		requests:          make(chan struct{}, 1),
 		store:             st,
 		defaultInterval:   defaultInterval,
 		timeout:           defaultTimeout,
@@ -158,27 +169,29 @@ func (p *Prober) currentInterval(ctx context.Context) time.Duration {
 	return p.defaultInterval
 }
 
-// Run starts the background probing loop. It triggers an initial round asynchronously
-// and dynamically picks up interval updates from SiteSettings.
-func (p *Prober) Run(ctx context.Context) {
-	// Async initial probe shortly after startup without blocking Run setup.
-	go func() {
-		if _, err := p.TryProbeOnce(ctx); err != nil && ctx.Err() == nil {
-			p.logger.Warn("initial node probe finished with warning", "error", err)
-		}
-	}()
+// RequestProbe coalesces mutations while preserving a round after any in-flight
+// check. The background worker owns all automatic panel reads and stops with Run.
+func (p *Prober) RequestProbe() {
+	select {
+	case p.requests <- struct{}{}:
+	default:
+	}
+}
 
-	for {
-		interval := p.currentInterval(ctx)
-		timer := time.NewTimer(interval)
+func (p *Prober) Run(ctx context.Context) {
+	p.RequestProbe()
+	for ctx.Err() == nil {
+		timer := time.NewTimer(p.currentInterval(ctx))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-p.requests:
+			timer.Stop()
 		case <-timer.C:
-			if _, err := p.TryProbeOnce(ctx); err != nil && ctx.Err() == nil {
-				p.logger.Warn("periodic node probe finished with warning", "error", err)
-			}
+		}
+		if _, err := p.ProbeOnce(ctx); err != nil && ctx.Err() == nil {
+			p.logger.Warn("node probe finished with warning", "error", err)
 		}
 	}
 }
@@ -255,18 +268,15 @@ func (p *Prober) probeLocked(ctx context.Context) ([]AdminNodeStatus, error) {
 		}
 		if len(extraPlans) > 0 {
 			_, extraTargets := deriveTargets(extraPlans, inbounds, true, settings)
-			seenKeys := make(map[string]int, len(uniqueTargets))
-			for idx, t := range uniqueTargets {
-				seenKeys[t.Key] = idx
+			seenKeys := make(map[string]bool, len(uniqueTargets))
+			for _, t := range uniqueTargets {
+				seenKeys[t.cacheKey()] = true
 			}
 			for _, et := range extraTargets {
-				if idx, ok := seenKeys[et.Key]; ok {
-					if !uniqueTargets[idx].UseTLS && et.UseTLS {
-						uniqueTargets[idx] = et
-					}
+				if seenKeys[et.cacheKey()] {
 					continue
 				}
-				seenKeys[et.Key] = len(uniqueTargets)
+				seenKeys[et.cacheKey()] = true
 				uniqueTargets = append(uniqueTargets, et)
 			}
 		}
@@ -302,7 +312,7 @@ func (p *Prober) probeLocked(ctx context.Context) ([]AdminNodeStatus, error) {
 	// Prune stale targets that are no longer referenced.
 	activeKeys := make(map[string]bool, len(uniqueTargets))
 	for _, t := range uniqueTargets {
-		activeKeys[t.Key] = true
+		activeKeys[t.cacheKey()] = true
 	}
 	for k := range p.targets {
 		if !activeKeys[k] {
@@ -357,7 +367,7 @@ func (p *Prober) probeAllTargets(ctx context.Context, targets []ProbeTarget) map
 			}
 			res := ProbeTargetOnce(ctx, target, timeout, degraded)
 			mu.Lock()
-			out[target.Key] = res
+			out[target.cacheKey()] = res
 			mu.Unlock()
 		}()
 	}
@@ -467,11 +477,15 @@ func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 	}
 	p.mu.RUnlock()
 
-	// If no probe has run yet, try to build descriptors from store plans so UI shows unknown nodes immediately.
-	if len(descs) == 0 && p.store != nil {
+	// Probe outcomes are cached, but an approved pool edit changes membership immediately.
+	if p.store != nil {
+		inbounds, known := p.CachedInbounds()
 		if settings, err := p.store.GetSiteSettings(ctx); err == nil {
 			if plans, err := p.store.ListPlans(ctx); err == nil {
-				descs, _ = deriveTargets(plans, nil, false, settings)
+				for i := range plans {
+					plans[i].InboundBindings = nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plans[i], inbounds, known)
+				}
+				descs, _ = deriveTargets(plans, inbounds, known, settings)
 			}
 		}
 	}
@@ -493,7 +507,7 @@ func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 			ProbeMode: d.Target.ProbeMode,
 			Status:    StatusUnknown,
 		}
-		if st, ok := targetCopy[d.Target.Key]; ok {
+		if st, ok := targetCopy[d.Target.cacheKey()]; ok {
 			item.Status = st.Status
 			item.LatencyMs = st.LatencyMs
 			item.UptimePct = st.UptimePct
@@ -585,7 +599,7 @@ func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) []Mem
 			Security:  desc.Security,
 			Status:    StatusUnknown,
 		}
-		if st, ok := targetCopy[desc.Target.Key]; ok {
+		if st, ok := targetCopy[desc.Target.cacheKey()]; ok {
 			item.Status = st.Status
 			item.LatencyMs = st.LatencyMs
 			item.UptimePct = st.UptimePct
@@ -709,24 +723,14 @@ func deriveTargets(plans []model.Plan, inbounds []xui.Inbound, inboundsKnown boo
 		inMap[in.ID] = in
 	}
 
-	targetMap := make(map[string]ProbeTarget)
+	seenTargets := make(map[string]bool)
 	var uniqueTargets []ProbeTarget
 	addTarget := func(t ProbeTarget) {
-		if existing, ok := targetMap[t.Key]; ok {
-			// Prefer TLS check if any binding on the same host:port requires TLS.
-			if !existing.UseTLS && t.UseTLS {
-				targetMap[t.Key] = t
-				for i := range uniqueTargets {
-					if uniqueTargets[i].Key == t.Key {
-						uniqueTargets[i] = t
-						break
-					}
-				}
-			}
-			return
+		key := t.cacheKey()
+		if !seenTargets[key] {
+			seenTargets[key] = true
+			uniqueTargets = append(uniqueTargets, t)
 		}
-		targetMap[t.Key] = t
-		uniqueTargets = append(uniqueTargets, t)
 	}
 
 	// Deduplicate admin display nodes by (inbound_id, target.Key) while merging plan names.
@@ -752,7 +756,7 @@ func deriveTargets(plans []model.Plan, inbounds []xui.Inbound, inboundsKnown boo
 			desc := buildDescriptor(in, hasInbound, &b, settings)
 			addTarget(desc.Target)
 
-			k := nodeKey{inboundID: desc.InboundID, targetKey: desc.Target.Key}
+			k := nodeKey{inboundID: desc.InboundID, targetKey: desc.Target.cacheKey()}
 			if idx, exists := descIndex[k]; exists {
 				if !containsStr(descriptors[idx].PlanNames, plan.Name) {
 					descriptors[idx].PlanNames = append(descriptors[idx].PlanNames, plan.Name)

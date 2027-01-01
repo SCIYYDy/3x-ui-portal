@@ -14,14 +14,14 @@
 
 1. **入站列表**：管理 `3x-ui` 原始入站，并为每条需要向成员下发的入站点击 **「对接节点」/「节点配置」** 设置对外访问方式：
    - **直连（`direct`）**：适用于公网直连或 `VLESS + TCP + REALITY` 入站。填写服务器公网 IP 或直连域名与实际开放端口；REALITY 入站仅允许直连模式，且禁止覆盖 TLS，完整保留原生 REALITY 握手参数；即使 CF 地址池为空也能正常使用。
-   - **CF 业务域名（`cf_domain`）**：适用于经前置反代 + Cloudflare 转发的 `WS / gRPC / XHTTP` 入站。填写单个业务域名（默认 443 端口、开启 TLS 并以业务域名作为 SNI）。
-   - **CF 地址池（`cf_pool`）**：适用于需要按共享优选 IP / 域名列表自动展开多个入口的 `WS / gRPC / XHTTP` 入站。仍以入站各自的业务域名进行 TLS/SNI 握手，仅将连接地址展开为地址池中的各项。
+   - **CF 业务域名（`cf_domain`）**：适用于经前置反代 + Cloudflare 转发的 `WS / gRPC / XHTTP` 入站。新配置继承地址池中的默认 CF 业务域名，也可以为本入站填写专属域名。对外端点默认使用 443/TLS。
+   - **CF 地址池（`cf_pool`）**：适用于需要按共享优选 IP / 域名列表自动展开多个入口的 `WS / gRPC / XHTTP` 入站。每个启用地址生成一条连接，业务域名按相同规则继承或覆盖。
    - **未配置（`unconfigured`）**：暂不纳入套餐节点选择器（若已被套餐引用则需先从套餐取消勾选）。
 
 2. **CF 地址池**：统一维护共享优选连接地址列表，所有选择 `cf_pool` 模式的入站自动复用同一份地址池：
-   - **手动维护**：支持单个添加、批量导入（换行/逗号分隔、自动去重与忽略 `#` 注释）以及整理去重。系统严格校验公网 IPv4 / IPv6 / 域名，拒绝内网/回环地址、CIDR 网段或带协议头/端口的输入，单池上限 64 条。
+   - **手动维护**：每行填写一个地址，预览会显示新增、移除、重复和无效行，确认后才生效。系统严格校验公网 IPv4 / IPv6 / 域名，拒绝内网/回环地址、CIDR 网段或带协议头/端口的输入，单池上限 64 条。
    - **可信 HTTPS 来源拉取（可选）**：填写你信任的纯文本 HTTPS 地址列表（每行一个 IP 或域名）后，可点击 **「手动刷新来源」** 或开启定时拉取（默认关闭，默认间隔 6 小时，支持 1–168 小时）。
-   - **手动项与来源项归属分离**：页面每条地址会明确标识 **「手动」** 或 **「来源」**。手动项在来源刷新失败、来源更新或切换来源时都会保留；来源项在下次刷新成功时自动轮换，刷新失败则保留上次可用版本。
+   - **手动项与来源项分别记录**：页面每条地址会明确标识 **「手动」** 或 **「来源」**。手动项在来源刷新失败、来源更新或切换来源时都会保留；来源项在下次刷新成功时自动轮换，刷新失败则保留上次可用版本。
    - **防误清空与草稿保护**：当仍有入站引用地址池时禁止清空保存（返回 `409`）；存在未保存草稿或未导入输入框内容时，点击 **「手动刷新来源」** 会先提示处理草稿，绝不隐式提交覆盖。
 
 ### 第二步：在「套餐管理」勾选已配置节点
@@ -69,3 +69,32 @@
 - `PUT /api/admin/node-catalog/{id}`：配置单个入站的对外访问方式（`direct` / `cf_domain` / `cf_pool` / `unconfigured`）及可选协议覆盖参数；取消配置仍被套餐引用的入站返回 `409`。
 - `PUT /api/admin/cf-pool`：保存共享 CF 地址池地址与可选 HTTPS 来源配置；入站仍在引用时清空地址池返回 `409`。
 - `POST /api/admin/cf-pool/refresh`：手动从已保存的可信 HTTPS 来源拉取地址（强制 HTTPS、最多 3 跳安全重定向、禁内网与 Cloudflare 官方全网段、10 秒超时、256 KiB 上限、30 秒冷却）；拉取期间切源返回 `409` 并附带最新 `pool`。
+
+
+## 5. 地址池预览与确认 API
+
+`GET /api/admin/cf-pool` 返回 `{"pool":{...}}`。其中 `addresses` 是当前按顺序分发的地址。每条 `entries` 记录包含 `address`、`manual`、`source`、`enabled`、`deleted`。手动和来源标志可以同时为真。停用、删除标志独立于当前来源名单保存在 SQLite 中，同一地址离开名单后再次出现仍受标志约束。恢复已删除地址会将它启用并纳入手动项。
+
+`POST /api/admin/cf-pool/preview` 接受当前 `revision` 和一个动作。下表的字段与 `action`、`revision` 同级。
+
+| action | 字段 | 效果 |
+| --- | --- | --- |
+| add | `addresses_text` | 单行或多行，规范化后去重。任一行无效则整批拒绝。 |
+| toggle | `address`, `enabled` | 持久启用或停用指定地址。 |
+| delete / restore | `address` | 记录删除标志或手动恢复。 |
+| default_domain | `default_cf_domain` | 设置有效公网域名。两种 CF 模式的继承节点会采用新域名。 |
+| source | `source_url`, `auto_refresh`, `interval_hours` | 修改指定来源设置，保留上次有效列表。 |
+| refresh | 可选的同组来源设置 | 从候选 HTTPS 来源读取一次。设置与名单可在一次确认中同时生效。 |
+
+例如，停用池里一个地址时，请求体可以是 `{"revision":4,"action":"toggle","address":"one.example.org","enabled":false}`。响应包含 `preview_id`、候选 `pool`、`diff`、`affected_inbounds`、`affected_plans` 及 `plans`。每个受影响套餐记录 `plan_id`、`name`、`before_nodes`、`after_nodes`。节点数量相同但参数变化的套餐也列入影响范围。地址差异使用 `added`、`removed`、`duplicates` 数组，行错误使用 `invalid[{line,reason}]`。HTTPS 异常或内容为空返回 502；手动输入无效返回 400。
+
+`POST /api/admin/cf-pool/apply` 提交 `{"preview_id":"预览返回的值"}`。预览有效期为 5 分钟。确认时重新核对池修订号、入站展开参数、目录与套餐快照，并在一个 SQLite 事务中更新池和受影响套餐的绑定。重放、过期、服务重启、并发变更以及试图移除引用中的最后一个地址均返回 409。前端重新获取池状态并发起预览即可。旧版 PUT 和 /refresh 继续支持原有调用方式。
+
+订阅响应使用 `Cache-Control: no-store`。池编辑后，成员下一次请求会重新展开绑定。管理员及成员的探测列表按当前绑定显示，探测结果按连接目标和 TLS SNI 缓存。新的目标在取得采样前显示未知。后台自动刷新默认关闭，开启后仅轮换来源名单；失败时保留前一份有效数据。成员客户端和计费始终按唯一入站 ID 计算。
+
+## 6. 域名继承、分发能力与历史套餐
+
+- 两种 CF 模式提交 `inherit_cf_domain:true` 和空 `host` 以使用全局域名，提交 `inherit_cf_domain:false` 和有效域名以覆盖。再次提交 true 即可恢复继承。节点响应的 `host` 是本入站的保存值，`effective_cf_domain` 是当前实际选用的业务域名。直连使用自己的 host/port。旧版节点有显式 host 且缺少标志时沿用原参数；把已有专属域名改回继承，须显式提交 true。
+- 节点目录的 `distribution` 为 `cf`、`direct` 或 `unsupported`，具体限制由 `distribution_reason` 给出。生成器支持 VLESS（encryption=none）、VMess、Trojan 和能按成员下发凭据的经典 AEAD 原生 Shadowsocks。SS2022 面板可自动重置成员密钥，当前目录不将该系列标记就绪。WS、gRPC、XHTTP 可以作为普通 CF 代理候选，原始 TCP 和原生 Shadowsocks 仅可直连。当前门户能完整导出的 REALITY 组合为 VLESS 的 RAW、XHTTP、gRPC。REALITY 需公钥、合法 SNI 和 shortIds。Trojan 对外端点需 TLS；明文源站可通过 TLS 前置代理。VMess XHTTP 限默认模式。两种订阅均需能表达实际使用的传输字段，带自定义 WS 请求头、gRPC multiMode、独立 authority、RAW header、XHTTP 扩展下载配置或 finalmask 的组合可能无法分发。上游仍可创建并管理这些入站。[Xray 传输配置](https://xtls.github.io/en/config/transport.html) · [Xray REALITY 传输校验](https://github.com/XTLS/Xray-core/blob/main/infra/conf/transport_internet.go) · [Xray XHTTP](https://github.com/XTLS/Xray-core/discussions/4113)
+- 对外 HTTPS 端口支持 443、2053、2083、2087、2096、8443。明文 HTTP 端口支持 80、8080、8880、2052、2082、2086、2095。gRPC 对外端点必须为 443/TLS 并支持 HTTP/2，显式 ALPN 列表须包含 h2。内层 3x-ui 入站可以位于对外反代之后。管理员负责配置真实 DNS、证书、反代和 Cloudflare 区域功能。 [Cloudflare 端口](https://developers.cloudflare.com/fundamentals/reference/network-ports/) · [gRPC 要求](https://developers.cloudflare.com/network/grpc-connections/) · [WebSocket 支持](https://developers.cloudflare.com/network/websockets/)
+- 地址池编辑只更新有 `node_ids` 的套餐。对历史静态绑定显式切换节点时，`POST /api/admin/plans/{id}/preview` 返回 `before_nodes`、`after_nodes`、完整的 `before_bindings` 和 `after_bindings`，并继续返回 `affected_users` 和新增、移除的入站 ID。绑定本身没有存储历史协议，当前协议可按 inbound_id 查询。确认转换时，PUT 请求需原样带回本次响应的顶层 `conversion_preview_id`。标识五分钟内可用一次；缺失、重复、过期，以及原套餐、所选节点、池有效内容或受影响成员变化时，接口返回 409「转换预览已失效，请重新预览」。重新预览并由管理员再次确认。普通编辑和新建套餐不需要该标识。校验通过的 PUT 会先将该版本完整原套餐写入 settings 的 `migration.plan_conversion.<套餐 ID>.<更新时间纳秒>`，然后沿用既有套餐同步、部分失败检查点及重试流程。

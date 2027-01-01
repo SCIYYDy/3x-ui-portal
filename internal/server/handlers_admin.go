@@ -586,14 +586,9 @@ func buildInboundMutation(req adminInboundRequest, defaultEnable bool, defaultRe
 }
 
 func (s *Server) triggerProbeAsync() {
-	if s.prober == nil {
-		return
+	if s.prober != nil {
+		s.prober.RequestProbe()
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_, _ = s.prober.TryProbeOnce(ctx)
-	}()
 }
 
 func (s *Server) newAdminXUIClient(r *http.Request) (*xui.Client, model.SiteSettings, int, string) {
@@ -894,15 +889,17 @@ func (s *Server) handleAdminListPlans(w http.ResponseWriter, r *http.Request) {
 }
 
 type adminPlanRequest struct {
-	Name            string                     `json:"name"`
-	Description     string                     `json:"description"`
-	TrafficLimitGB  float64                    `json:"traffic_limit_gb"`
-	TrafficRate     *float64                   `json:"traffic_rate"`
-	ValidDays       int                        `json:"valid_days"`
-	DeviceLimit     int                        `json:"device_limit"`
-	ResetCycle      string                     `json:"reset_cycle"`
-	NodeIDs         *[]int                     `json:"node_ids"`
-	InboundBindings []model.PlanInboundBinding `json:"inbound_bindings"`
+	ConversionPreviewID string `json:"conversion_preview_id,omitempty"`
+	conversion          *conversionCatalogSnapshot
+	Name                string                     `json:"name"`
+	Description         string                     `json:"description"`
+	TrafficLimitGB      float64                    `json:"traffic_limit_gb"`
+	TrafficRate         *float64                   `json:"traffic_rate"`
+	ValidDays           int                        `json:"valid_days"`
+	DeviceLimit         int                        `json:"device_limit"`
+	ResetCycle          string                     `json:"reset_cycle"`
+	NodeIDs             *[]int                     `json:"node_ids"`
+	InboundBindings     []model.PlanInboundBinding `json:"inbound_bindings"`
 }
 
 func (s *Server) buildPlanFromRequest(ctx context.Context, req adminPlanRequest, existing *model.Plan) (model.Plan, error) {

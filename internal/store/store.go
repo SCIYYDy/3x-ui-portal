@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -28,7 +29,8 @@ var (
 )
 
 type Store struct {
-	db *sql.DB
+	db            *sql.DB
+	catalogWrites sync.RWMutex
 }
 
 func Open(dbPath string) (*Store, error) {
