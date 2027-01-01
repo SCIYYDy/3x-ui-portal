@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { invalidateForMutation } from '../src/api/cache.ts'
 import { buildSourceChange, checkPoolPreview, protectLastAddress, readPoolSnapshot, rebaseField, type PoolPreview } from '../src/utils/cfPool.ts'
-import { buildNodeConfigDraft, distributionFor, validateAndBuildNodeCatalogPayload } from '../src/utils/nodeCatalog.ts'
+import { applyNodeModeTransition, buildNodeConfigDraft, distributionFor, validateAndBuildNodeCatalogPayload } from '../src/utils/nodeCatalog.ts'
 import { confirmedPlanUpdate, validatePlanPreviewResponse, type PlanSubmitPayload } from '../src/utils/planEditor.ts'
 import type { NodeCatalogItem, XUIInboundSummary } from '../src/types.ts'
 
@@ -37,7 +37,7 @@ const legacy = { inbound_id: 1, mode: 'cf_pool', name: '旧节点', host: 'legac
 test('CF modes inherit by default, an existing explicit domain survives, and direct has no inheritance flag', () => {
   for (const mode of ['cf_domain', 'cf_pool'] as const) {
     const fresh = buildNodeConfigDraft(inbound, null)
-    fresh.mode = mode
+    applyNodeModeTransition(fresh, mode, inbound)
     assert.equal(fresh.inherit_cf_domain, true)
     assert.equal(validateAndBuildNodeCatalogPayload(fresh, inbound, '').valid, false)
     const inherited = validateAndBuildNodeCatalogPayload(fresh, inbound, 'shared.example.org').payload
@@ -65,6 +65,21 @@ test('distribution follows the server and falls back by protocol, network and se
   assert.deepEqual(distributionFor(inbound, unsupported), { kind: 'unsupported', reason: '上游未支持' })
   const draft = buildNodeConfigDraft(inbound, legacy)
   assert.equal(validateAndBuildNodeCatalogPayload(draft, inbound, '', unsupported).valid, false)
+})
+
+test('Trojan plaintext origins require a TLS endpoint for direct and CF subscriptions', () => {
+  for (const network of ['ws', 'grpc', 'xhttp']) {
+    const origin = { ...inbound, protocol: 'trojan', network, grpc_service_name: 'demo' }
+    const draft = buildNodeConfigDraft(origin, legacy)
+    for (const mode of ['direct', 'cf_domain', 'cf_pool'] as const) {
+      draft.mode = mode
+      for (const tls of ['', 'none', 'tls'] as const) {
+        draft.tls_override = tls
+        assert.equal(validateAndBuildNodeCatalogPayload(draft, origin).valid,
+          tls === 'tls' || (mode !== 'direct' && tls === ''), [network, mode, tls].join('/'))
+      }
+    }
+  }
 })
 
 test('only explicit legacy conversion requires complete server-side before/after lists and member count', () => {

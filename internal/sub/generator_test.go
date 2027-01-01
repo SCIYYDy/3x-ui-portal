@@ -628,6 +628,15 @@ func TestGenerateClashYAMLMihomoBinaryCheck(t *testing.T) {
 	}
 
 	homeDir := t.TempDir()
+	if mmdbPath := os.Getenv("MIHOMO_TEST_MMDB"); mmdbPath != "" {
+		db, err := os.ReadFile(mmdbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "Country.mmdb"), db, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	rulesetDir := filepath.Join(homeDir, "ruleset")
 	if err := os.MkdirAll(rulesetDir, 0o755); err != nil {
 		t.Fatalf("mkdir ruleset: %v", err)

@@ -265,6 +265,7 @@ test('normalizeNodeCatalogResponse safely handles partial server payloads', () =
     },
   })
   assert.equal(normalized.nodes.length, 1)
+  assert.equal(normalized.nodes[0].distribution, 'unsupported')
   assert.deepEqual(normalized.pool.addresses, ['198.51.100.11'])
   assert.equal(normalized.pool.last_error, '上游超时')
   assert.equal(normalized.pool.ref_count, 2)

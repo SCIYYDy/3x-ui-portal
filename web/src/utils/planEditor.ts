@@ -345,6 +345,8 @@ export function validatePlanSave(
     }
     const byId = new Map<number, NodeCatalogItem>()
     for (const n of catalogNodes) byId.set(n.inbound_id, n)
+    const missing = ids.filter(id => !byId.has(id))
+    if (missing.length) return { valid: false, error: `所选节点已不在目录中，请刷新并重新选择：${missing.join('、')}` }
     const unready = ids
       .map((id) => byId.get(id))
       .filter((n): n is NodeCatalogItem => Boolean(n && !isNodeSelectable(n)))

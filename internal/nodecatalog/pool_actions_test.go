@@ -134,6 +134,11 @@ func TestCFPoolV2InheritanceAndDistribution(t *testing.T) {
 	if _, _, err := m.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{Mode: "cf_domain"}, in); err == nil {
 		t.Fatal("v1 client accidentally cleared a saved domain")
 	}
+	explicit := false
+	renamed, _, err := m.UpsertNode(ctx, 2, nodecatalog.UpsertNodeRequest{Mode: "cf_domain", Host: "old.example.org", Name: "renamed", InheritCFDomain: &explicit}, in)
+	if err != nil || !renamed.Ready || renamed.Bindings[0].WSHost != snap.Nodes[1].Bindings[0].WSHost {
+		t.Fatalf("v1 rename changed origin routing: before=%v after=%v err=%v", snap.Nodes[1].Bindings, renamed.Bindings, err)
+	}
 	if v, _, err := m.UpsertNode(ctx, 3, nodecatalog.UpsertNodeRequest{Mode: "cf_domain"}, in); err != nil || !v.InheritCFDomain {
 		t.Fatalf("new CF entry failed to inherit: %+v %v", v, err)
 	}

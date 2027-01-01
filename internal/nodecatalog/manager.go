@@ -600,12 +600,19 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 			}
 			cand.Host = pool.DefaultCFDomain
 		}
+		if mode != model.NodeModeDirect {
+			prev := cat.Entries[inboundID]
+			sameDomain := prev.Mode == mode && strings.EqualFold(prev.Host, strings.TrimSpace(req.Host))
+			// Editing an existing v1 mapping must preserve its original transport
+			// Host and authority until the administrator changes the domain mode.
+			preserveV1 := sameDomain && !inherit && prev.InheritCFDomain == nil
+			if !preserveV1 && (inherit || req.InheritCFDomain != nil || (sameDomain && prev.InheritCFDomain != nil)) {
+				cand.InheritCFDomain = &inherit
+			}
+		}
 		normalized, vErr := ValidateAndNormalizeEntry(in, cand)
 		if vErr != nil {
 			return false, vErr
-		}
-		if mode != model.NodeModeDirect && (inherit || req.InheritCFDomain != nil) {
-			normalized.InheritCFDomain = &inherit
 		}
 		if inherit {
 			normalized.Host = ""

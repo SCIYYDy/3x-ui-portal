@@ -139,8 +139,8 @@ export function normalizeNodeCatalogResponse(raw: Partial<NodeCatalogResponse> |
         inbound_id: Number(n.inbound_id) || 0,
         name: n.name || '',
         mode: (n.mode || 'unconfigured') as NodeCatalogMode,
-        distribution: n.distribution,
-        distribution_reason: n.distribution_reason,
+        distribution: n.distribution || 'unsupported',
+        distribution_reason: n.distribution ? n.distribution_reason : '当前目录未提供分发能力，请刷新或升级 Portal。',
         inherit_cf_domain: n.inherit_cf_domain,
         effective_cf_domain: n.effective_cf_domain,
         host: n.host || '',
@@ -588,7 +588,21 @@ export function validateAndBuildNodeCatalogPayload(
     }
   }
 
-  // Only include overrides relevant to this inbound's protocol/network/security (zero cross-protocol leakage!)
+  const endpointTLS = draft.tls_override || (isCFMode(draft.mode) ? 'tls' : security)
+  if (inbound.protocol === 'trojan' && endpointTLS !== 'tls') {
+    return { valid: false, error: 'Trojan 订阅需要对外 TLS。明文源站请在高级设置选择强制开启 TLS，并配置对外 TLS 反代。' }
+  }
+  if (network === 'grpc' && !(draft.grpc_service_name.trim() || inbound.grpc_service_name?.trim())) {
+    return { valid: false, error: 'gRPC 需要有效的 ServiceName' }
+  }
+  if (isCFMode(draft.mode)) {
+    const ports = endpointTLS === 'tls' ? [443, 2053, 2083, 2087, 2096, 8443] : [80, 8080, 8880, 2052, 2082, 2086, 2095]
+    if (!ports.includes(port) || (network === 'grpc' && (port !== 443 || endpointTLS !== 'tls'))) {
+      return { valid: false, error: 'CF 端口须与对外 TLS 设置匹配，gRPC 需要 TLS 和 443 端口' }
+    }
+  }
+
+  // Only include overrides relevant to this inbound's protocol/network/security.
   const overrides: Partial<PlanInboundBinding> = {}
   if (draft.sni.trim()) overrides.sni = draft.sni.trim()
   if (network === 'ws' || network === 'xhttp') {
@@ -599,7 +613,7 @@ export function validateAndBuildNodeCatalogPayload(
     if (draft.grpc_service_name.trim()) overrides.grpc_service_name = draft.grpc_service_name.trim()
     if (draft.grpc_user_agent.trim()) overrides.grpc_user_agent = draft.grpc_user_agent.trim()
   }
-  if ((security === 'reality' || network === 'tcp') && draft.flow.trim()) {
+  if (inbound.protocol === 'vless' && network === 'tcp' && draft.flow.trim()) {
     overrides.flow = draft.flow.trim()
   }
   if (security !== 'reality' && draft.tls_override) {

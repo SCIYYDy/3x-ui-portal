@@ -504,12 +504,12 @@
                   <div v-if="!isRealityInbound(nodeConfigModal.inbound)" class="form-group">
                     <label class="form-label">TLS 覆盖</label>
                     <select v-model="nodeDraft.tls_override" class="select">
-                      <option value="">跟随入站</option>
+                      <option value="">{{ isCFMode(nodeDraft.mode) ? '默认使用对外 TLS' : '跟随入站' }}</option>
                       <option value="tls">强制开启 TLS（反代 443）</option>
                       <option v-if="!isCFMode(nodeDraft.mode) || nodeConfigNetwork !== 'grpc'" value="none">关闭 TLS</option>
                     </select>
                   </div>
-                  <div v-else class="form-group">
+                  <div v-else-if="nodeConfigNetwork === 'tcp' && nodeConfigModal.inbound.protocol === 'vless'" class="form-group">
                     <label class="form-label">Flow（可选）</label>
                     <input v-model="nodeDraft.flow" class="input mono" placeholder="例如：xtls-rprx-vision" />
                   </div>
@@ -550,7 +550,7 @@
             <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
               <button v-if="nodeItem && nodeItem.mode !== 'unconfigured' && nodeDraft.mode !== 'unconfigured'"
                 type="button" class="btn" @click="onNodeConfigModeChange('unconfigured')">解除对接</button>
-              <button type="submit" class="btn btn-primary" :disabled="nodeConfigModal.saving" data-testid="btn-node-config-save">
+              <button type="submit" class="btn btn-primary" :disabled="nodeConfigModal.saving || !nodeDraftCheck.valid" data-testid="btn-node-config-save">
                 {{ nodeConfigModal.saving ? '保存中...' : '保存节点配置' }}
               </button>
             </div>
@@ -644,9 +644,7 @@ import {
   normalizeNodeCatalogResponse,
   parseInboundsTab,
   previewNodeCountForMode,
-  supportsCFMode,
   validateAndBuildNodeCatalogPayload,
-  validateEndpointHost,
   type InboundsTabKey,
   type NodeConfigDraft,
 } from '../../utils/nodeCatalog'
@@ -961,13 +959,18 @@ const nodeConfigCanUseCF = computed(() => nodeCapability.value?.kind === 'cf')
 let directHost = ''
 let cfHost = ''
 const nodeConfigNetwork = computed(() => (nodeConfigModal.inbound?.network || 'tcp').toLowerCase())
+const nodeDraftCheck = computed(() => nodeConfigModal.inbound
+  ? validateAndBuildNodeCatalogPayload(nodeDraft, nodeConfigModal.inbound, catalog.value.pool.default_cf_domain, nodeItem.value)
+  : { valid: false, error: '' })
 const nodeConfigPreviewCount = computed(() =>
-  nodeConfigModal.inbound?.enable && nodeCapability.value?.kind !== 'unsupported'
+  nodeConfigModal.inbound?.enable && nodeDraftCheck.value.valid
     ? previewNodeCountForMode(nodeDraft.mode, catalog.value.pool.addresses.length) : 0,
 )
 const nodeConfigMissingHints = computed(() => {
   if (!nodeConfigModal.inbound) return []
-  return getMissingNodeHints(nodeDraft, nodeConfigModal.inbound, catalog.value.pool.addresses.length, catalog.value.pool.default_cf_domain)
+  const hints = getMissingNodeHints(nodeDraft, nodeConfigModal.inbound, catalog.value.pool.addresses.length, catalog.value.pool.default_cf_domain)
+  if (!hints.length && !nodeDraftCheck.value.valid) hints.push(nodeDraftCheck.value.error)
+  return hints
 })
 
 function openNodeConfig(ib: XUIInboundSummary) {
@@ -1007,7 +1010,7 @@ async function onSaveNodeConfig() {
   nodeConfigModal.errorMessage = ''
   nodeConfigModal.savedMessage = ''
 
-  const check = validateAndBuildNodeCatalogPayload(nodeDraft, nodeConfigModal.inbound, catalog.value.pool.default_cf_domain, nodeItem.value)
+  const check = nodeDraftCheck.value
   if (!check.valid || !check.payload) {
     nodeConfigModal.errorMessage = check.error
     showToast(check.error, 'error')

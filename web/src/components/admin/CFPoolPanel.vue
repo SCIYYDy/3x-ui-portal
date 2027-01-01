@@ -55,7 +55,7 @@
 
     <section class="card">
       <div class="pool-head">
-        <h3>生效地址 <span class="badge badge-success mono">{{ pool?.addresses.length ?? '—' }}</span></h3>
+        <h3>地址列表 <span class="badge badge-success">已启用 {{ pool?.addresses.length ?? '—' }} / 共 {{ pool ? listedEntries.length : '—' }} 条</span></h3>
         <input v-if="(pool?.entries.length || 0) > 0" v-model="filter" aria-label="筛选地址" placeholder="筛选地址" class="input pool-filter" />
       </div>
       <div v-for="entry in visibleEntries" :key="entry.address" class="address-row">
@@ -145,7 +145,8 @@ const domainDirty = computed(() => domain.value !== (pool.value?.default_cf_doma
 const sourceDirty = computed(() => url.value !== (pool.value?.source_url || '') ||
   auto.value !== (pool.value?.auto_refresh || false) || hours.value !== (pool.value?.interval_hours || 6))
 const stoppingSchedule = computed(() => pool.value?.auto_refresh === true && !auto.value)
-const visibleEntries = computed(() => (pool.value?.entries || []).filter(e => !e.deleted && e.address.toLowerCase().includes(filter.value.trim().toLowerCase())))
+const listedEntries = computed(() => (pool.value?.entries || []).filter(e => !e.deleted))
+const visibleEntries = computed(() => listedEntries.value.filter(e => e.address.toLowerCase().includes(filter.value.trim().toLowerCase())))
 const deletedEntries = computed(() => (pool.value?.entries || []).filter(e => e.deleted))
 const linkedNodes = computed(() => props.nodes.filter(n => n.mode === 'cf_pool'))
 const isLast = (entry: CFPoolEntry) => !!pool.value && protectLastAddress(pool.value, entry)
