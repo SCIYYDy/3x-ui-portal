@@ -44,11 +44,19 @@ type AddressDiff struct {
 	Duplicates []string      `json:"duplicates"`
 	Invalid    []InvalidLine `json:"invalid"`
 }
+type MemberImpact struct {
+	Members     int `json:"members"`
+	BeforeNodes int `json:"before_nodes"`
+	AfterNodes  int `json:"after_nodes"`
+}
 type PlanImpact struct {
-	PlanID      int64  `json:"plan_id"`
-	Name        string `json:"name"`
-	BeforeNodes int    `json:"before_nodes"`
-	AfterNodes  int    `json:"after_nodes"`
+	MemberGroups      []MemberImpact `json:"member_groups,omitempty"`
+	TotalMembers      int            `json:"total_members,omitempty"`
+	PublishedAffected bool           `json:"published_affected,omitempty"`
+	PlanID            int64          `json:"plan_id"`
+	Name              string         `json:"name"`
+	BeforeNodes       int            `json:"before_nodes"`
+	AfterNodes        int            `json:"after_nodes"`
 }
 type PoolReview struct {
 	PreviewID        string       `json:"preview_id,omitempty"`
@@ -257,10 +265,7 @@ func reviewPool(before, next model.CFPool, cat model.NodeCatalog, rows []store.P
 	h := sha256.New()
 	enc := json.NewEncoder(h)
 	_ = enc.Encode([]int64{before.Revision, cat.Version})
-	plans := make([]model.Plan, 0, len(rows))
-	for _, row := range rows {
-		plans = append(plans, row.Plan)
-	}
+	plans := store.CatalogReferencePlans(rows)
 	oldAddr, newAddr := before.EffectiveAddresses(), next.EffectiveAddresses()
 	if err := validatePoolAvailability(next, cat, plans, inbounds, known); err != nil && !(errors.Is(err, ErrPoolReferenced) && len(oldAddr) == 0) {
 		return review, nil, digest, err
@@ -278,28 +283,56 @@ func reviewPool(before, next model.CFPool, cat model.NodeCatalog, rows []store.P
 			review.AffectedInbounds++
 		}
 	}
-	for _, row := range rows {
-		p := row.Plan
-		if len(p.NodeIDs) == 0 {
-			continue
+	compare := func(ids []int) (old, after []model.PlanInboundBinding, err error) {
+		if len(ids) == 0 {
+			return nil, nil, nil
 		}
 		if !known {
-			return review, nil, digest, errors.New("缺少 3x-ui 快照，无法计算套餐影响")
+			return nil, nil, errors.New("缺少 3x-ui 快照，无法计算套餐影响")
 		}
-		_ = enc.Encode([]any{p.ID, row.RawUpdatedAt, row.RawNodeIDsJSON, row.RawInboundBindJSON})
-		old, err := ExpandPlanNodes(p.NodeIDs, cat, before, inbounds, false)
+		old, err = ExpandPlanNodes(ids, cat, before, inbounds, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		after, err = ExpandPlanNodes(ids, cat, next, inbounds, false)
+		return
+	}
+	for _, row := range rows {
+		p := row.Plan
+		impact := PlanImpact{PlanID: p.ID, Name: p.Name}
+		// Only the published selection owns a writable materialized projection.
+		// A checkpoint selection is expanded for display and validation only.
+		old, after, err := compare(p.NodeIDs)
 		if err != nil {
 			return review, nil, digest, err
 		}
-		after, err := ExpandPlanNodes(p.NodeIDs, cat, next, inbounds, false)
-		if err != nil {
-			return review, nil, digest, err
+		if len(p.NodeIDs) > 0 {
+			_ = enc.Encode([]any{p.ID, row.RawUpdatedAt, row.RawNodeIDsJSON, row.RawInboundBindJSON})
 		}
-		if bindingsSliceEqual(old, after) {
-			continue
+		if !bindingsSliceEqual(old, after) {
+			impact.PublishedAffected = true
+			impact.BeforeNodes, impact.AfterNodes = len(old), len(after)
+			updates = append(updates, store.PlanProjectionUpdate{PlanID: p.ID, ExpectedNodeIDsJSON: row.RawNodeIDsJSON, ExpectedBindJSON: row.RawInboundBindJSON, ExpectedUpdatedAt: row.RawUpdatedAt, NewBindings: after})
 		}
-		review.Plans = append(review.Plans, PlanImpact{p.ID, p.Name, len(old), len(after)})
-		updates = append(updates, store.PlanProjectionUpdate{PlanID: p.ID, ExpectedNodeIDsJSON: row.RawNodeIDsJSON, ExpectedBindJSON: row.RawInboundBindJSON, ExpectedUpdatedAt: row.RawUpdatedAt, NewBindings: after})
+		for _, scope := range row.MemberScopes {
+			impact.TotalMembers += len(scope.MemberIDs)
+			prev, nextBindings, err := compare(scope.NodeIDs)
+			if err != nil {
+				return review, nil, digest, err
+			}
+			if bindingsSliceEqual(prev, nextBindings) {
+				continue
+			}
+			if !impact.PublishedAffected && len(impact.MemberGroups) == 0 {
+				impact.BeforeNodes, impact.AfterNodes = len(prev), len(nextBindings)
+			}
+			impact.MemberGroups = append(impact.MemberGroups, MemberImpact{Members: len(scope.MemberIDs), BeforeNodes: len(prev), AfterNodes: len(nextBindings)})
+			_ = enc.Encode([]any{p.ID, scope.MemberIDs, scope.NodeIDs, prev, nextBindings})
+		}
+		if impact.PublishedAffected || len(impact.MemberGroups) > 0 {
+			review.Plans = append(review.Plans, impact)
+			_ = enc.Encode(impact)
+		}
 	}
 	review.AffectedPlans = len(review.Plans)
 	copy(digest[:], h.Sum(nil))

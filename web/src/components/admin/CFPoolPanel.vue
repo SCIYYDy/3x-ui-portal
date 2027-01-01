@@ -69,7 +69,7 @@
         </div>
       </div>
       <p v-if="!visibleEntries.length" class="form-hint">{{ filter ? '没有匹配的地址' : pool ? '暂无地址，请从上方导入。' : '正在读取地址池…' }}</p>
-      <p v-if="pool && pool.ref_count > 0 && pool.addresses.length === 1" class="form-hint">仍有入站引用此池，请至少保留一个启用地址。</p>
+      <p v-if="pool && (pool.ref_count > 0 || (pool.plan_ref_count || 0) > 0) && pool.addresses.length === 1" class="form-hint">此池仍被引用，请至少保留一个启用地址。</p>
       <details v-if="deletedEntries.length" class="sub-fallback-details pool-details">
         <summary>已删除 · {{ deletedEntries.length }}</summary>
         <p class="form-hint">已删除的地址会在后续导入时跳过。恢复后将作为手动地址启用。</p>
@@ -84,7 +84,8 @@
           <span>{{ node.name }} <small>#{{ node.inbound_id }}</small></span>
           <span class="mono">{{ node.node_count }} 个节点</span>
         </div>
-        <p class="form-hint">历史自定义套餐须显式转换后才会联动。更改生效后，成员下次刷新订阅时取得最新节点。</p>
+        <div v-for="plan in pool.referenced_plans" :key="plan.id" class="address-row"><span>{{ plan.name }} <small>#{{ plan.id }}</small></span><span>引用套餐</span></div>
+        <p class="form-hint">转换中的套餐仅对已采用新版节点的成员联动。更改生效后，成员下次刷新订阅时取得最新节点。</p>
       </details>
     </section>
 
@@ -98,7 +99,12 @@
         <PoolAddressDiff :diff="pending.result.diff" />
         <div><strong>影响 {{ pending.result.affected_inbounds }} 条入站、{{ pending.result.affected_plans }} 个套餐</strong></div>
         <div v-for="plan in pending.result.plans" :key="plan.plan_id" class="address-row">
-          <span>{{ plan.name }} <small>#{{ plan.plan_id }}</small></span><span class="mono">{{ plan.before_nodes }} → {{ plan.after_nodes }} 个节点</span>
+          <span>{{ plan.name }} <small>#{{ plan.plan_id }}</small></span>
+          <div>
+            <div v-if="!plan.total_members || plan.published_affected">{{ plan.total_members ? '已发布套餐 · ' : '' }}{{ plan.before_nodes }} → {{ plan.after_nodes }} 个节点{{ plan.before_nodes === plan.after_nodes ? '（连接参数变更）' : '' }}</div>
+            <div v-else>已发布套餐保留原配置</div>
+            <div v-for="(group, i) in plan.member_groups" :key="i">{{ group.members }} / {{ plan.total_members }} 名成员 · {{ group.before_nodes }} → {{ group.after_nodes }} 个节点{{ group.before_nodes === group.after_nodes ? '（连接参数变更）' : '' }}</div>
+          </div>
         </div>
         <p v-if="pending.change.action === 'source'" class="form-hint">确认后更新来源设置，当前 {{ pool?.addresses.length }} 个生效地址保留。</p>
         <p v-else class="form-hint">确认后立即生效，成员下次刷新订阅时取得最新节点。</p>

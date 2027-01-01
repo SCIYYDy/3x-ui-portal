@@ -23,7 +23,10 @@ export interface PoolPreview {
   preview_id: string
   affected_inbounds: number
   affected_plans: number
-  plans: { plan_id: number; name: string; before_nodes: number; after_nodes: number }[]
+  plans: { plan_id: number; name: string; before_nodes: number; after_nodes: number
+    total_members?: number; published_affected?: boolean
+    member_groups?: { members: number; before_nodes: number; after_nodes: number }[]
+  }[]
   diff: PoolDiff
 }
 
@@ -66,7 +69,7 @@ export function checkPoolPreview(result: PoolPreview, revision: number) {
 }
 
 export function protectLastAddress(pool: PoolSnapshot, entry: CFPoolEntry) {
-  return pool.ref_count > 0 && pool.addresses.length === 1 && entry.enabled && !entry.deleted
+  return (pool.ref_count > 0 || (pool.plan_ref_count || 0) > 0) && pool.addresses.length === 1 && entry.enabled && !entry.deleted
 }
 
 // Rebase individual draft fields on fresh server data while preserving local edits.

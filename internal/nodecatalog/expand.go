@@ -37,8 +37,14 @@ type NodeView struct {
 	RefCount           int                         `json:"ref_count"`
 }
 
-// PoolView matches the GET /api/admin/node-catalog pool contract (plus non-breaking breakdown fields).
+type PoolPlanReference struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// PoolView describes the shared address pool and its current catalog references.
 type PoolView struct {
+	ReferencedPlans   []PoolPlanReference `json:"referenced_plans"`
 	Revision          int64               `json:"revision"`
 	DefaultCFDomain   string              `json:"default_cf_domain"`
 	Entries           []model.CFPoolEntry `json:"entries"`
@@ -869,6 +875,13 @@ func evaluateResolvedNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool m
 
 // CountPoolReferences computes how many active cf_pool nodes and plans reference the shared CF pool.
 func CountPoolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool) (nodeRefCount int, planRefCount int) {
+	n, refs := poolReferences(catalog, plans, inbounds, inboundsKnown)
+	return n, len(refs)
+}
+
+func poolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool) (int, []PoolPlanReference) {
+	nodeRefCount := 0
+	refs := []PoolPlanReference{}
 	inMap := make(map[int]bool, len(inbounds))
 	for _, in := range inbounds {
 		inMap[in.ID] = true
@@ -890,7 +903,7 @@ func CountPoolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds
 			}
 		}
 		if usesPool {
-			planRefCount++
+			refs = append(refs, PoolPlanReference{ID: p.ID, Name: p.Name})
 		}
 	}
 	for id := range cfPoolNodes {
@@ -898,12 +911,12 @@ func CountPoolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds
 			nodeRefCount++
 		}
 	}
-	return nodeRefCount, planRefCount
+	return nodeRefCount, refs
 }
 
 // BuildPoolView constructs the GET /api/admin/node-catalog pool view.
 func BuildPoolView(pool model.CFPool, catalog model.NodeCatalog, plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool) PoolView {
-	nodeRefCount, planRefCount := CountPoolReferences(catalog, plans, inbounds, inboundsKnown)
+	nodeRefCount, references := poolReferences(catalog, plans, inbounds, inboundsKnown)
 	eff := pool.EffectiveAddresses()
 	if eff == nil {
 		eff = []string{}
@@ -935,7 +948,7 @@ func BuildPoolView(pool model.CFPool, catalog model.NodeCatalog, plans []model.P
 		RefCount:        nodeRefCount,
 		ManualAddresses: manual,
 		SourceAddresses: remote,
-		PlanRefCount:    planRefCount,
+		ReferencedPlans: references, PlanRefCount: len(references),
 	}
 }
 

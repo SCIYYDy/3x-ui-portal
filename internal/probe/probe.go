@@ -530,7 +530,8 @@ func (p *Prober) MemberStatus(ctx context.Context, planID *int64) []MemberNodeSt
 	if err != nil {
 		return []MemberNodeStatus{}
 	}
-	return p.memberStatusForPlan(ctx, plan)
+	nodes, _ := p.memberStatusForPlan(ctx, plan)
+	return nodes
 }
 
 // MemberStatusForUser returns strictly sanitized node status restricted to the member's
@@ -552,44 +553,57 @@ func (p *Prober) MemberStatusForUser(ctx context.Context, u model.User) ([]Membe
 		return nil, err
 	}
 	eff := pending.EffectivePlanForUser(u.ID, plan)
-	return p.memberStatusForPlan(ctx, eff), nil
+	return p.memberStatusForPlan(ctx, eff)
 }
 
-func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) []MemberNodeStatus {
+// ResolveMemberBindings reads the same live inbound directory used for subscriptions.
+// A cached directory is usable during a panel outage; a checkpoint's frozen
+// bindings alone cannot describe current catalog membership.
+func (p *Prober) ResolveMemberBindings(ctx context.Context, plan model.Plan, settings model.SiteSettings) ([]model.PlanInboundBinding, []xui.Inbound, error) {
 	if len(plan.InboundBindings) == 0 && len(plan.NodeIDs) == 0 {
-		return []MemberNodeStatus{}
+		return []model.PlanInboundBinding{}, nil, nil
 	}
+	var inbounds []xui.Inbound
+	var known bool
+	if strings.TrimSpace(settings.XUI.BaseURL) != "" {
+		cli, err := xui.NewClient(settings.XUI)
+		if err == nil {
+			inbounds, err = cli.ListInbounds(ctx)
+		}
+		if err == nil {
+			known = true
+		} else {
+			inbounds, known = p.CachedInbounds()
+			if !known && len(plan.NodeIDs) > 0 {
+				return nil, nil, err
+			}
+		}
+	}
+	if !known && len(plan.NodeIDs) > 0 {
+		return nil, nil, errors.New("缺少入站目录，无法读取当前套餐节点")
+	}
+	return nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plan, inbounds, known), inbounds, nil
+}
+
+func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) ([]MemberNodeStatus, error) {
 	settings, err := p.store.GetSiteSettings(ctx)
 	if err != nil {
-		return []MemberNodeStatus{}
+		return nil, err
 	}
-
+	effectiveBindings, inbounds, err := p.ResolveMemberBindings(ctx, plan, settings)
+	if err != nil {
+		return nil, err
+	}
+	inMap := make(map[int]xui.Inbound, len(inbounds))
+	for _, in := range inbounds {
+		inMap[in.ID] = in
+	}
 	p.mu.RLock()
-	hasProbed := p.hasProbed
-	inMap := make(map[int]xui.Inbound, len(p.inbounds))
-	inSlice := make([]xui.Inbound, 0, len(p.inbounds))
-	for k, v := range p.inbounds {
-		inMap[k] = v
-		inSlice = append(inSlice, v)
-	}
-	targetCopy := make(map[string]targetState, len(p.targets))
-	for k, v := range p.targets {
-		cp := *v
-		targetCopy[k] = cp
-	}
-	p.mu.RUnlock()
-
-	effectiveBindings := nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plan, inSlice, hasProbed)
+	defer p.mu.RUnlock()
 	out := make([]MemberNodeStatus, 0, len(effectiveBindings))
 	for i := range effectiveBindings {
 		b := effectiveBindings[i]
 		in, hasInbound := inMap[b.InboundID]
-		if hasProbed && (!hasInbound || !in.Enable) {
-			continue
-		}
-		if hasInbound && !in.Enable {
-			continue
-		}
 		desc := buildDescriptor(in, hasInbound, &b, settings)
 		item := MemberNodeStatus{
 			InboundID: desc.InboundID,
@@ -599,7 +613,7 @@ func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) []Mem
 			Security:  desc.Security,
 			Status:    StatusUnknown,
 		}
-		if st, ok := targetCopy[desc.Target.cacheKey()]; ok {
+		if st, ok := p.targets[desc.Target.cacheKey()]; ok {
 			item.Status = st.Status
 			item.LatencyMs = st.LatencyMs
 			item.UptimePct = st.UptimePct
@@ -608,7 +622,7 @@ func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) []Mem
 		}
 		out = append(out, item)
 	}
-	return out
+	return out, nil
 }
 
 // DeriveProbeTarget computes the effective host, port, and TLS mode for a single inbound/binding pair.

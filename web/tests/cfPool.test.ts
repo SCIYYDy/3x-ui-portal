@@ -26,6 +26,7 @@ test('only a well-formed preview of the displayed revision can be confirmed', ()
 test('only referenced last active address is locked and a fresh GET keeps edited fields', () => {
   assert.equal(protectLastAddress(pool, entry), true)
   assert.equal(protectLastAddress({ ...pool, ref_count: 0 }, entry), false)
+  assert.equal(protectLastAddress({ ...pool, ref_count: 0, plan_ref_count: 1 }, entry), true)
   assert.equal(protectLastAddress(pool, { ...entry, enabled: false }), false)
   assert.equal(rebaseField('my draft', 'stored', 'new stored'), 'my draft')
   assert.equal(rebaseField(false, true, true), false)

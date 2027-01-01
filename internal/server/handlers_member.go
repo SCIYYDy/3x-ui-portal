@@ -14,7 +14,7 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
-	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
+
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
 )
@@ -115,14 +115,11 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
 				return
 			}
-			inbounds, inboundsKnown, _, xuiErr := s.fetchXUIInboundsForCatalog(r.Context())
-			if (xuiErr != nil || !inboundsKnown) && s.prober != nil {
-				if cached, ok := s.prober.CachedInbounds(); ok {
-					inbounds = cached
-					inboundsKnown = true
-				}
+			effectiveBindings, _, resolveErr := s.prober.ResolveMemberBindings(r.Context(), eff, settings)
+			if resolveErr != nil {
+				writeError(w, http.StatusBadGateway, "读取当前套餐节点失败")
+				return
 			}
-			effectiveBindings := nodecatalog.ResolvePlanBindingsForInbounds(r.Context(), s.store, eff, inbounds, inboundsKnown)
 			eff.InboundBindings = effectiveBindings
 			dto := toMemberPlanDTO(eff)
 			plan = &dto

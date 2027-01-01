@@ -174,6 +174,7 @@ export interface CFPoolConfig {
   ref_count: number
   manual_addresses?: string[]
   source_addresses?: string[]
+  referenced_plans?: { id: number; name: string }[]
   plan_ref_count?: number
   projection_pending?: boolean
   projection_error?: string

@@ -126,6 +126,7 @@ export function normalizeCFPoolConfig(p: Partial<CFPoolConfig> | null | undefine
     ref_count: typeof p?.ref_count === 'number' && Number.isFinite(p.ref_count) ? p.ref_count : 0,
     manual_addresses: cleanList(p?.manual_addresses),
     source_addresses: cleanList(p?.source_addresses),
+    referenced_plans: p?.referenced_plans,
     plan_ref_count:
       typeof p?.plan_ref_count === 'number' && Number.isFinite(p.plan_ref_count) ? p.plan_ref_count : 0,
     projection_pending: Boolean(p?.projection_pending),

@@ -322,7 +322,7 @@ func (m *Manager) attachProjectionStatus(ctx context.Context, pv PoolView) PoolV
 func (m *Manager) currentPoolView(ctx context.Context, inbounds []xui.Inbound, inboundsKnown bool) PoolView {
 	pool, _ := m.store.GetCFPool(ctx)
 	catalog, _ := m.store.GetNodeCatalog(ctx)
-	plans, _ := m.store.ListPlans(ctx)
+	plans, _ := m.store.ListCatalogReferencePlans(ctx)
 	return m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, inboundsKnown))
 }
 
@@ -497,7 +497,7 @@ func (m *Manager) BuildCurrentSnapshot(ctx context.Context, inbounds []xui.Inbou
 	if err != nil {
 		return CatalogSnapshot{}, err
 	}
-	plans, err := m.store.ListPlans(ctx)
+	plans, err := m.store.ListCatalogReferencePlans(ctx)
 	if err != nil {
 		return CatalogSnapshot{}, err
 	}
@@ -634,7 +634,7 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 			cp := in
 			inPtr = &cp
 		}
-		plans, _ = m.store.ListPlans(ctx)
+		plans, _ = m.store.ListCatalogReferencePlans(ctx)
 		m.notifyChanged()
 		return EvaluateNode(inPtr, nil, pool, 0), m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, true)), nil
 	}
@@ -651,7 +651,7 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 	if pErr == nil {
 		pool = freshPool
 	}
-	plans, _ = m.store.ListPlans(ctx)
+	plans, _ = m.store.ListCatalogReferencePlans(ctx)
 	refCount := 0
 	for _, p := range plans {
 		for _, nid := range p.NodeIDs {
@@ -805,7 +805,7 @@ func (m *Manager) UpdateCFPool(ctx context.Context, req UpdateCFPoolRequest, inb
 		}
 	}
 
-	freshPlans, _ := m.store.ListPlans(ctx)
+	freshPlans, _ := m.store.ListCatalogReferencePlans(ctx)
 	m.notifyChanged()
 	return m.attachProjectionStatus(ctx, BuildPoolView(savedPool, catalog, freshPlans, inbounds, inboundsKnown)), nil
 }
