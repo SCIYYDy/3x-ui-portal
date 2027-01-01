@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -39,6 +40,7 @@ type ctxKey string
 const ctxKeyUser ctxKey = "auth_user"
 
 type Server struct {
+	inboundEdits   [32]sync.Mutex
 	cfg            config.Config
 	store          *store.Store
 	auth           *auth.Manager

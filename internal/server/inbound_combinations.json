@@ -1,0 +1,16 @@
+{
+  "vless": {"tcp": ["none", "tls", "reality"], "ws": ["none", "tls"], "grpc": ["none", "tls", "reality"], "xhttp": ["none", "tls", "reality"], "httpupgrade": ["none", "tls"], "kcp": ["none"], "xdrive": ["none"]},
+  "vmess": {"tcp": ["none", "tls", "reality"], "ws": ["none", "tls"], "grpc": ["none", "tls", "reality"], "xhttp": ["none", "tls", "reality"], "httpupgrade": ["none", "tls"], "kcp": ["none"]},
+  "trojan": {"tcp": ["none", "tls", "reality"], "ws": ["none", "tls"], "grpc": ["none", "tls", "reality"], "xhttp": ["none", "tls", "reality"], "httpupgrade": ["none", "tls"], "kcp": ["none"]},
+  "shadowsocks": {"tcp": ["none", "tls", "reality"], "ws": ["none", "tls"], "grpc": ["none", "tls"], "xhttp": ["none", "tls"], "httpupgrade": ["none", "tls"], "kcp": ["none"]},
+  "hysteria": {"hysteria": ["tls"]},
+  "masque": {"masque": ["tls"]},
+  "wireguard": {"": ["none"]},
+  "tunnel": {"": ["none"]},
+  "http": {"": ["none"]},
+  "mixed": {"": ["none"]},
+  "tun": {"": ["none"]},
+  "mtproto": {"": ["none"]},
+  "amneziawg": {"": ["none"]},
+  "tuic": {"": ["none"]}
+}

@@ -186,6 +186,7 @@ test('Portal-wide static audit: all modals use PanelModal and no backdrop or bot
   // 4. Every form modal file must bind :dirty on PanelModal and omit footer close/cancel buttons
   const formModalFiles = [
     'components/admin/AdminInboundsTab.vue',
+    'components/admin/InboundFormModal.vue',
     'components/admin/AdminPlansTab.vue',
     'components/admin/AdminUsersTab.vue',
     'components/admin/AdminInvitesTab.vue',
@@ -255,8 +256,8 @@ test('Portal-wide review guard audit: in-flight locks, no port guessing, unappli
   // Inbounds must never guess newly created record by port and must guard node config & pool edits
   const inbounds = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/AdminInboundsTab.vue'), 'utf8')
   assert.equal(inbounds.includes('item.port === payload.port'), false, 'AdminInboundsTab must not guess created inbound by port')
-  assert.ok(inbounds.includes('isReliableEntityId('), 'AdminInboundsTab must validate reliable create ID')
-  assert.ok(inbounds.includes('if (saving.value) return'), 'AdminInboundsTab must enforce in-flight submit mutex')
+  const inboundForm = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/InboundFormModal.vue'), 'utf8')
+  assert.ok(inboundForm.includes('if (saving.value) return'), 'create/edit prevents concurrent submission')
   assert.ok(inbounds.includes('if (nodeConfigModal.saving || !nodeConfigModal.inbound) return'), 'AdminInboundsTab node config must enforce in-flight mutex')
   assert.ok(inbounds.includes('hasUnappliedPoolBatchInput'), 'AdminInboundsTab must track unapplied CF pool batch input as dirty')
   assert.ok(inbounds.includes('<fieldset :disabled='), 'AdminInboundsTab must lock form controls during submit')

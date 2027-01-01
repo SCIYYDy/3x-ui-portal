@@ -329,6 +329,8 @@ func summarizeInbound(in xui.Inbound, defaultHost, panelURL string) map[string]a
 		"raw_stream_settings":    in.StreamSettings,
 		"raw_sniffing":           in.Sniffing,
 		"client_count":           clientCount,
+		"panel_options":          in.PanelOptions,
+		"edit_revision":          inboundRevision(in),
 	}
 }
 
@@ -341,34 +343,37 @@ func summarizeInbounds(list []xui.Inbound, defaultHost, panelURL string) []map[s
 }
 
 type adminInboundRequest struct {
-	Remark              string   `json:"remark"`
-	Enable              *bool    `json:"enable"`
-	Listen              string   `json:"listen"`
-	Port                int      `json:"port"`
-	Protocol            string   `json:"protocol"`
-	Total               int64    `json:"total"`
-	ExpiryTime          int64    `json:"expiry_time"`
-	Network             string   `json:"network"`
-	Security            string   `json:"security"`
-	WSPath              string   `json:"ws_path"`
-	WSHost              string   `json:"ws_host"`
-	GRPCServiceName     string   `json:"grpc_service_name"`
-	XHTTPPath           string   `json:"xhttp_path"`
-	XHTTPHost           string   `json:"xhttp_host"`
-	XHTTPMode           string   `json:"xhttp_mode"`
-	SNI                 string   `json:"sni"`
-	CertFile            string   `json:"cert_file"`
-	KeyFile             string   `json:"key_file"`
-	RealityDest         string   `json:"reality_dest"`
-	RealityServerNames  []string `json:"reality_server_names"`
-	RealityPrivateKey   string   `json:"reality_private_key"`
-	RealityShortIDs     []string `json:"reality_short_ids"`
-	RealityMinClientVer string   `json:"reality_min_client_ver"`
-	SSMethod            string   `json:"ss_method"`
-	SSPassword          string   `json:"ss_password"`
-	RawSettings         string   `json:"raw_settings"`
-	RawStreamSettings   string   `json:"raw_stream_settings"`
-	RawSniffing         string   `json:"raw_sniffing"`
+	Revision            string                     `json:"edit_revision"`
+	Native              bool                       `json:"native"`
+	PanelOptions        map[string]json.RawMessage `json:"panel_options"`
+	Remark              string                     `json:"remark"`
+	Enable              *bool                      `json:"enable"`
+	Listen              string                     `json:"listen"`
+	Port                int                        `json:"port"`
+	Protocol            string                     `json:"protocol"`
+	Total               int64                      `json:"total"`
+	ExpiryTime          int64                      `json:"expiry_time"`
+	Network             string                     `json:"network"`
+	Security            string                     `json:"security"`
+	WSPath              string                     `json:"ws_path"`
+	WSHost              string                     `json:"ws_host"`
+	GRPCServiceName     string                     `json:"grpc_service_name"`
+	XHTTPPath           string                     `json:"xhttp_path"`
+	XHTTPHost           string                     `json:"xhttp_host"`
+	XHTTPMode           string                     `json:"xhttp_mode"`
+	SNI                 string                     `json:"sni"`
+	CertFile            string                     `json:"cert_file"`
+	KeyFile             string                     `json:"key_file"`
+	RealityDest         string                     `json:"reality_dest"`
+	RealityServerNames  []string                   `json:"reality_server_names"`
+	RealityPrivateKey   string                     `json:"reality_private_key"`
+	RealityShortIDs     []string                   `json:"reality_short_ids"`
+	RealityMinClientVer string                     `json:"reality_min_client_ver"`
+	SSMethod            string                     `json:"ss_method"`
+	SSPassword          string                     `json:"ss_password"`
+	RawSettings         string                     `json:"raw_settings"`
+	RawStreamSettings   string                     `json:"raw_stream_settings"`
+	RawSniffing         string                     `json:"raw_sniffing"`
 }
 
 func validateJSONObject(raw, fieldLabel string) (string, error) {
@@ -614,7 +619,7 @@ func (s *Server) handleAdminCreateXUIInbound(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	mut, err := buildInboundMutation(req, true, true)
+	mut, err := prepareInbound(req, nil)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -649,12 +654,24 @@ func (s *Server) handleAdminUpdateXUIInbound(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	mut, err := buildInboundMutation(req, true, false)
+	lock := &s.inboundEdits[uint(id)%uint(len(s.inboundEdits))]
+	lock.Lock()
+	defer lock.Unlock()
+	existing, err := cli.GetInbound(r.Context(), int(id))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "读取待更新入站失败: "+err.Error())
+		return
+	}
+	if req.Revision != "" && req.Revision != inboundRevision(*existing) {
+		writeError(w, http.StatusConflict, "此入站已被更新。请保留所需修改，刷新后重新打开编辑。")
+		return
+	}
+	mut, err := prepareInbound(req, existing)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	updated, err := cli.UpdateInbound(r.Context(), int(id), mut)
+	updated, err := cli.UpdateKnownInbound(r.Context(), *existing, mut)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "更新 3x-ui 入站失败: "+err.Error())
 		return
@@ -686,6 +703,9 @@ func (s *Server) handleAdminSetXUIInboundEnable(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	lock := &s.inboundEdits[uint(id)%uint(len(s.inboundEdits))]
+	lock.Lock()
+	defer lock.Unlock()
 	if err := cli.SetInboundEnable(r.Context(), int(id), req.Enable); err != nil {
 		writeError(w, http.StatusBadGateway, "切换入站启停状态失败: "+err.Error())
 		return

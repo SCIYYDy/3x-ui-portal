@@ -745,359 +745,12 @@
       </div>
     </section>
 
-    <!-- =========================================================
-         弹窗 1：新建 / 编辑 3x-ui 入站（含常用模板与低频字段折叠）
-         ========================================================= -->
-    <PanelModal
-      :visible="formModal.visible"
-      :title="formModal.editingId ? `编辑 3x-ui 入站 #${formModal.editingId}` : '添加入站'"
-      :dirty="isFormDirty"
-      :busy="saving"
-      :saved-message="formModal.savedMessage"
-      box-class="wide"
-      test-id="admin-inbound-form-modal"
-      @close="closeFormModal"
-    >
-      <div
-        v-if="formModal.editingId"
-        style="margin-bottom: 12px; padding: 8px 12px; border-radius: 6px; background: var(--primary-soft); color: var(--primary); font-size: 12.5px;"
-      >
-        提示：保存编辑时后端会自动保留该入站下现有的全部成员客户端，不会影响团队成员已有节点。
-      </div>
-
-      <!-- 常用模板选择（新建模式） -->
-      <div v-if="!formModal.editingId" class="inbound-template-section">
-        <div class="form-label" style="margin-bottom: 6px;">选择常用模板（切换模板会自动清理不相关协议残留字段）</div>
-        <div class="inbound-template-grid">
-          <button
-            v-for="tpl in INBOUND_TEMPLATES"
-            :key="tpl.key"
-            type="button"
-            class="inbound-template-btn"
-            :class="{ active: activeTemplate === tpl.key }"
-            :disabled="saving || formModal.createdWithoutId"
-            :data-template-key="tpl.key"
-            @click="applyInboundTemplate(tpl.key)"
-          >
-            <div class="inbound-template-head">
-              <strong>{{ tpl.label }}</strong>
-              <span class="badge" :class="tpl.badge === '直连' ? 'badge-success' : tpl.badge === 'CF' ? 'badge-purple' : 'badge-muted'">
-                {{ tpl.badge }}
-              </span>
-            </div>
-            <div class="inbound-template-desc">{{ tpl.description }}</div>
-          </button>
-        </div>
-      </div>
-
-      <div v-if="formModal.errorMessage" class="banner banner-danger" style="margin-bottom: 12px;">
-        {{ formModal.errorMessage }}
-      </div>
-
-      <form @submit.prevent="onSubmitForm">
-        <fieldset :disabled="saving || formModal.createdWithoutId" class="panel-form-fieldset">
-          <!-- 基本配置 -->
-          <div class="grid-3">
-            <div class="form-group">
-              <label class="form-label">备注 / 节点名称</label>
-              <input v-model="draft.remark" class="input" placeholder="例如：美国 REALITY 或 美国 WS-CF" />
-            </div>
-
-            <div class="form-group">
-              <label class="form-label">入站监听端口</label>
-              <div style="display: flex; gap: 6px;">
-                <input v-model.number="draft.port" type="number" min="1" max="65535" required class="input mono" />
-                <button type="button" class="btn btn-sm" style="height: 32px;" @click="randomizePort">随机</button>
-              </div>
-            </div>
-
-            <div class="form-group" style="display: flex; align-items: flex-end; gap: 10px; padding-bottom: 6px;">
-              <button
-                type="button"
-                role="switch"
-                class="ant-switch"
-                :class="{ 'is-checked': draft.enable }"
-                :aria-checked="draft.enable"
-                @click="draft.enable = !draft.enable"
-              >
-                <span class="ant-switch-handle" />
-              </button>
-              <span style="font-size: 13px; color: var(--text-secondary);">
-                {{ draft.enable ? '启用该入站' : '暂不启用' }}
-              </span>
-            </div>
-          </div>
-
-          <!-- 协议 / 传输 / 安全 -->
-          <div class="grid-3">
-            <div class="form-group">
-              <label class="form-label">协议</label>
-              <select v-model="draft.protocol" class="select" @change="onInboundProtocolChange">
-                <option value="vless">vless</option>
-                <option value="vmess">vmess</option>
-                <option value="trojan">trojan</option>
-                <option value="shadowsocks">shadowsocks</option>
-              </select>
-            </div>
-
-            <div class="form-group">
-              <label class="form-label">传输方式</label>
-              <select v-model="draft.network" class="select" @change="onInboundNetworkChange">
-                <option value="ws">WS (WebSocket)</option>
-                <option value="grpc">gRPC</option>
-                <option value="xhttp">XHTTP (SplitHTTP)</option>
-                <option value="tcp">TCP (RAW)</option>
-              </select>
-            </div>
-
-            <div class="form-group">
-              <label class="form-label">传输安全</label>
-              <select v-model="draft.security" class="select" @change="onInboundSecurityChange">
-                <option value="none">无（前置反代 TLS 时推荐）</option>
-                <option value="tls">TLS</option>
-                <option value="reality">REALITY</option>
-              </select>
-            </div>
-          </div>
-
-          <!-- Shadowsocks 专属参数 -->
-          <div
-            v-if="draft.protocol === 'shadowsocks'"
-            style="border-top: 1px solid var(--border-subtle); padding-top: 12px; margin-top: 4px;"
-          >
-            <div class="grid-2">
-              <div class="form-group">
-                <label class="form-label">Shadowsocks 加密方式</label>
-                <select v-model="draft.ss_method" class="select mono">
-                  <option value="aes-256-gcm">aes-256-gcm</option>
-                  <option value="aes-128-gcm">aes-128-gcm</option>
-                  <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
-                  <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
-                  <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label class="form-label">Shadowsocks 服务端密码</label>
-                <input v-model="draft.ss_password" class="input mono" placeholder="留空或填写主密码" />
-              </div>
-            </div>
-          </div>
-
-          <!-- 核心传输参数（仅展示当前传输方式必需项） -->
-          <div
-            v-if="draft.network !== 'tcp'"
-            style="border-top: 1px solid var(--border-subtle); padding-top: 12px; margin-top: 4px;"
-          >
-            <div v-if="draft.network === 'ws'" class="form-group">
-              <label class="form-label">WebSocket Path</label>
-              <input v-model="draft.ws_path" class="input mono" placeholder="/ws" />
-            </div>
-
-            <div v-else-if="draft.network === 'grpc'" class="form-group">
-              <label class="form-label">gRPC ServiceName</label>
-              <input v-model="draft.grpc_service_name" class="input mono" placeholder="例如：grpc-service" />
-            </div>
-
-            <div v-else-if="draft.network === 'xhttp'" class="form-group">
-              <label class="form-label">XHTTP Path</label>
-              <input v-model="draft.xhttp_path" class="input mono" placeholder="/xhttp" />
-            </div>
-          </div>
-
-          <!-- 核心安全参数（仅展示当前安全类型必需项） -->
-          <div
-            v-if="draft.security !== 'none'"
-            style="border-top: 1px solid var(--border-subtle); padding-top: 12px; margin-top: 4px;"
-          >
-            <div v-if="draft.security === 'tls'" class="form-group">
-              <label class="form-label">TLS SNI 域名</label>
-              <input v-model="draft.sni" class="input mono" placeholder="node.example.com" />
-            </div>
-
-            <div v-else-if="draft.security === 'reality'">
-              <div class="grid-2">
-                <div class="form-group">
-                  <label class="form-label">REALITY Dest（目标站:端口）</label>
-                  <input v-model="draft.reality_dest" class="input mono" placeholder="www.cloudflare.com:443" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label">ServerNames（逗号分隔）</label>
-                  <input v-model="draft.reality_server_names_text" class="input mono" placeholder="www.cloudflare.com" />
-                </div>
-              </div>
-              <div class="grid-2">
-                <div class="form-group">
-                  <label class="form-label">REALITY PrivateKey</label>
-                  <input v-model="draft.reality_private_key" class="input mono" placeholder="X25519 Private Key" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label">ShortIDs（逗号分隔）</label>
-                  <input v-model="draft.reality_short_ids_text" class="input mono" placeholder="例如：abcd1234" />
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 新建时同步配置 Portal 节点对接（可选） -->
-          <div
-            v-if="!formModal.editingId"
-            class="inbound-create-sync-box"
-          >
-            <div class="inbound-create-sync-head">
-              <strong>创建后同步 Portal 节点配置</strong>
-              <span class="form-hint" style="margin: 0;">仅保存在 Portal，不会修改 DNS / Nginx</span>
-            </div>
-
-            <div class="grid-3">
-              <div class="form-group" style="margin-bottom: 6px;">
-                <label class="form-label">对外接入模式</label>
-                <select v-model="draft.sync_mode" class="select" @change="onCreateSyncModeChange">
-                  <option value="unconfigured">暂不配置（稍后在列表中对接）</option>
-                  <option value="direct">直连（VPS 公网 IP / 域名）</option>
-                  <option value="cf_pool" :disabled="!createCanUseCF">
-                    CF 地址池（当前 {{ catalog.pool.addresses.length }} 个）{{ createCanUseCF ? '' : ' · 不适用' }}
-                  </option>
-                  <option value="cf_domain" :disabled="!createCanUseCF">
-                    CF 业务域名{{ createCanUseCF ? '' : ' · 不适用' }}
-                  </option>
-                </select>
-              </div>
-
-              <div v-if="draft.sync_mode !== 'unconfigured'" class="form-group" style="margin-bottom: 6px;">
-                <label class="form-label">
-                  {{ draft.sync_mode === 'direct' ? '对外直连地址' : 'CF 业务域名' }}
-                </label>
-                <input
-                  v-model="draft.sync_host"
-                  class="input mono"
-                  :placeholder="draft.sync_mode === 'direct' ? '例如：203.0.113.10 或 direct.example.com' : '例如：edge.example.com'"
-                />
-              </div>
-
-              <div v-if="draft.sync_mode !== 'unconfigured'" class="form-group" style="margin-bottom: 6px;">
-                <label class="form-label">对外端口</label>
-                <input
-                  v-model.number="draft.sync_port"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  class="input mono"
-                  :placeholder="draft.sync_mode === 'direct' ? '以实际对外端口为准' : '443'"
-                />
-              </div>
-            </div>
-
-            <div v-if="draft.sync_mode === 'direct'" class="form-hint" style="margin: 0;">
-              直连端口请按服务器实际开放端口填写；REALITY 模式自动保持 TLS 覆盖为「跟随入站」。
-            </div>
-            <div v-else-if="draft.sync_mode === 'cf_pool' && catalog.pool.addresses.length === 0" class="form-error">
-              当前 CF 地址池为空；创建后请前往「CF 地址池」添加地址，该节点才会变为套餐可选。
-            </div>
-          </div>
-
-          <!-- 低频技术字段（默认折叠，需要补值或微调时展开） -->
-          <details class="sub-fallback-details" style="margin-top: 10px;" :open="inboundAdvancedOpen" @toggle="inboundAdvancedOpen = ($event.target as HTMLDetailsElement).open">
-            <summary>低频技术字段与高级 JSON 覆盖（可选，默认跟随模板自动设置）</summary>
-            <div style="margin-top: 10px;">
-              <div class="grid-2">
-                <div class="form-group">
-                  <label class="form-label">监听地址（listen）</label>
-                  <input v-model="draft.listen" class="input mono" placeholder="留空监听全部，前置反代推荐 127.0.0.1" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label">入站总流量上限 GB（0 表示不限）</label>
-                  <input v-model.number="draft.total_gb" type="number" min="0" step="0.5" class="input" />
-                </div>
-              </div>
-
-              <div v-if="draft.network === 'ws'" class="form-group">
-                <label class="form-label">WebSocket Host（可选）</label>
-                <input v-model="draft.ws_host" class="input mono" placeholder="ws.example.com" />
-              </div>
-
-              <div v-if="draft.network === 'xhttp'" class="grid-2">
-                <div class="form-group">
-                  <label class="form-label">XHTTP Host（可选）</label>
-                  <input v-model="draft.xhttp_host" class="input mono" placeholder="cdn.example.com" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label">XHTTP Mode</label>
-                  <select v-model="draft.xhttp_mode" class="select mono">
-                    <option value="auto">auto</option>
-                    <option value="packet-up">packet-up</option>
-                    <option value="stream-up">stream-up</option>
-                    <option value="stream-one">stream-one</option>
-                  </select>
-                </div>
-              </div>
-
-              <div v-if="draft.security === 'tls'" class="grid-2">
-                <div class="form-group">
-                  <label class="form-label">公钥证书路径（Cert File）</label>
-                  <input v-model="draft.cert_file" class="input mono" placeholder="/root/cert/fullchain.pem" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label">私钥文件路径（Key File）</label>
-                  <input v-model="draft.key_file" class="input mono" placeholder="/root/cert/privkey.pem" />
-                </div>
-              </div>
-
-              <div v-if="draft.security === 'reality'" class="form-group">
-                <label class="form-label">最小客户端版本（minClientVer，留空在 Xray 26.7+ 可能拒绝 Mihomo）</label>
-                <input v-model="draft.reality_min_client_ver" class="input mono" placeholder="0.0.0" />
-              </div>
-
-              <div v-if="formModal.editingId" style="margin-bottom: 10px; display: flex; justify-content: flex-end;">
-                <button type="button" class="btn btn-sm" @click="fillCurrentRawJSON">
-                  填入当前原始 JSON 以便微调
-                </button>
-              </div>
-              <div class="form-group">
-                <label class="form-label">streamSettings JSON 覆盖</label>
-                <textarea
-                  v-model="draft.raw_stream_settings"
-                  class="textarea mono"
-                  style="min-height: 76px;"
-                  placeholder="留空则按上方传输/安全表单生成"
-                />
-              </div>
-              <div class="form-group">
-                <label class="form-label">settings JSON 覆盖（编辑时后端仍自动保留已有 clients）</label>
-                <textarea
-                  v-model="draft.raw_settings"
-                  class="textarea mono"
-                  style="min-height: 72px;"
-                  placeholder="留空则按协议自动生成"
-                />
-              </div>
-              <div class="form-group" style="margin-bottom: 0;">
-                <label class="form-label">sniffing JSON 覆盖</label>
-                <textarea
-                  v-model="draft.raw_sniffing"
-                  class="textarea mono"
-                  style="min-height: 60px;"
-                  placeholder="留空使用默认流量探测配置"
-                />
-              </div>
-            </div>
-          </details>
-
-          <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
-            <button class="btn btn-primary" :disabled="saving || formModal.createdWithoutId">
-              {{
-                saving
-                  ? '保存中...'
-                  : formModal.createdWithoutId
-                    ? '已创建（请关闭后重新进入编辑）'
-                    : formModal.editingId
-                      ? '保存修改'
-                      : '确认创建'
-              }}
-            </button>
-          </div>
-        </fieldset>
-      </form>
-    </PanelModal>
+    <InboundFormModal
+      v-if="inboundForm"
+      :source="inboundForm.source"
+      @close="inboundForm = null"
+      @saved="onInboundSaved"
+    />
 
     <!-- =========================================================
          弹窗 2：Portal 节点对接配置（PUT /api/admin/node-catalog/{id}）
@@ -1349,6 +1002,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import InboundFormModal from './InboundFormModal.vue'
 import PanelModal from '../PanelModal.vue'
 import { ApiError, apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
@@ -1361,10 +1015,9 @@ import type {
   XUIInboundSummary,
 } from '../../types'
 import { formatBytes, formatDate } from '../../utils/format'
-import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
+import { serializeBaseline } from '../../utils/panelCloseGuard'
 import {
   INBOUNDS_TABS,
-  INBOUND_TEMPLATES,
   applyNodeModeTransition,
   buildNodeConfigDraft,
   classifyAddressKind,
@@ -1373,7 +1026,6 @@ import {
   deduplicateCFAddresses,
   evaluateCFPoolRefreshGuard,
   evaluateCFPoolSaveGuard,
-  getInboundTemplate,
   getMissingNodeHints,
   getNextInboundsTabKeyForKeyboard,
   isRealityInbound,
@@ -1390,7 +1042,6 @@ import {
   validateAndBuildNodeCatalogPayload,
   validateCFPoolDraft,
   validateEndpointHost,
-  type InboundTemplateKey,
   type InboundsTabKey,
   type NodeConfigDraft,
 } from '../../utils/nodeCatalog'
@@ -1450,7 +1101,6 @@ let loadSeq = 0
 let inboundsLoadSeq = 0
 let catalogLoadSeq = 0
 const keyword = ref('')
-const saving = ref(false)
 const busyMap = reactive<Record<string, boolean>>({})
 const expandedInboundRows = reactive<Record<number, boolean>>({})
 
@@ -1876,7 +1526,7 @@ async function loadCatalog(force = false, forceResetPool = false) {
   }
 }
 
-async function loadAll(force = false) {
+async function loadAll(force = false, afterCreate = false) {
   const seq = ++loadSeq
   const ibSeq = ++inboundsLoadSeq
   const catSeq = ++catalogLoadSeq
@@ -1913,6 +1563,7 @@ async function loadAll(force = false) {
       inbounds.value = inboundsResult.value.inbounds || []
     } else {
       loadError.value = (inboundsResult.reason as any)?.message || '读取 3x-ui 入站列表失败'
+      if (afterCreate) loadError.value = `入站已创建，列表刷新失败。请刷新列表。 ${loadError.value}`
       showToast(loadError.value, 'error')
     }
   }
@@ -1931,440 +1582,27 @@ async function loadAll(force = false) {
   }
 }
 
-// --- Modal 1: Create / Edit 3x-ui Inbound ---
-const activeTemplate = ref<InboundTemplateKey>('direct_reality')
-const inboundAdvancedOpen = ref(false)
-
-const formModal = reactive<{
-  visible: boolean
-  editingId: number | null
-  editingSource: XUIInboundSummary | null
-  savedMessage: string
-  errorMessage: string
-  createdWithoutId: boolean
-}>({
-  visible: false,
-  editingId: null,
-  editingSource: null,
-  savedMessage: '',
-  errorMessage: '',
-  createdWithoutId: false,
-})
-const formCleanSnapshot = ref('')
-
-const draft = reactive({
-  remark: '',
-  enable: true,
-  listen: '',
-  port: 20000,
-  protocol: 'vless',
-  total_gb: 0,
-  expiry_time: 0,
-  network: 'tcp',
-  security: 'reality',
-  ws_path: '',
-  ws_host: '',
-  grpc_service_name: '',
-  xhttp_path: '',
-  xhttp_host: '',
-  xhttp_mode: 'auto',
-  sni: '',
-  cert_file: '',
-  key_file: '',
-  reality_dest: 'www.cloudflare.com:443',
-  reality_server_names_text: 'www.cloudflare.com',
-  reality_private_key: '',
-  reality_short_ids_text: '',
-  reality_min_client_ver: '0.0.0',
-  ss_method: 'aes-256-gcm',
-  ss_password: '',
-  raw_settings: '',
-  raw_stream_settings: '',
-  raw_sniffing: '',
-  // Create-time optional Portal node sync
-  sync_mode: 'direct' as NodeCatalogMode,
-  sync_host: '',
-  sync_port: 20000,
-})
-
-const createCanUseCF = computed(() =>
-  supportsCFMode({ network: draft.network, security: draft.security }),
-)
-
-function serializeDraft(): string {
-  return serializeBaseline({ ...draft })
-}
-
-const currentDraftSnapshot = computed(() => serializeDraft())
-
-const isFormDirty = computed(
-  () => formModal.visible && formCleanSnapshot.value !== '' && currentDraftSnapshot.value !== formCleanSnapshot.value,
-)
-
-watch(currentDraftSnapshot, (next, prev) => {
-  if (formModal.visible && prev && next !== prev && next !== formCleanSnapshot.value && formModal.savedMessage) {
-    formModal.savedMessage = ''
-  }
-})
-
-function closeFormModal() {
-  formModal.visible = false
-  formModal.savedMessage = ''
-  formModal.errorMessage = ''
-  formModal.createdWithoutId = false
-  formCleanSnapshot.value = ''
-}
-
-function randomizePort() {
-  const next = Math.floor(10000 + Math.random() * 50000)
-  draft.port = next
-  if (!formModal.editingId && draft.sync_mode === 'direct') {
-    draft.sync_port = next
-  }
-}
-
-function parseCSVList(raw: string): string[] {
-  return raw
-    .split(/[,，\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
-
-function applyInboundTemplate(key: InboundTemplateKey) {
-  activeTemplate.value = key
-  const tpl = getInboundTemplate(key)
-  const d = tpl.inboundDefaults
-  draft.protocol = d.protocol
-  draft.network = d.network
-  draft.security = d.security
-  draft.listen = d.listen
-  // Cleanly reset all protocol/transport fields to prevent cross-protocol residue
-  draft.ws_path = d.ws_path
-  draft.ws_host = d.ws_host
-  draft.grpc_service_name = d.grpc_service_name
-  draft.xhttp_path = d.xhttp_path
-  draft.xhttp_host = d.xhttp_host
-  draft.xhttp_mode = d.xhttp_mode
-  draft.sni = d.sni
-  draft.cert_file = d.cert_file
-  draft.key_file = d.key_file
-  draft.reality_dest = d.reality_dest
-  draft.reality_server_names_text = d.reality_server_names_text
-  draft.reality_min_client_ver = d.reality_min_client_ver
-  draft.reality_private_key = ''
-  draft.reality_short_ids_text = ''
-  draft.ss_method = 'aes-256-gcm'
-  draft.ss_password = ''
-  draft.sync_mode = tpl.defaultNodeMode
-  draft.sync_port = tpl.defaultPublicPort ?? draft.port
-  formModal.errorMessage = ''
-}
-
-function onInboundProtocolChange() {
-  if (draft.protocol !== 'shadowsocks') {
-    draft.ss_password = ''
-  }
-}
-
-function onInboundNetworkChange() {
-  if (draft.network !== 'ws') {
-    draft.ws_path = ''
-    draft.ws_host = ''
-  } else if (!draft.ws_path) {
-    draft.ws_path = '/ws'
-  }
-  if (draft.network !== 'grpc') {
-    draft.grpc_service_name = ''
-  }
-  if (draft.network !== 'xhttp') {
-    draft.xhttp_path = ''
-    draft.xhttp_host = ''
-  } else if (!draft.xhttp_path) {
-    draft.xhttp_path = '/xhttp'
-  }
-  if (!createCanUseCF.value && (draft.sync_mode === 'cf_pool' || draft.sync_mode === 'cf_domain')) {
-    draft.sync_mode = 'direct'
-    draft.sync_port = draft.port
-  }
-}
-
-function onInboundSecurityChange() {
-  if (draft.security !== 'tls') {
-    draft.sni = ''
-    draft.cert_file = ''
-    draft.key_file = ''
-  }
-  if (draft.security !== 'reality') {
-    draft.reality_dest = ''
-    draft.reality_server_names_text = ''
-    draft.reality_private_key = ''
-    draft.reality_short_ids_text = ''
-    draft.reality_min_client_ver = ''
-  } else {
-    if (!draft.reality_dest) draft.reality_dest = 'www.cloudflare.com:443'
-    if (!draft.reality_server_names_text) draft.reality_server_names_text = 'www.cloudflare.com'
-    if (!draft.reality_min_client_ver) draft.reality_min_client_ver = '0.0.0'
-    if (draft.sync_mode === 'cf_pool' || draft.sync_mode === 'cf_domain') {
-      draft.sync_mode = 'direct'
-      draft.sync_port = draft.port
-    }
-  }
-}
-
-function onCreateSyncModeChange() {
-  if (draft.sync_mode === 'cf_pool' || draft.sync_mode === 'cf_domain') {
-    draft.sync_port = 443
-  } else if (draft.sync_mode === 'direct') {
-    draft.sync_port = draft.port
-  }
-}
+const inboundForm = ref<{ source: XUIInboundSummary | null } | null>(null)
 
 function openCreate() {
-  formModal.editingId = null
-  formModal.editingSource = null
-  formModal.savedMessage = ''
-  formModal.errorMessage = ''
-  formModal.createdWithoutId = false
-  inboundAdvancedOpen.value = false
-  draft.remark = ''
-  draft.enable = true
-  draft.total_gb = 0
-  draft.expiry_time = 0
-  draft.raw_settings = ''
-  draft.raw_stream_settings = ''
-  draft.raw_sniffing = ''
-  draft.sync_host = ''
-  randomizePort()
-  applyInboundTemplate('direct_reality')
-  formCleanSnapshot.value = serializeDraft()
-  formModal.visible = true
+  inboundForm.value = { source: null }
 }
 
-function openEdit(ib: XUIInboundSummary) {
-  formModal.editingId = ib.id
-  formModal.editingSource = ib
-  formModal.savedMessage = ''
-  formModal.errorMessage = ''
-  formModal.createdWithoutId = false
-  inboundAdvancedOpen.value = false
-  draft.remark = ib.remark || ''
-  draft.enable = ib.enable
-  draft.listen = ib.listen || ''
-  draft.port = ib.port
-  draft.protocol = (ib.protocol || 'vless').toLowerCase()
-  draft.total_gb = ib.total && ib.total > 0 ? Number((ib.total / 1024 ** 3).toFixed(2)) : 0
-  draft.expiry_time = ib.expiry_time || 0
-  draft.network = (ib.network || 'tcp').toLowerCase()
-  draft.security = (ib.security || 'none').toLowerCase()
-  draft.ws_path = draft.network === 'ws' ? ib.ws_path || '/' : ''
-  draft.ws_host = draft.network === 'ws' ? ib.ws_host || '' : ''
-  draft.grpc_service_name = draft.network === 'grpc' ? ib.grpc_service_name || '' : ''
-  draft.xhttp_path = draft.network === 'xhttp' ? ib.xhttp_path || '/' : ''
-  draft.xhttp_host = draft.network === 'xhttp' ? ib.xhttp_host || '' : ''
-  draft.xhttp_mode = ib.xhttp_mode || 'auto'
-  draft.sni = draft.security === 'tls' ? ib.sni || '' : ''
-  draft.cert_file = draft.security === 'tls' ? ib.cert_file || '' : ''
-  draft.key_file = draft.security === 'tls' ? ib.key_file || '' : ''
-  draft.reality_dest = draft.security === 'reality' ? ib.reality_dest || '' : ''
-  draft.reality_server_names_text = draft.security === 'reality' ? (ib.reality_server_names || []).join(', ') : ''
-  draft.reality_private_key = draft.security === 'reality' ? ib.reality_private_key || '' : ''
-  draft.reality_short_ids_text = draft.security === 'reality' ? (ib.reality_short_ids || []).join(', ') : ''
-  draft.reality_min_client_ver = draft.security === 'reality' ? ib.reality_min_client_ver || '' : ''
-  draft.ss_method = ib.ss_method || 'aes-256-gcm'
-  draft.ss_password = draft.protocol === 'shadowsocks' ? ib.ss_password || '' : ''
-  draft.raw_settings = ''
-  draft.raw_stream_settings = ''
-  draft.raw_sniffing = ''
-  draft.sync_mode = 'unconfigured'
-  draft.sync_host = ''
-  draft.sync_port = ib.port
-  formCleanSnapshot.value = serializeDraft()
-  formModal.visible = true
+function openEdit(inbound: XUIInboundSummary) {
+  inboundForm.value = { source: inbound }
 }
 
-function prettyJSON(raw?: string): string {
-  if (!raw || !raw.trim()) return ''
-  try {
-    return JSON.stringify(JSON.parse(raw), null, 2)
-  } catch {
-    return raw
-  }
-}
-
-function fillCurrentRawJSON() {
-  const src = formModal.editingSource
-  if (!src) return
-  draft.raw_stream_settings = prettyJSON(src.raw_stream_settings)
-  draft.raw_settings = prettyJSON(src.raw_settings)
-  draft.raw_sniffing = prettyJSON(src.raw_sniffing)
-}
-
-function validateOptionalJSON(val: string, label: string): boolean {
-  const t = val.trim()
-  if (!t) return true
-  try {
-    const parsed = JSON.parse(t)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      formModal.errorMessage = `${label} 必须是 JSON 对象`
-      showToast(formModal.errorMessage, 'error')
-      inboundAdvancedOpen.value = true
-      return false
+function onInboundSaved(created: boolean, inbound?: XUIInboundSummary) {
+  if (created) {
+    inboundForm.value = null
+    if (inbound?.id && !inbounds.value.some((row) => row.id === inbound.id)) {
+      inbounds.value = [...inbounds.value, inbound]
     }
-    return true
-  } catch {
-    formModal.errorMessage = `${label} 不是合法的 JSON 格式`
-    showToast(formModal.errorMessage, 'error')
-    inboundAdvancedOpen.value = true
-    return false
+    showToast('入站已创建，Portal 节点未配置')
+  } else {
+    showToast('入站已保存')
   }
-}
-
-async function onSubmitForm() {
-  if (saving.value) return
-  if (!formModal.editingId && formModal.createdWithoutId) {
-    showToast('入站已创建但未返回入站 ID，请点击右上角 × 关闭后从列表重新进入编辑', 'info')
-    return
-  }
-  formModal.errorMessage = ''
-  formModal.savedMessage = ''
-
-  if (
-    !validateOptionalJSON(draft.raw_stream_settings, 'streamSettings') ||
-    !validateOptionalJSON(draft.raw_settings, 'settings') ||
-    !validateOptionalJSON(draft.raw_sniffing, 'sniffing')
-  ) {
-    return
-  }
-
-  // Validate create-time node sync fields before calling 3x-ui create
-  const wantsSyncNode = !formModal.editingId && draft.sync_mode !== 'unconfigured'
-  if (wantsSyncNode) {
-    if ((draft.sync_mode === 'cf_pool' || draft.sync_mode === 'cf_domain') && !createCanUseCF.value) {
-      formModal.errorMessage = 'REALITY 或原生 TCP 入站不可经 Cloudflare 代理，请改为直连或暂不配置'
-      showToast(formModal.errorMessage, 'error')
-      return
-    }
-    const hostErr = validateEndpointHost(draft.sync_host)
-    if (hostErr) {
-      formModal.errorMessage = hostErr
-      showToast(hostErr, 'error')
-      return
-    }
-    const sp = Number(draft.sync_port)
-    if (!Number.isFinite(sp) || !Number.isInteger(sp) || sp < 1 || sp > 65535) {
-      formModal.errorMessage = '对外端口必须为 1 至 65535 之间的整数'
-      showToast(formModal.errorMessage, 'error')
-      return
-    }
-  }
-
-  const submittedSnapshot = serializeDraft()
-  const payload = {
-    remark: draft.remark.trim(),
-    enable: draft.enable,
-    listen: draft.listen.trim(),
-    port: Number(draft.port),
-    protocol: draft.protocol,
-    total: draft.total_gb > 0 ? Math.round(draft.total_gb * 1024 ** 3) : 0,
-    expiry_time: draft.expiry_time || 0,
-    network: draft.network,
-    security: draft.security,
-    ws_path: draft.network === 'ws' ? draft.ws_path.trim() : '',
-    ws_host: draft.network === 'ws' ? draft.ws_host.trim() : '',
-    grpc_service_name: draft.network === 'grpc' ? draft.grpc_service_name.trim() : '',
-    xhttp_path: draft.network === 'xhttp' ? draft.xhttp_path.trim() : '',
-    xhttp_host: draft.network === 'xhttp' ? draft.xhttp_host.trim() : '',
-    xhttp_mode: draft.network === 'xhttp' ? draft.xhttp_mode : '',
-    sni: draft.security === 'tls' ? draft.sni.trim() : '',
-    cert_file: draft.security === 'tls' ? draft.cert_file.trim() : '',
-    key_file: draft.security === 'tls' ? draft.key_file.trim() : '',
-    reality_dest: draft.security === 'reality' ? draft.reality_dest.trim() : '',
-    reality_server_names: draft.security === 'reality' ? parseCSVList(draft.reality_server_names_text) : [],
-    reality_private_key: draft.security === 'reality' ? draft.reality_private_key.trim() : '',
-    reality_short_ids: draft.security === 'reality' ? parseCSVList(draft.reality_short_ids_text) : [],
-    reality_min_client_ver: draft.security === 'reality' ? draft.reality_min_client_ver.trim() : '',
-    ss_method: draft.protocol === 'shadowsocks' ? draft.ss_method : '',
-    ss_password: draft.protocol === 'shadowsocks' ? draft.ss_password.trim() : '',
-    raw_settings: draft.raw_settings.trim(),
-    raw_stream_settings: draft.raw_stream_settings.trim(),
-    raw_sniffing: draft.raw_sniffing.trim(),
-  }
-
-  saving.value = true
-  try {
-    if (formModal.editingId) {
-      const res = await apiPut<{ status: string; inbound?: XUIInboundSummary }>(
-        `/api/admin/xui/inbounds/${formModal.editingId}`,
-        payload,
-      )
-      if (res?.inbound) {
-        formModal.editingSource = res.inbound
-      }
-      formCleanSnapshot.value = submittedSnapshot
-      if (serializeDraft() === submittedSnapshot) {
-        formModal.savedMessage = `入站 #${formModal.editingId} 已保存，可继续编辑或点击右上角 × 关闭`
-      }
-      showToast('入站已更新（已保留原客户端列表）')
-      await loadAll(true)
-    } else {
-      const res = await apiPost<{ status: string; inbound?: XUIInboundSummary }>('/api/admin/xui/inbounds', payload)
-      if (isReliableEntityId(res?.inbound?.id)) {
-        const createdId = res.inbound.id
-        formModal.editingId = createdId
-        formModal.editingSource = res.inbound
-
-        if (wantsSyncNode) {
-          const tpl = getInboundTemplate(activeTemplate.value)
-          const overrides: Record<string, string> = {}
-          if (draft.security === 'reality' && tpl.inboundDefaults.flow) {
-            overrides.flow = tpl.inboundDefaults.flow
-          } else if (draft.security === 'none' && (draft.sync_mode === 'cf_pool' || draft.sync_mode === 'cf_domain')) {
-            overrides.tls_override = 'tls'
-          }
-          try {
-            await apiPut(`/api/admin/node-catalog/${createdId}`, {
-              name: draft.remark.trim() || `入站 #${createdId}`,
-              mode: draft.sync_mode,
-              host: draft.sync_host.trim(),
-              port: Number(draft.sync_port),
-              ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
-            })
-            formCleanSnapshot.value = serializeDraft()
-            formModal.savedMessage = `入站 #${createdId} 已创建并同步 Portal 节点配置，继续修改并保存将更新此入站`
-            showToast('入站已创建并同步节点配置')
-          } catch (syncErr: any) {
-            const msg = `3x-ui 入站 #${createdId} 已创建，但同步 Portal 节点配置失败：${syncErr?.message || '未知错误'}（请稍后在列表点击「对接节点」补齐）`
-            formModal.errorMessage = msg
-            formCleanSnapshot.value = serializeDraft()
-            showToast(msg, 'error')
-          }
-        } else {
-          formCleanSnapshot.value = submittedSnapshot
-          if (serializeDraft() === submittedSnapshot) {
-            formModal.savedMessage = `入站 #${createdId} 已创建，继续修改并保存将更新此入站`
-          }
-          showToast('入站已创建')
-        }
-      } else {
-        // 3x-ui may return 201 without inbound object/ID: never guess by port; lock further POST/PUT safely.
-        formModal.createdWithoutId = true
-        formCleanSnapshot.value = submittedSnapshot
-        if (serializeDraft() === submittedSnapshot) {
-          formModal.savedMessage = wantsSyncNode
-            ? '入站已创建，但 3x-ui 未返回入站 ID，未能自动同步节点配置；请点击右上角 × 关闭后从列表点击「对接节点」'
-            : '入站已创建，但 3x-ui 未返回入站 ID；为防重复创建或误改其他入站，请点击右上角 × 关闭后从列表重新进入编辑'
-        }
-        showToast('入站已创建（未返回入站 ID，请关闭后从列表重新进入编辑）')
-      }
-      await loadAll(true)
-    }
-  } catch (err: any) {
-    const msg = err?.message || '保存入站失败'
-    formModal.errorMessage = msg
-    showToast(msg, 'error')
-  } finally {
-    saving.value = false
-  }
+  void loadAll(true, created)
 }
 
 // --- Modal 2: Portal Node Config (PUT /api/admin/node-catalog/{id}) ---

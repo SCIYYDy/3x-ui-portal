@@ -295,6 +295,8 @@ export interface DownloadItem {
 }
 
 export interface XUIInboundSummary {
+  edit_revision?: string
+  panel_options?: Record<string, unknown>
   id: number
   remark: string
   protocol: string

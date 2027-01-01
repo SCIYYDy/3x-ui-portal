@@ -889,3 +889,16 @@ func TestParseInboundNodeAndRealityMinClientVerMerge(t *testing.T) {
 		t.Fatalf("expected non-reality stream to be untouched, got: %s", got)
 	}
 }
+
+func TestInboundSettingsPreserveLiveWireGuardPeers(t *testing.T) {
+	original := `{"peers":[{"publicKey":"fixture","custom":9007199254740993}],"clients":[],"mtu":1420}`
+	patch := `{"peers":[],"clients":[{"email":"stale"}],"mtu":1360}`
+	got := xui.MergeInboundSettingsPreservingClients(original, patch)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(got), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["peers"]) != `[{"publicKey":"fixture","custom":9007199254740993}]` || string(fields["clients"]) != "[]" || string(fields["mtu"]) != "1360" {
+		t.Fatal("tunnel membership or counters changed during settings edit")
+	}
+}

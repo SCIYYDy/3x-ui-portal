@@ -7,7 +7,6 @@ import type { NodeCatalogItem, XUIInboundSummary } from '../src/types.ts'
 import {
   DEFAULT_INBOUNDS_TAB,
   INBOUNDS_TABS,
-  INBOUND_TEMPLATES,
   applyNodeModeTransition,
   buildNodeConfigDraft,
   classifyAddressKind,
@@ -15,7 +14,6 @@ import {
   deduplicateCFAddresses,
   evaluateCFPoolRefreshGuard,
   evaluateCFPoolSaveGuard,
-  getInboundTemplate,
   getMissingNodeHints,
   getNextInboundsTabKeyForKeyboard,
   mergeCFAddresses,
@@ -76,30 +74,6 @@ test('Inbounds tabs strictly have two pages (入站列表 / CF 地址池) with s
   assert.equal(getNextInboundsTabKeyForKeyboard(0, 'Enter'), null)
 })
 
-test('Inbound templates cover direct REALITY and CF WS/gRPC/XHTTP without cross-protocol residue', () => {
-  const keys = INBOUND_TEMPLATES.map((t) => t.key)
-  assert.deepEqual(keys, ['direct_reality', 'cf_ws', 'cf_grpc', 'cf_xhttp', 'custom'])
-
-  const reality = getInboundTemplate('direct_reality')
-  assert.equal(reality.defaultNodeMode, 'direct')
-  assert.equal(reality.defaultPublicPort, null) // follows actual port, never hardcoded
-  assert.equal(reality.inboundDefaults.security, 'reality')
-  assert.equal(reality.inboundDefaults.tls_override, '')
-  assert.equal(reality.inboundDefaults.ws_path, '')
-  assert.equal(reality.inboundDefaults.grpc_service_name, '')
-
-  const grpc = getInboundTemplate('cf_grpc')
-  assert.equal(grpc.defaultNodeMode, 'cf_pool')
-  assert.equal(grpc.defaultPublicPort, 443)
-  assert.equal(grpc.inboundDefaults.network, 'grpc')
-  assert.equal(grpc.inboundDefaults.ws_path, '')
-  assert.equal(grpc.inboundDefaults.xhttp_path, '')
-
-  const xhttp = getInboundTemplate('cf_xhttp')
-  assert.equal(xhttp.inboundDefaults.network, 'xhttp')
-  assert.equal(xhttp.inboundDefaults.xhttp_path, '/xhttp')
-  assert.equal(xhttp.inboundDefaults.grpc_service_name, '')
-})
 
 test('REALITY inbound blocks CF modes and never allows tls_override=tls', () => {
   const realityInbound = makeInbound({

@@ -44,37 +44,39 @@ type ClientTraffic struct {
 }
 
 type Inbound struct {
-	ID             int             `json:"id"`
-	Up             int64           `json:"up"`
-	Down           int64           `json:"down"`
-	Total          int64           `json:"total"`
-	Remark         string          `json:"remark"`
-	Enable         bool            `json:"enable"`
-	ExpiryTime     int64           `json:"expiryTime"`
-	Listen         string          `json:"listen"`
-	Port           int             `json:"port"`
-	Protocol       string          `json:"protocol"`
-	Settings       string          `json:"settings"`
-	StreamSettings string          `json:"streamSettings"`
-	Sniffing       string          `json:"sniffing"`
-	Tag            string          `json:"tag"`
-	ClientStats    []ClientTraffic `json:"clientStats"`
+	PanelOptions   map[string]json.RawMessage `json:"-"`
+	ID             int                        `json:"id"`
+	Up             int64                      `json:"up"`
+	Down           int64                      `json:"down"`
+	Total          int64                      `json:"total"`
+	Remark         string                     `json:"remark"`
+	Enable         bool                       `json:"enable"`
+	ExpiryTime     int64                      `json:"expiryTime"`
+	Listen         string                     `json:"listen"`
+	Port           int                        `json:"port"`
+	Protocol       string                     `json:"protocol"`
+	Settings       string                     `json:"settings"`
+	StreamSettings string                     `json:"streamSettings"`
+	Sniffing       string                     `json:"sniffing"`
+	Tag            string                     `json:"tag"`
+	ClientStats    []ClientTraffic            `json:"clientStats"`
 }
 
 // InboundMutation is the payload sent to 3x-ui /panel/api/inbounds/add and /update/:id.
 type InboundMutation struct {
-	Up             int64  `json:"up"`
-	Down           int64  `json:"down"`
-	Total          int64  `json:"total"`
-	Remark         string `json:"remark"`
-	Enable         bool   `json:"enable"`
-	ExpiryTime     int64  `json:"expiryTime"`
-	Listen         string `json:"listen"`
-	Port           int    `json:"port"`
-	Protocol       string `json:"protocol"`
-	Settings       string `json:"settings"`
-	StreamSettings string `json:"streamSettings"`
-	Sniffing       string `json:"sniffing"`
+	PanelOptions   map[string]json.RawMessage `json:"-"`
+	Up             int64                      `json:"up"`
+	Down           int64                      `json:"down"`
+	Total          int64                      `json:"total"`
+	Remark         string                     `json:"remark"`
+	Enable         bool                       `json:"enable"`
+	ExpiryTime     int64                      `json:"expiryTime"`
+	Listen         string                     `json:"listen"`
+	Port           int                        `json:"port"`
+	Protocol       string                     `json:"protocol"`
+	Settings       string                     `json:"settings"`
+	StreamSettings string                     `json:"streamSettings"`
+	Sniffing       string                     `json:"sniffing"`
 }
 
 // UnmarshalJSON supports both 3x-ui v2 (settings/streamSettings/sniffing encoded as JSON strings)
@@ -100,6 +102,11 @@ func (in *Inbound) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	in.PanelOptions = InboundPanelOptions(fields)
 	in.ID = raw.ID
 	in.Up = raw.Up
 	in.Down = raw.Down
@@ -468,50 +475,31 @@ func decodeOptionalInboundObj(raw json.RawMessage) (*Inbound, error) {
 	return &in, nil
 }
 
-// MergeInboundSettingsPreservingClients merges existing settings.clients into newSettingsJSON
+// MergeInboundSettingsPreservingClients merges existing clients and WireGuard peers into newSettingsJSON
 // so updating an inbound never accidentally wipes out existing members' clients.
 func MergeInboundSettingsPreservingClients(existingSettingsJSON, newSettingsJSON string) string {
-	var existingMap map[string]any
-	if strings.TrimSpace(existingSettingsJSON) != "" {
-		_ = json.Unmarshal([]byte(existingSettingsJSON), &existingMap)
+	if strings.TrimSpace(newSettingsJSON) == "" {
+		return existingSettingsJSON
 	}
-	var existingClients []any
-	if existingMap != nil {
-		if rawClients, ok := existingMap["clients"]; ok {
-			if slice, ok := rawClients.([]any); ok && len(slice) > 0 {
-				existingClients = slice
-			}
-		}
+	var existing, next map[string]json.RawMessage
+	if json.Unmarshal([]byte(newSettingsJSON), &next) != nil || next == nil {
+		return existingSettingsJSON
 	}
-
-	var newMap map[string]any
-	if strings.TrimSpace(newSettingsJSON) != "" {
-		if err := json.Unmarshal([]byte(newSettingsJSON), &newMap); err != nil {
-			// If newSettingsJSON cannot be parsed as a JSON object, fall back to existing.
-			if existingSettingsJSON != "" {
-				return existingSettingsJSON
-			}
-			return newSettingsJSON
-		}
-	}
-	if newMap == nil {
-		newMap = make(map[string]any)
-		for k, v := range existingMap {
-			newMap[k] = v
-		}
-	}
-
-	if len(existingClients) > 0 {
-		newMap["clients"] = existingClients
-	} else if _, exists := newMap["clients"]; !exists {
-		newMap["clients"] = []any{}
-	}
-
-	b, err := json.Marshal(newMap)
-	if err != nil {
+	if json.Unmarshal([]byte(existingSettingsJSON), &existing) != nil {
 		return newSettingsJSON
 	}
-	return string(b)
+	for _, field := range []string{"clients", "peers"} {
+		if members, ok := existing[field]; ok {
+			next[field] = members
+		} else {
+			delete(next, field)
+		}
+	}
+	result, err := json.Marshal(next)
+	if err != nil {
+		return existingSettingsJSON
+	}
+	return string(result)
 }
 
 // MergeInboundStreamSettingsPreservingReality preserves an existing inbound's configured
@@ -556,7 +544,7 @@ func MergeInboundStreamSettingsPreservingReality(existingStreamJSON, newStreamJS
 }
 
 func (c *Client) AddInbound(ctx context.Context, mut InboundMutation) (*Inbound, error) {
-	if strings.TrimSpace(mut.Sniffing) == "" {
+	if InboundSupportsSniffing(mut.Protocol) && strings.TrimSpace(mut.Sniffing) == "" {
 		mut.Sniffing = defaultInboundSniffing
 	}
 	env, err := c.doJSON(ctx, http.MethodPost, "/panel/api/inbounds/add", mut)
@@ -566,7 +554,9 @@ func (c *Client) AddInbound(ctx context.Context, mut InboundMutation) (*Inbound,
 	if !env.Success {
 		return nil, fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
 	}
-	return decodeOptionalInboundObj(env.Obj)
+	// The upstream confirmed its write even when its optional response projection is absent or malformed.
+	inbound, _ := decodeOptionalInboundObj(env.Obj)
+	return inbound, nil
 }
 
 // UpdateInbound updates an existing inbound while strictly preserving its existing settings.clients.
@@ -575,19 +565,28 @@ func (c *Client) UpdateInbound(ctx context.Context, id int, mut InboundMutation)
 	if err != nil {
 		return nil, err
 	}
+	return c.UpdateKnownInbound(ctx, *existing, mut)
+}
+
+func (c *Client) UpdateKnownInbound(ctx context.Context, existing Inbound, mut InboundMutation) (*Inbound, error) {
+	id := existing.ID
+	options := InboundPanelOptions(existing.PanelOptions)
+	for key, value := range mut.PanelOptions {
+		options[key] = value
+	}
+	mut.PanelOptions = options
+	// Legacy panels expect the clients on every update. v3.13 also accepts
+	// this form and reconciles membership against the live database row.
 	mut.Settings = MergeInboundSettingsPreservingClients(existing.Settings, mut.Settings)
 	if strings.TrimSpace(mut.StreamSettings) == "" {
 		mut.StreamSettings = existing.StreamSettings
 	} else {
 		mut.StreamSettings = MergeInboundStreamSettingsPreservingReality(existing.StreamSettings, mut.StreamSettings)
 	}
-	if strings.TrimSpace(mut.Sniffing) == "" {
-		if strings.TrimSpace(existing.Sniffing) != "" {
-			mut.Sniffing = existing.Sniffing
-		} else {
-			mut.Sniffing = defaultInboundSniffing
-		}
+	if mut.Sniffing == "" {
+		mut.Sniffing = existing.Sniffing
 	}
+
 	if mut.Up == 0 && existing.Up > 0 {
 		mut.Up = existing.Up
 	}
@@ -603,7 +602,9 @@ func (c *Client) UpdateInbound(ctx context.Context, id int, mut InboundMutation)
 	if !env.Success {
 		return nil, fmt.Errorf("%w: %s", ErrAPIError, env.Msg)
 	}
-	return decodeOptionalInboundObj(env.Obj)
+	// The upstream confirmed its write even when its optional response projection is absent or malformed.
+	inbound, _ := decodeOptionalInboundObj(env.Obj)
+	return inbound, nil
 }
 
 func (c *Client) SetInboundEnable(ctx context.Context, id int, enable bool) error {
@@ -628,6 +629,7 @@ func (c *Client) SetInboundEnable(ctx context.Context, id int, enable bool) erro
 		return err
 	}
 	mut := InboundMutation{
+		PanelOptions:   existing.PanelOptions,
 		Up:             existing.Up,
 		Down:           existing.Down,
 		Total:          existing.Total,
@@ -641,7 +643,7 @@ func (c *Client) SetInboundEnable(ctx context.Context, id int, enable bool) erro
 		StreamSettings: existing.StreamSettings,
 		Sniffing:       existing.Sniffing,
 	}
-	if strings.TrimSpace(mut.Sniffing) == "" {
+	if InboundSupportsSniffing(mut.Protocol) && strings.TrimSpace(mut.Sniffing) == "" {
 		mut.Sniffing = defaultInboundSniffing
 	}
 	path := fmt.Sprintf("/panel/api/inbounds/update/%d", id)
