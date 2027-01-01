@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { invalidateForMutation } from '../src/api/cache.ts'
 import { buildSourceChange, checkPoolPreview, protectLastAddress, readPoolSnapshot, rebaseField, type PoolPreview } from '../src/utils/cfPool.ts'
-import { applyNodeModeTransition, buildNodeConfigDraft, distributionFor, validateAndBuildNodeCatalogPayload } from '../src/utils/nodeCatalog.ts'
+import { applyNodeModeTransition, buildNodeConfigDraft, distributionFor, switchNodeDraftMode, validateAndBuildNodeCatalogPayload } from '../src/utils/nodeCatalog.ts'
 import { confirmedPlanUpdate, validatePlanPreviewResponse, type PlanSubmitPayload } from '../src/utils/planEditor.ts'
 import type { NodeCatalogItem, XUIInboundSummary } from '../src/types.ts'
 
@@ -80,6 +80,24 @@ test('Trojan plaintext origins require a TLS endpoint for direct and CF subscrip
       }
     }
   }
+})
+
+test('switching between CF and direct restores each endpoint including TLS, port and SNI', () => {
+  const origin = { ...inbound, protocol: 'trojan' }
+  const draft = buildNodeConfigDraft(origin, { ...legacy, mode: 'direct', port: 443 })
+  const saved = {}
+  const original = { ...draft }
+  switchNodeDraftMode(draft, 'cf_domain', origin, saved)
+  assert.equal(draft.tls_override, 'tls')
+  assert.equal(draft.host, '')
+  draft.sni = 'edge.example.org'
+  draft.port = 8443
+  switchNodeDraftMode(draft, 'direct', origin, saved)
+  assert.deepEqual(draft, original)
+  assert.equal(validateAndBuildNodeCatalogPayload(draft, origin).valid, false)
+  switchNodeDraftMode(draft, 'cf_pool', origin, saved)
+  assert.equal(draft.port, 8443)
+  assert.equal(draft.sni, 'edge.example.org')
 })
 
 test('only explicit legacy conversion requires complete server-side before/after lists and member count', () => {

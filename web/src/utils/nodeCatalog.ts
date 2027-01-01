@@ -495,6 +495,22 @@ export function applyNodeModeTransition(
   }
 }
 
+export type EndpointDrafts = Partial<Record<'cf' | 'direct', NodeConfigDraft>>
+
+export function switchNodeDraftMode(draft: NodeConfigDraft, mode: NodeCatalogMode, inbound: XUIInboundSummary, saved: EndpointDrafts) {
+  if (draft.mode === mode) return
+  if (draft.mode !== 'unconfigured') saved[isCFMode(draft.mode) ? 'cf' : 'direct'] = { ...draft }
+  if (mode === 'unconfigured') {
+    draft.mode = mode
+    return
+  }
+  const name = draft.name
+  const previous = saved[isCFMode(mode) ? 'cf' : 'direct']
+  const next = previous ? { ...previous, mode } : buildNodeConfigDraft(inbound, null)
+  if (!previous) applyNodeModeTransition(next, mode, inbound)
+  Object.assign(draft, next, { name })
+}
+
 export function getMissingNodeHints(
   draft: NodeConfigDraft,
   inbound: XUIInboundSummary,

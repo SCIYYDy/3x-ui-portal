@@ -77,12 +77,10 @@
           <div class="summary-label">CF 地址池</div>
           <div class="summary-value">
             <span>{{ catalog.pool.addresses.length }}</span>
-            <span class="summary-value-unit">地址 · {{ catalog.pool.ref_count }} 引用</span>
+            <span class="summary-value-unit">个已启用地址</span>
           </div>
           <div class="summary-sub">
-            <button type="button" class="text-action-btn" @click="selectTab('pool')">
-              管理地址池 →
-            </button>
+            {{ catalog.pool.ref_count }} 条入站引用
           </div>
         </div>
       </div>
@@ -644,7 +642,9 @@ import {
   normalizeNodeCatalogResponse,
   parseInboundsTab,
   previewNodeCountForMode,
+  switchNodeDraftMode,
   validateAndBuildNodeCatalogPayload,
+  type EndpointDrafts,
   type InboundsTabKey,
   type NodeConfigDraft,
 } from '../../utils/nodeCatalog'
@@ -956,8 +956,7 @@ const nodeItem = computed(() => catalogById.value.get(nodeConfigModal.inbound?.i
 const nodeCapability = computed(() => nodeConfigModal.inbound && distributionFor(nodeConfigModal.inbound, nodeItem.value))
 const nodeIsShadowsocks = computed(() => ['ss', 'shadowsocks'].includes(nodeConfigModal.inbound?.protocol.toLowerCase() || ''))
 const nodeConfigCanUseCF = computed(() => nodeCapability.value?.kind === 'cf')
-let directHost = ''
-let cfHost = ''
+let endpointDrafts: EndpointDrafts = {}
 const nodeConfigNetwork = computed(() => (nodeConfigModal.inbound?.network || 'tcp').toLowerCase())
 const nodeDraftCheck = computed(() => nodeConfigModal.inbound
   ? validateAndBuildNodeCatalogPayload(nodeDraft, nodeConfigModal.inbound, catalog.value.pool.default_cf_domain, nodeItem.value)
@@ -982,8 +981,7 @@ function openNodeConfig(ib: XUIInboundSummary) {
   nodeConfigModal.errorMessage = ''
   Object.assign(nodeDraft, built)
   nodeOverridesOpen.value = false
-  directHost = built.mode === 'direct' ? built.host : ''
-  cfHost = isCFMode(built.mode) ? built.host : ''
+  endpointDrafts = {}
   nodeConfigCleanSnapshot.value = serializeNodeDraft()
   nodeConfigModal.visible = true
 }
@@ -999,10 +997,7 @@ function closeNodeConfigModal() {
 function onNodeConfigModeChange(nextMode: NodeCatalogMode) {
   if (!nodeConfigModal.inbound) return
   nodeConfigModal.errorMessage = ''
-  if (nodeDraft.mode === 'direct') directHost = nodeDraft.host
-  if (isCFMode(nodeDraft.mode)) cfHost = nodeDraft.host
-  applyNodeModeTransition(nodeDraft, nextMode, nodeConfigModal.inbound)
-  nodeDraft.host = nextMode === 'direct' ? directHost : cfHost
+  switchNodeDraftMode(nodeDraft, nextMode, nodeConfigModal.inbound, endpointDrafts)
 }
 
 async function onSaveNodeConfig() {

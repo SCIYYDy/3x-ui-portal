@@ -348,6 +348,7 @@ test('AdminInboundsTab static audit: two tabs only, no ISP ranking/fake speed te
   assert.equal(pool.includes('apiPut'), false)
   assert.equal(pool.includes('/api/admin/cf-pool/refresh'), false)
   assert.equal(src.includes('前往套餐管理'), false)
+  assert.equal(src.includes('管理地址池 →'), false)
   assert.equal(pool.includes('返回入站列表'), false)
   assert.ok(src.includes('inbounds-summary-strip'), 'must use compact 2x2 mobile summary strip class')
   assert.ok(src.includes('btn-inbound-details-'), 'must provide mobile collapsible details toggle for low-frequency columns')
