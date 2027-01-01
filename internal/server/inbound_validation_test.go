@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,8 @@ import (
 func TestInboundValidationBeforeUpstreamWrite(t *testing.T) {
 	mock := newInboundTestMockXUI()
 	mock.inbounds[0].Port = 0 // An imported ordinary listener with an old zero port.
+	mock.inbounds[0].StreamSettings = `{"method":"ws","wsSettings":{"path":"/before"},"sockopt":{"tcpKeepAliveIdle":41},"extension":{"keep":true}}`
+	mock.inbounds[1].StreamSettings = `{"network":"xhttp","xhttpSettings":{"mode":"stream-one","extra":{"downloadSettings":{}}}}`
 	var writes atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -42,6 +45,42 @@ func TestInboundValidationBeforeUpstreamWrite(t *testing.T) {
 		check("PUT", api+"/1", p, 400, "downloadSettings")
 		p["raw_stream_settings"] = strings.Replace(p["raw_stream_settings"].(string), "stream-one", "auto", 1)
 		check("POST", api, p, 201, "")
+	}
+	// Raw overrides on both the old flat API and the native form must use the
+	// effective wire configuration before the panel receives a write.
+	for _, native := range []bool{true, false} {
+		p["native"] = native
+		for _, tc := range []struct{ stream, issue string }{
+			{`{"network":"xhttp","XHTTPSettings":{"Mode":"stream-one","Extra":{"DownloadSettings":{}}}}`, "downloadSettings"},
+			{`{"network":"ws","splithttpSettings":{"mode":"stream-one","downloadSettings":{}}}`, "downloadSettings"},
+			{`{"network":"xhttp","xhttpSettings":{"mode":"auto","extra":[]}}`, "extra"},
+		} {
+			p["raw_stream_settings"] = tc.stream
+			check("POST", api, p, 400, tc.issue)
+			check("PUT", api+"/1", p, 400, tc.issue)
+		}
+		for _, extra := range []string{"null", "{}", `{"mode":"stream-one"}`} {
+			p["raw_stream_settings"] = `{"network":"xhttp","xhttpSettings":{"mode":"stream-one","downloadSettings":{},"extra":` + extra + `}}`
+			check("POST", api, p, 201, "")
+		}
+	}
+	// Metadata-only editing revalidates an imported XHTTP configuration.
+	meta := map[string]any{"protocol": "vless", "native": true, "port": 18443, "remark": "renamed"}
+	check("PUT", api+"/2", meta, 400, "downloadSettings")
+	flat := map[string]any{"protocol": "trojan", "network": "grpc", "listen": "127.0.0.1", "port": 0}
+	check("PUT", api+"/1", flat, 400, "监听端口")
+	flat["protocol"] = "vless"
+	check("PUT", api+"/1", flat, 200, "")
+	mock.mu.Lock()
+	updated := mock.inbounds[0]
+	mock.mu.Unlock()
+	var stream map[string]any
+	if err := json.Unmarshal([]byte(updated.StreamSettings), &stream); err != nil {
+		t.Fatal(err)
+	}
+	if stream["network"] != "grpc" || stream["grpcSettings"] == nil || stream["wsSettings"] != nil || stream["method"] != nil ||
+		stream["sockopt"] == nil || stream["extension"] == nil || !strings.Contains(updated.Settings, "existing-uuid-1") || !strings.Contains(updated.Settings, "existing-uuid-2") {
+		t.Fatal("changing legacy WS to gRPC lost shared settings or retained WS options")
 	}
 	p = inboundCases()[0].payload(102)
 	for _, listen := range []string{"", "*", "0.0.0.0", "127.0.0.1", "::", "::1"} {

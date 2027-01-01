@@ -182,11 +182,16 @@ export function switchNetwork(draft: InboundDraft, network: string) {
   // Switch only the transport slice. Sockopt, unrelated masks and unknown
   // top-level extensions belong to the stream, not to the previous transport.
   const previous = stream.method ?? stream.network ?? draft.network
-  for (const n of [...networks(draft.protocol), previous, 'raw', 'splithttp']) delete stream[n + 'Settings']
+  const transportKeys = new Set(
+    [...networks(draft.protocol), previous, 'raw', 'splithttp'].map((name) => name.toLowerCase() + 'settings'),
+  )
+  for (const key of Object.keys(stream)) {
+    if (transportKeys.has(key.toLowerCase())) delete stream[key]
+  }
   delete stream.method
   stream.network = network
   stream[network + 'Settings'] = defaults[network + 'Settings']
-  if (network !== 'xdrive') {
+  if (previous === 'xdrive' && network !== 'xdrive') {
     delete stream.address
     delete stream.port
   }
@@ -253,20 +258,28 @@ export function switchSecurity(draft: InboundDraft, security: string) {
   clearInactiveFallbacks(draft)
 }
 
-export function minimumInboundPort(listen: string, baseline?: Pick<InboundDraft, 'port' | 'listen'>) {
-  const address = listen.trim()
+export function minimumInboundPort(draft: InboundDraft, baseline?: InboundDraft) {
+  const address = draft.listen.trim()
   // Editing an unrelated field must not rewrite an imported zero-port row.
-  if (baseline?.port === 0 && baseline.listen.trim() === address) return 0
+  if (baseline?.port === 0 && baseline.listen.trim() === address && draft.protocol === baseline.protocol) return 0
   return address.startsWith('/') || address.startsWith('@') ? 0 : 1
 }
 
 export function xhttpDownloadError(stream: JsonObject | null): string {
-  if (!stream || canonicalNetwork(stream.method ?? stream.network) !== 'xhttp') return ''
-  const xhttp = stream.xhttpSettings ?? stream.splithttpSettings
-  if (xhttp?.mode !== 'stream-one') return ''
-  // Xray's wrapped form takes host, path and mode from the outer object.
-  const cfg = typeof xhttp.extra === 'object' && !Array.isArray(xhttp.extra) ? xhttp.extra : xhttp
-  return cfg?.downloadSettings != null
+  // Go decodes Xray's JSON tags case-insensitively, including advanced edits.
+  const lowerKeys = (obj: JsonObject) =>
+    Object.fromEntries(Object.entries(obj).map(([key, value]) => [key.toLowerCase(), value]))
+  const fields = lowerKeys(stream ?? {})
+  const raw = fields.xhttpsettings ?? fields.splithttpsettings
+  if (raw == null) return ''
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'xhttpSettings 需要 JSON 对象'
+  const xhttp = lowerKeys(raw)
+  const extra = xhttp.extra
+  if (extra != null && (typeof extra !== 'object' || Array.isArray(extra)))
+    return 'xhttpSettings.extra 需要 JSON 对象或 null'
+  // Even an empty or null wrapper replaces the outer downloadSettings.
+  const effective = extra === undefined ? xhttp : lowerKeys(extra ?? {})
+  return xhttp.mode === 'stream-one' && effective.downloadsettings != null
     ? 'xhttpSettings.downloadSettings 与 stream-one 不兼容。请选择其他 XHTTP 模式，或移除独立下载配置。'
     : ''
 }
@@ -282,7 +295,7 @@ export function buildPayload(draft: InboundDraft, baseline?: InboundDraft) {
     )
       throw Error('streamSettings 中的传输与安全模式必须与表单选择一致')
   }
-  const min = minimumInboundPort(draft.listen, baseline)
+  const min = minimumInboundPort(draft, baseline)
   if (!Number.isInteger(draft.port) || draft.port < min || draft.port > 65535)
     throw Error('监听端口必须为 ' + min + ' 至 65535 的整数')
   const issue = xhttpDownloadError(stream)

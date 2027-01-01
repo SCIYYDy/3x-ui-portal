@@ -204,7 +204,7 @@ function parsed(raw: string) {
 const settingsObj = computed(() => parsed(draft.settings))
 const streamObj = computed(() => parsed(draft.stream))
 const portMinimum = computed(() =>
-  minimumInboundPort(draft.listen, props.source ? baseline.value : undefined),
+  minimumInboundPort(draft, props.source ? baseline.value : undefined),
 )
 const downloadError = computed(() => xhttpDownloadError(streamObj.value))
 const protocolList = computed(() => [...new Set([...protocols, draft.protocol])])

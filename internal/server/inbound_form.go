@@ -156,9 +156,11 @@ func prepareInbound(req adminInboundRequest, existing *xui.Inbound) (xui.Inbound
 	if mut.Total < 0 {
 		return mut, errors.New("总流量不能为负")
 	}
+	if err := validateXHTTPDownload(mut.StreamSettings); err != nil {
+		return mut, err
+	}
 	if existing != nil && req.Native && req.RawSettings == "" && req.RawStreamSettings == "" && req.RawSniffing == "" {
-		stream, _ := readObject(mut.StreamSettings)
-		return mut, validateXHTTPDownload(stream)
+		return mut, nil
 	}
 	settings, err := readObject(mut.Settings)
 	if err != nil {
@@ -213,6 +215,13 @@ func mergeLegacyObject(oldRaw, newRaw string, override, stream bool) string {
 		return newRaw
 	}
 	if stream {
+		// The flat request supplies network. Older panel snapshots also use method.
+		if method := textField(old, "method"); method != "" {
+			if method != textField(next, "network") {
+				delete(old, method+"Settings")
+			}
+			delete(old, "method")
+		}
 		for _, key := range []string{"network", "security"} {
 			if v := textField(old, key); v != "" && v != textField(next, key) {
 				delete(old, v+"Settings")
@@ -252,39 +261,47 @@ func mergeLegacyObject(oldRaw, newRaw string, override, stream bool) string {
 	return string(b)
 }
 
-func validateXHTTPDownload(stream inboundObject) error {
-	network := textField(stream, "method")
-	if network == "" {
-		network = textField(stream, "network")
-	}
-	if network != "xhttp" && network != "splithttp" {
+func validateXHTTPDownload(raw string) error {
+	if raw == "" {
 		return nil
 	}
-	cfg := objField(stream, "xhttpSettings")
+	// Decode the same wire fields as Xray, including case-insensitive JSON
+	// names and the older splithttpSettings alias. Both can appear in advanced JSON.
+	type xhttpConfig struct {
+		Mode             string           `json:"mode"`
+		Extra            json.RawMessage  `json:"extra"`
+		DownloadSettings *json.RawMessage `json:"downloadSettings"`
+	}
+	var stream struct {
+		XHTTP     *xhttpConfig `json:"xhttpSettings"`
+		SplitHTTP *xhttpConfig `json:"splithttpSettings"`
+	}
+	if err := json.Unmarshal([]byte(raw), &stream); err != nil {
+		return fmt.Errorf("streamSettings: %w", err)
+	}
+	cfg := stream.XHTTP
 	if cfg == nil {
-		cfg = objField(stream, "splithttpSettings")
+		cfg = stream.SplitHTTP
 	}
-	if textField(cfg, "mode") != "stream-one" {
+	if cfg == nil {
 		return nil
 	}
-	if extra, present := cfg["extra"]; present {
-		if extra == nil {
-			return nil
+	download := cfg.DownloadSettings
+	if cfg.Extra != nil {
+		// extra replaces the outer transport options except host, path and mode.
+		var wrapped xhttpConfig
+		if err := json.Unmarshal(cfg.Extra, &wrapped); err != nil {
+			return errors.New("xhttpSettings.extra 需要 JSON 对象或 null")
 		}
-		if wrapped, ok := extra.(map[string]any); ok {
-			cfg = wrapped
-		}
+		download = wrapped.DownloadSettings
 	}
-	if cfg["downloadSettings"] != nil {
+	if cfg.Mode == "stream-one" && download != nil {
 		return errors.New("xhttpSettings.downloadSettings 与 stream-one 不兼容")
 	}
 	return nil
 }
 
 func checkInboundStream(protocol string, settings, stream inboundObject, native bool) error {
-	if err := validateXHTTPDownload(stream); err != nil {
-		return err
-	}
 	options, ok := inboundCombinations[protocol]
 	if !ok {
 		return fmt.Errorf("未知的入站协议 %q", protocol)

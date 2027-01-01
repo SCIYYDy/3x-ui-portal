@@ -107,19 +107,23 @@ test('WS to gRPC and back preserves common stream fields and drops only obsolete
   switchNetwork(draft, 'ws')
   switchSecurity(draft, 'tls')
   const stream = objectFrom(draft.stream)
+  stream.address = 'shared.example.org'
+  stream.port = 8443
   stream.sockopt = { tcpKeepAliveIdle: 41 }
   stream.qaStream = { nested: [false, 17] }
   stream.finalmask = { tcp: [{ type: 'custom' }], udp: [{ type: 'custom-udp' }] }
-  stream.wsSettings.headers = { Old: 'header' }
+  stream.WSSettings = { ...stream.wsSettings, headers: { Old: 'header' } }
+  delete stream.wsSettings
   stream.tlsSettings.alpn = ['custom', 'h2']
   stream.tlsSettings.certificates = [{ certificateFile: '/a', keyFile: '/b' }]
   draft.stream = JSON.stringify(stream)
   switchNetwork(draft, 'grpc')
   const grpc = objectFrom(buildPayload(draft).raw_stream_settings)
   assert.equal(grpc.wsSettings, undefined)
+  assert.equal(grpc.WSSettings, undefined)
   assert.deepEqual(grpc.grpcSettings, {})
   assert.deepEqual(grpc.tlsSettings, stream.tlsSettings)
-  for (const key of ['sockopt', 'qaStream', 'finalmask']) assert.deepEqual(grpc[key], stream[key])
+  for (const key of ['sockopt', 'qaStream', 'finalmask', 'address', 'port']) assert.deepEqual(grpc[key], stream[key])
   switchNetwork(draft, 'ws')
   const ws = objectFrom(draft.stream)
   assert.equal(ws.grpcSettings, undefined)
@@ -160,12 +164,32 @@ test('XHTTP flat and wrapped download settings reject stream-one and stay editab
   assert.doesNotThrow(() => buildPayload(draft))
 })
 
+test('advanced JSON validates the effective Xray download block without rewriting it', () => {
+  const draft = makeDraft(null)
+  switchNetwork(draft, 'xhttp')
+  for (const extra of [null, {}, { mode: 'stream-one' }]) {
+    const raw = { mode: 'stream-one', downloadSettings: {}, extra }
+    draft.stream = JSON.stringify({ network: 'xhttp', xhttpSettings: raw })
+    assert.deepEqual(JSON.parse(buildPayload(draft).raw_stream_settings).xhttpSettings, raw)
+  }
+  for (const extra of [[], 'invalid', false]) {
+    draft.stream = JSON.stringify({ network: 'xhttp', xhttpSettings: { mode: 'auto', extra } })
+    assert.throws(() => buildPayload(draft), /extra/)
+  }
+  draft.stream = JSON.stringify({ network: 'xhttp', XHTTPSettings: { Mode: 'stream-one', Extra: { DownloadSettings: {} } } })
+  assert.throws(() => buildPayload(draft), /downloadSettings/)
+  switchNetwork(draft, 'ws')
+  draft.stream = JSON.stringify({ network: 'ws', splithttpSettings: { mode: 'stream-one', downloadSettings: {} } })
+  assert.throws(() => buildPayload(draft), /downloadSettings/)
+})
+
 test('port zero is limited to Unix listeners and unchanged imported zero-port endpoints', () => {
   const draft = makeDraft(null)
   for (const listen of ['', '*', '0.0.0.0', '127.0.0.1', '::', '::1']) {
     Object.assign(draft, { listen, port: 0 })
     assert.throws(() => buildPayload(draft), /监听端口/)
     const old = { ...draft }
+    assert.throws(() => buildPayload({ ...draft, protocol: 'trojan' }, old), /监听端口/)
     assert.equal(buildPayload({ ...draft, remark: 'renamed' }, old).port, 0)
     assert.throws(() => buildPayload({ ...draft, listen: '192.0.2.5' }, old), /监听端口/)
     for (const port of [1, 65535]) assert.equal(buildPayload({ ...draft, port }).port, port)
