@@ -1093,9 +1093,13 @@ func ResolvePlanBindingsForInbounds(ctx context.Context, st *store.Store, plan m
 		return expanded
 	}
 
+	return legacyBindingsForInbounds(plan.InboundBindings, inbounds, inboundsKnown)
+}
+
+func legacyBindingsForInbounds(bindings []model.PlanInboundBinding, inbounds []xui.Inbound, inboundsKnown bool) []model.PlanInboundBinding {
 	if !inboundsKnown {
-		out := make([]model.PlanInboundBinding, len(plan.InboundBindings))
-		copy(out, plan.InboundBindings)
+		out := make([]model.PlanInboundBinding, len(bindings))
+		copy(out, bindings)
 		return out
 	}
 
@@ -1103,8 +1107,8 @@ func ResolvePlanBindingsForInbounds(ctx context.Context, st *store.Store, plan m
 	for _, in := range inbounds {
 		inMap[in.ID] = in
 	}
-	out := make([]model.PlanInboundBinding, 0, len(plan.InboundBindings))
-	for _, b := range plan.InboundBindings {
+	out := make([]model.PlanInboundBinding, 0, len(bindings))
+	for _, b := range bindings {
 		in, ok := inMap[b.InboundID]
 		if !ok || !in.Enable || !hasSubscriptionFormat(in.Protocol) {
 			continue

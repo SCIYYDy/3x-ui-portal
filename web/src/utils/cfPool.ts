@@ -24,7 +24,7 @@ export interface PoolPreview {
   affected_inbounds: number
   affected_plans: number
   plans: { plan_id: number; name: string; before_nodes: number; after_nodes: number
-    total_members?: number; published_affected?: boolean
+    total_members?: number; published_affected?: boolean; published_before_nodes?: number
     member_groups?: { members: number; before_nodes: number; after_nodes: number }[]
   }[]
   diff: PoolDiff

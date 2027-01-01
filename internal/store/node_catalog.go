@@ -253,10 +253,11 @@ func poolPlanRowsTx(ctx context.Context, tx *sql.Tx) ([]PlanRowSnapshot, error) 
 		return plans, err
 	}
 	// Membership is checked once per bound user while SQLite holds the snapshot.
-	syncedPlan := map[int64]int64{}
+	type membership struct{ planID, userID int64 }
+	synced := map[membership]bool{}
 	for pid, state := range states {
 		for _, uid := range state.SyncedUserIDs {
-			syncedPlan[uid] = pid
+			synced[membership{pid, uid}] = true
 		}
 	}
 	byID := make(map[int64]*PlanRowSnapshot, len(states))
@@ -279,7 +280,7 @@ func poolPlanRowsTx(ctx context.Context, tx *sql.Tx) ([]PlanRowSnapshot, error) 
 		if row == nil {
 			continue
 		}
-		ids := states[pid].effectiveMemberPlan(uid, syncedPlan[uid] == pid).NodeIDs
+		ids := states[pid].effectiveMemberPlan(uid, synced[membership{pid, uid}]).NodeIDs
 		group := slices.IndexFunc(row.MemberScopes, func(g PlanMemberScope) bool { return slices.Equal(g.NodeIDs, ids) })
 		if group < 0 {
 			group = len(row.MemberScopes)

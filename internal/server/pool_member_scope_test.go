@@ -70,7 +70,7 @@ func TestPoolReviewMemberScopeAndColdStatus(t *testing.T) {
 		t.Fatalf("missing deduplicated reference: %+v", review)
 	}
 	imp := review.Plans[0]
-	if imp.TotalMembers != 2 || imp.PublishedAffected || !reflect.DeepEqual(imp.MemberGroups, []nodecatalog.MemberImpact{{Members: 1, BeforeNodes: 7, AfterNodes: 5}}) {
+	if imp.PublishedBeforeNodes == nil || *imp.PublishedBeforeNodes != 1 || imp.TotalMembers != 2 || imp.PublishedAffected || !reflect.DeepEqual(imp.MemberGroups, []nodecatalog.MemberImpact{{Members: 1, BeforeNodes: 7, AfterNodes: 5}}) {
 		t.Fatalf("affected cohort: %+v", imp)
 	}
 	// Same number of affected members, different person. EffectivePlanForUser
@@ -123,4 +123,27 @@ func TestPoolReviewMemberScopeAndColdStatus(t *testing.T) {
 	if !reflect.DeepEqual(after, stored) || !reflect.DeepEqual(p, saved) {
 		t.Fatal("pool edit overwrote historical plan or frozen checkpoint")
 	}
+	// A published catalog selection and a different in-flight selection share
+	// the same plan ID. Show both deltas but project only the published row.
+	saved.NodeIDs = []int{1}
+	if _, err = e.store.UpdatePlan(ctx, saved); err != nil {
+		t.Fatal(err)
+	}
+	final := preview(map[string]any{"action": "toggle", "address": "198.51.100.99", "enabled": false})
+	if final.AffectedPlans != 1 || len(final.Plans) != 1 || final.Pool.PlanRefCount != 1 {
+		t.Fatalf("duplicate published plan: %+v", final)
+	}
+	both := final.Plans[0]
+	if !both.PublishedAffected || both.BeforeNodes != 2 || both.AfterNodes != 1 || !reflect.DeepEqual(both.MemberGroups, []nodecatalog.MemberImpact{{Members: 1, BeforeNodes: 5, AfterNodes: 3}}) {
+		t.Fatalf("published/member deltas: %+v", both)
+	}
+	apply(final, 200)
+	projected, _ := e.store.GetPlan(ctx, p.ID)
+	frozen, _ := e.store.GetPlanSyncState(ctx, p.ID)
+	if len(projected.InboundBindings) != 1 || !reflect.DeepEqual(frozen, stored) {
+		t.Fatal("wrote wrong projection")
+	}
+	pool, _ := e.store.GetCFPool(ctx)
+	api("POST", path+"/preview", map[string]any{"action": "delete", "address": "198.51.100.11", "revision": pool.Revision}, 409, nil)
+
 }

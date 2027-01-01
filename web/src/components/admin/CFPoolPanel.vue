@@ -102,7 +102,7 @@
           <span>{{ plan.name }} <small>#{{ plan.plan_id }}</small></span>
           <div>
             <div v-if="!plan.total_members || plan.published_affected">{{ plan.total_members ? '已发布套餐 · ' : '' }}{{ plan.before_nodes }} → {{ plan.after_nodes }} 个节点{{ plan.before_nodes === plan.after_nodes ? '（连接参数变更）' : '' }}</div>
-            <div v-else>已发布套餐保留原配置</div>
+            <div v-else>已发布套餐保留原配置<span v-if="plan.published_before_nodes != null"> · {{ plan.published_before_nodes }} 个节点</span></div>
             <div v-for="(group, i) in plan.member_groups" :key="i">{{ group.members }} / {{ plan.total_members }} 名成员 · {{ group.before_nodes }} → {{ group.after_nodes }} 个节点{{ group.before_nodes === group.after_nodes ? '（连接参数变更）' : '' }}</div>
           </div>
         </div>

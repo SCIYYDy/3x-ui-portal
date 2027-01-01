@@ -50,13 +50,14 @@ type MemberImpact struct {
 	AfterNodes  int `json:"after_nodes"`
 }
 type PlanImpact struct {
-	MemberGroups      []MemberImpact `json:"member_groups,omitempty"`
-	TotalMembers      int            `json:"total_members,omitempty"`
-	PublishedAffected bool           `json:"published_affected,omitempty"`
-	PlanID            int64          `json:"plan_id"`
-	Name              string         `json:"name"`
-	BeforeNodes       int            `json:"before_nodes"`
-	AfterNodes        int            `json:"after_nodes"`
+	PublishedBeforeNodes *int           `json:"published_before_nodes,omitempty"`
+	MemberGroups         []MemberImpact `json:"member_groups,omitempty"`
+	TotalMembers         int            `json:"total_members,omitempty"`
+	PublishedAffected    bool           `json:"published_affected,omitempty"`
+	PlanID               int64          `json:"plan_id"`
+	Name                 string         `json:"name"`
+	BeforeNodes          int            `json:"before_nodes"`
+	AfterNodes           int            `json:"after_nodes"`
 }
 type PoolReview struct {
 	PreviewID        string       `json:"preview_id,omitempty"`
@@ -330,6 +331,13 @@ func reviewPool(before, next model.CFPool, cat model.NodeCatalog, rows []store.P
 			_ = enc.Encode([]any{p.ID, scope.MemberIDs, scope.NodeIDs, prev, nextBindings})
 		}
 		if impact.PublishedAffected || len(impact.MemberGroups) > 0 {
+			if impact.TotalMembers > 0 {
+				publishedCount := len(old)
+				if len(p.NodeIDs) == 0 {
+					publishedCount = len(legacyBindingsForInbounds(p.InboundBindings, inbounds, known))
+				}
+				impact.PublishedBeforeNodes = &publishedCount
+			}
 			review.Plans = append(review.Plans, impact)
 			_ = enc.Encode(impact)
 		}
