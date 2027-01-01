@@ -136,6 +136,7 @@ test('Node config payload strips cross-protocol fields and validates hosts/ports
   const hints = getMissingNodeHints(draft, grpcInbound, 0)
   assert.equal(hints.length, 3)
 
+  draft.inherit_cf_domain = false
   // Host with scheme or port is rejected
   draft.host = 'https://edge.example.com'
   assert.equal(validateAndBuildNodeCatalogPayload(draft, grpcInbound).valid, false)
@@ -153,6 +154,7 @@ test('Node config payload strips cross-protocol fields and validates hosts/ports
     name: 'US-gRPC',
     mode: 'cf_pool',
     host: 'edge.example.com',
+    inherit_cf_domain: false,
     port: 443,
     overrides: {
       grpc_service_name: 'my-grpc',
@@ -339,19 +341,18 @@ test('AdminInboundsTab static audit: two tabs only, no ISP ranking/fake speed te
   assert.equal(src.includes('三网测速'), false, 'v1 must not include three-ISP speed ranking')
   assert.equal(src.includes('Mbps'), false, 'v1 must not include fake speed metrics')
   assert.ok(src.includes('/api/admin/node-catalog'), 'must integrate node-catalog endpoint')
-  assert.ok(src.includes('/api/admin/cf-pool'), 'must integrate cf-pool endpoint')
-  assert.ok(src.includes('/api/admin/cf-pool/refresh'), 'must integrate cf-pool refresh endpoint')
-  assert.ok(src.includes('hasUnappliedPoolBatchInput'), 'must track unapplied batch address input as dirty')
-  assert.ok(src.includes('evaluateCFPoolRefreshGuard('), 'must guard manual refresh against unsaved edits/inputs')
-  assert.ok(src.includes('evaluateCFPoolSaveGuard('), 'must guard save against unapplied single/batch inputs')
-  const refreshFn = src.slice(src.indexOf('async function onRefreshPool('), src.indexOf('// --- Catalog / Table computed ---'))
-  assert.equal(refreshFn.includes('onSavePool('), false, 'onRefreshPool must NEVER implicitly call onSavePool / PUT')
+  const pool = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/CFPoolPanel.vue'), 'utf8')
+  assert.ok(pool.includes('/api/admin/cf-pool/preview'))
+  assert.ok(pool.includes('/api/admin/cf-pool/apply'))
+  assert.equal(pool.includes('apiPut'), false)
+  assert.equal(pool.includes('/api/admin/cf-pool/refresh'), false)
+  assert.equal(src.includes('前往套餐管理'), false)
+  assert.equal(pool.includes('返回入站列表'), false)
   assert.ok(src.includes('inbounds-summary-strip'), 'must use compact 2x2 mobile summary strip class')
   assert.ok(src.includes('btn-inbound-details-'), 'must provide mobile collapsible details toggle for low-frequency columns')
-  assert.ok(src.includes('classifyCFPoolAddressOrigin('), 'must attribute manual vs source pool addresses')
-  assert.ok(src.includes('err.status === 409'), 'must explicitly handle 409 source-switch conflict on pool refresh')
-  assert.ok(src.includes('pool-projection-pending-banner'), 'must surface projection_pending recovery banner')
-  assert.ok(src.includes('shouldShowPoolActionErrorBanner('), 'must deduplicate overlapping pool error banners')
+  assert.ok(pool.includes('e.status === 409'))
+  assert.ok(pool.includes('pool-projection-pending-banner'))
+  assert.ok(pool.includes('pool.last_error !== error'))
 })
 
 test('CF pool attribution, HTTPS-only source URL, projection status normalization, error dedup, and node overrides draft', () => {

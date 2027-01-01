@@ -462,7 +462,7 @@ test('AdminPlansTab static audit: hides legacy manual binding form, enforces pre
   assert.ok(src.includes('@submit.prevent="onFormSubmit"'), 'form submit must dispatch through onFormSubmit guard')
   assert.ok(src.includes('if (saveAsNewOpen.value) return'), 'onSave must refuse original PUT while in save-as-new mode')
   assert.ok(src.includes('/api/admin/plans/${targetId}/preview'), 'must call plan preview endpoint')
-  assert.ok(src.includes('validatePlanPreviewResponse(res)'), 'must strictly validate preview payload completeness')
+  assert.ok(src.includes('validatePlanPreviewResponse(res, converting.value)'), 'must strictly validate preview payload completeness')
   assert.ok(src.includes('evaluateOriginalPlanSaveGate('), 'must gate original PUT against matched preview')
   assert.ok(src.includes('apiPost<{ plan?: Plan }>(\'/api/admin/plans\', payload)'), 'save-as-new must POST to /api/admin/plans')
   assert.ok(src.includes('createdId !== sourceEditingId'), 'save-as-new must reject returning the original plan ID')

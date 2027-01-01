@@ -259,7 +259,8 @@ test('Portal-wide review guard audit: in-flight locks, no port guessing, unappli
   const inboundForm = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/InboundFormModal.vue'), 'utf8')
   assert.ok(inboundForm.includes('if (saving.value) return'), 'create/edit prevents concurrent submission')
   assert.ok(inbounds.includes('if (nodeConfigModal.saving || !nodeConfigModal.inbound) return'), 'AdminInboundsTab node config must enforce in-flight mutex')
-  assert.ok(inbounds.includes('hasUnappliedPoolBatchInput'), 'AdminInboundsTab must track unapplied CF pool batch input as dirty')
+  const pool = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/admin/CFPoolPanel.vue'), 'utf8')
+  assert.ok(pool.includes('!!manual.value.trim() || domainDirty.value || sourceDirty.value'), 'Pool tab must track all unapplied input as dirty')
   assert.ok(inbounds.includes('<fieldset :disabled='), 'AdminInboundsTab must lock form controls during submit')
 
   // Plans must keep unapplied save-as-new input independent of main save clean baseline and guard create/save mutexes

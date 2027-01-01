@@ -98,6 +98,7 @@ export interface SiteSettings {
 }
 
 export interface PlanInboundBinding {
+  grpc_authority?: string
   inbound_id: number
   remark: string
   public_host: string
@@ -128,7 +129,13 @@ export interface Plan {
 
 export type NodeCatalogMode = 'direct' | 'cf_domain' | 'cf_pool' | 'unconfigured'
 
+export type Distribution = 'direct' | 'cf' | 'unsupported'
+
 export interface NodeCatalogItem {
+  distribution?: Distribution
+  distribution_reason?: string
+  effective_cf_domain?: string
+  inherit_cf_domain?: boolean
   inbound_id: number
   name: string
   mode: NodeCatalogMode
@@ -146,7 +153,18 @@ export interface NodeCatalogItem {
   ref_count?: number
 }
 
+export interface CFPoolEntry {
+  address: string
+  manual: boolean
+  source: boolean
+  enabled: boolean
+  deleted: boolean
+}
+
 export interface CFPoolConfig {
+  entries?: CFPoolEntry[]
+  revision?: number
+  default_cf_domain?: string
   addresses: string[]
   source_url: string
   auto_refresh: boolean
@@ -167,6 +185,7 @@ export interface NodeCatalogResponse {
 }
 
 export interface NodeCatalogUpdatePayload {
+  inherit_cf_domain?: boolean
   name: string
   mode: NodeCatalogMode
   host: string
@@ -182,6 +201,11 @@ export interface CFPoolUpdatePayload {
 }
 
 export interface PlanPreviewResponse {
+  conversion_preview_id?: string
+  before_bindings?: PlanInboundBinding[]
+  after_bindings?: PlanInboundBinding[]
+  before_nodes?: number
+  after_nodes?: number
   affected_users: number
   over_quota_users: number
   added_inbound_ids: number[]

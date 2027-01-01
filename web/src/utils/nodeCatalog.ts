@@ -111,6 +111,9 @@ export function normalizeCFPoolConfig(p: Partial<CFPoolConfig> | null | undefine
   const cleanList = (arr: unknown): string[] =>
     Array.isArray(arr) ? arr.map((a) => String(a).trim()).filter(Boolean) : []
   return {
+    revision: p?.revision,
+    default_cf_domain: p?.default_cf_domain || '',
+    entries: p?.entries,
     addresses: cleanList(p?.addresses),
     source_url: p?.source_url || '',
     auto_refresh: Boolean(p?.auto_refresh),
@@ -136,6 +139,10 @@ export function normalizeNodeCatalogResponse(raw: Partial<NodeCatalogResponse> |
         inbound_id: Number(n.inbound_id) || 0,
         name: n.name || '',
         mode: (n.mode || 'unconfigured') as NodeCatalogMode,
+        distribution: n.distribution,
+        distribution_reason: n.distribution_reason,
+        inherit_cf_domain: n.inherit_cf_domain,
+        effective_cf_domain: n.effective_cf_domain,
         host: n.host || '',
         port: Number(n.port) || 0,
         enabled: Boolean(n.enabled),
@@ -376,7 +383,35 @@ export function validateCFPoolDraft(
   return { valid: true, error: '' }
 }
 
+export function isCFMode(mode: NodeCatalogMode) {
+  return mode === 'cf_domain' || mode === 'cf_pool'
+}
+
+export function distributionFor(inbound: XUIInboundSummary, node?: NodeCatalogItem | null) {
+  if (node?.distribution) {
+    return { kind: node.distribution, reason: node.distribution_reason || '' }
+  }
+  const protocol = (inbound.protocol || '').toLowerCase().replace(/^ss$/, 'shadowsocks')
+  const transport = (inbound.network || 'tcp').toLowerCase()
+  const aliases: Record<string, string> = { raw: 'tcp', websocket: 'ws', splithttp: 'xhttp' }
+  const network = aliases[transport] || transport
+  const security = (inbound.security || 'none').toLowerCase()
+  const combination = [protocol || '未知协议', network, security].join(' / ').toUpperCase()
+  if (!['vless', 'vmess', 'trojan', 'shadowsocks'].includes(protocol) ||
+      !['tcp', 'ws', 'grpc', 'xhttp'].includes(network) ||
+      !['none', 'tls', 'reality'].includes(security) ||
+      (protocol === 'shadowsocks' && (network !== 'tcp' || security !== 'none')) ||
+      (security === 'reality' && (protocol !== 'vless' || network === 'ws'))) {
+    return { kind: 'unsupported', reason: `Portal 暂不支持分发 ${combination}，可继续管理此入站。` }
+  }
+  if (network === 'tcp' || security === 'reality' || protocol === 'shadowsocks') {
+    return { kind: 'direct', reason: `${combination} 仅支持直连。` }
+  }
+  return { kind: 'cf', reason: '' }
+}
+
 export interface NodeConfigDraft {
+  inherit_cf_domain: boolean
   name: string
   mode: NodeCatalogMode
   host: string
@@ -409,6 +444,7 @@ export function buildNodeConfigDraft(
   return {
     name: catalogItem?.name || inbound.remark || `入站 #${inbound.id}`,
     mode: initialMode,
+    inherit_cf_domain: !isCFMode(initialMode) || (catalogItem?.inherit_cf_domain ?? !catalogItem?.host),
     host: catalogItem?.host || '',
     port: defaultPort,
     sni: ov?.sni || '',
@@ -463,13 +499,16 @@ export function getMissingNodeHints(
   draft: NodeConfigDraft,
   inbound: XUIInboundSummary,
   poolAddressCount: number,
+  defaultDomain = '',
 ): string[] {
   const hints: string[] = []
   if (draft.mode === 'unconfigured') return hints
   const network = (inbound.network || 'tcp').toLowerCase()
   const security = (inbound.security || 'none').toLowerCase()
 
-  if (!draft.host.trim()) {
+  if (isCFMode(draft.mode) && draft.inherit_cf_domain) {
+    if (!defaultDomain) hints.push('请先在 CF 地址池设置全局业务域名，或展开高级设置指定域名')
+  } else if (!draft.host.trim()) {
     hints.push(
       draft.mode === 'direct'
         ? '需要填写对外直连地址（VPS 公网 IP 或直连域名）'
@@ -497,6 +536,8 @@ export function getMissingNodeHints(
 export function validateAndBuildNodeCatalogPayload(
   draft: NodeConfigDraft,
   inbound: XUIInboundSummary,
+  defaultDomain = '',
+  node?: NodeCatalogItem | null,
 ): { valid: boolean; error: string; payload?: NodeCatalogUpdatePayload } {
   const name = draft.name.trim()
   if (!name) {
@@ -506,11 +547,10 @@ export function validateAndBuildNodeCatalogPayload(
   const network = (inbound.network || 'tcp').toLowerCase()
   const security = (inbound.security || 'none').toLowerCase()
 
-  if ((draft.mode === 'cf_domain' || draft.mode === 'cf_pool') && !supportsCFMode(inbound)) {
-    return {
-      valid: false,
-      error: 'REALITY 或原生 TCP 入站不可经 Cloudflare 代理，请改选「直连」模式',
-    }
+  const capability = distributionFor(inbound, node)
+  if (draft.mode !== 'unconfigured' && (capability.kind === 'unsupported' ||
+      (isCFMode(draft.mode) && capability.kind !== 'cf'))) {
+    return { valid: false, error: capability.reason || '当前入站不支持此分发模式' }
   }
 
   if (draft.mode === 'unconfigured') {
@@ -526,7 +566,12 @@ export function validateAndBuildNodeCatalogPayload(
     }
   }
 
-  const hostErr = validateEndpointHost(draft.host)
+  const inherit = isCFMode(draft.mode) && draft.inherit_cf_domain
+  const effectiveHost = inherit ? defaultDomain : draft.host
+  if (isCFMode(draft.mode) && classifyAddressKind(effectiveHost) !== '域名') {
+    return { valid: false, error: inherit ? '请先设置有效的全局业务域名，或在高级设置中指定域名' : '请填写有效的 CF 业务域名' }
+  }
+  const hostErr = validateEndpointHost(effectiveHost)
   if (hostErr) {
     return { valid: false, error: hostErr }
   }
@@ -564,7 +609,8 @@ export function validateAndBuildNodeCatalogPayload(
   const payload: NodeCatalogUpdatePayload = {
     name,
     mode: draft.mode,
-    host: draft.host.trim(),
+    host: inherit ? '' : draft.host.trim(),
+    ...(isCFMode(draft.mode) ? { inherit_cf_domain: inherit } : {}),
     port,
   }
   if (Object.keys(overrides).length > 0) {

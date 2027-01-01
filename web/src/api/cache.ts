@@ -167,7 +167,8 @@ const MUTATION_INVALIDATION_RULES: Array<{ match: (path: string) => boolean; pre
   },
   {
     match: (p) =>
-      matchesPrefix(p, '/api/admin/node-catalog') || matchesPrefix(p, '/api/admin/cf-pool'),
+      matchesPrefix(p, '/api/admin/node-catalog') ||
+      (matchesPrefix(p, '/api/admin/cf-pool') && p !== '/api/admin/cf-pool/preview'),
     prefixes: [
       '/api/admin/node-catalog',
       '/api/admin/cf-pool',
