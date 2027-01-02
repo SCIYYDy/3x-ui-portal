@@ -617,7 +617,11 @@ func evaluateNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFP
 				}
 				route := describeEffectiveRoute(*in, origin, public)
 				view.Routes = append(view.Routes, route)
-				view.ClientSupport = route.ClientSupport
+				if i == 0 {
+					view.ClientSupport = route.ClientSupport
+				} else {
+					view.ClientSupport = view.ClientSupport.mergeRoutes(route.ClientSupport)
+				}
 			}
 		}
 		if view.Distribution == "unsupported" {

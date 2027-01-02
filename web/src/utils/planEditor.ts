@@ -35,11 +35,11 @@ export function isNodeSelectable(node: NodeCatalogItem): boolean {
 
 export function getNodeUnavailableReason(node: NodeCatalogItem): string {
   if (node.distribution === 'unsupported') return node.distribution_reason || '此入站组合暂不支持分发'
-  if (noCompatibleTarget(node.client_support)) return '此映射在已支持的目标客户端中无兼容格式'
   if (node.reason && node.reason.trim()) return node.reason.trim()
   if (!node.enabled) return '入站已停用'
   if (node.mode === 'unconfigured') return '尚未在入站管理中配置对外接入'
   if (node.mode === 'cf_pool' && node.node_count === 0) return '引用的 CF 地址池为空'
+  if (noCompatibleTarget(node.client_support)) return '此映射在已支持的目标客户端中无兼容格式'
   if (!node.ready) return '节点配置尚未就绪'
   return ''
 }

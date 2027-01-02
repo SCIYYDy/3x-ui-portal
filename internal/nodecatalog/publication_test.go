@@ -79,3 +79,19 @@ func TestMemberTargetCounts(t *testing.T) {
 		t.Fatal(counts)
 	}
 }
+
+func TestMixedPoolAdvertisesEveryAvailableTarget(t *testing.T) {
+	in := xui.Inbound{ID: 1, Protocol: "vless", Enable: true, Port: 8443, StreamSettings: `{"network":"ws","security":"none"}`}
+	entry := model.NodeCatalogEntry{InboundID: 1, Mode: "cf_pool", Host: "origin.example.org", Port: 80, Overrides: model.NodeCatalogOverrides{TLSOverride: "none"}}
+	for _, addresses := range [][]string{{"local.test", "public.example.org"}, {"public.example.org", "local.test"}} {
+		view := nodecatalog.EvaluateNode(&in, &entry, model.CFPool{ManualAddresses: addresses}, 0)
+		if !view.Ready || !view.ClientSupport.XrayURI.Supported || len(view.Routes) != 2 {
+			t.Fatalf("pool: %+v", view)
+		}
+		for _, route := range view.Routes {
+			if route.ClientSupport.XrayURI.Supported != (route.Public.Host == "local.test") || !route.ClientSupport.GenericURI.Supported {
+				t.Fatalf("route: %+v", route)
+			}
+		}
+	}
+}

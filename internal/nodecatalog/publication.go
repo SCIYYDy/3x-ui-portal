@@ -36,6 +36,22 @@ type ClientSupport struct {
 	MihomoURI  ClientCapability `json:"mihomo_uri"`
 }
 
+// mergeRoutes reports whether any of the expanded routes supports each target.
+func (s ClientSupport) mergeRoutes(next ClientSupport) ClientSupport {
+	anyRoute := func(a, b ClientCapability) ClientCapability {
+		if a.Supported {
+			return a
+		}
+		return b
+	}
+	return ClientSupport{
+		GenericURI: anyRoute(s.GenericURI, next.GenericURI),
+		XrayURI:    anyRoute(s.XrayURI, next.XrayURI),
+		MihomoYAML: anyRoute(s.MihomoYAML, next.MihomoYAML),
+		MihomoURI:  anyRoute(s.MihomoURI, next.MihomoURI),
+	}
+}
+
 type Route struct {
 	InboundID      int           `json:"inbound_id"`
 	Name           string        `json:"name"`

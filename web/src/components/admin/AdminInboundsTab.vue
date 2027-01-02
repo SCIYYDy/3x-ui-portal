@@ -772,14 +772,14 @@ const mergedRows = computed(() => {
     const capability = distributionFor(ib, cat)
     if (capability.kind === 'unsupported') {
       unavailableReason = capability.reason || '此组合暂不支持分发，可继续管理入站。'
-    } else if (noCompatibleTarget(cat?.client_support)) {
-      unavailableReason = '已支持的客户端均无兼容格式，请核对目标与映射。'
     } else if (!ib.enable) {
       unavailableReason = cat?.reason || '入站已停用，套餐中不可选'
     } else if (!cat || cat.mode === 'unconfigured') {
       unavailableReason = cat?.reason || '尚未对接对外地址，点击「配置节点」填写'
     } else if (!cat.ready) {
       unavailableReason = cat.reason || '节点配置未就绪'
+    } else if (noCompatibleTarget(cat.client_support)) {
+      unavailableReason = '已支持的客户端均无兼容格式，请核对目标与映射。'
     }
     return { inbound: ib, catalog: cat, capability, unavailableReason }
   })
