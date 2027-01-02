@@ -14,9 +14,11 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
+	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
 // memberUserDTO intentionally omits raw_traffic_* so members only see billed traffic.
@@ -107,6 +109,8 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 
 	var plan *memberPlanDTO
 	nodeCount := 0
+	var bindings []model.PlanInboundBinding
+	var origins []xui.Inbound
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
 			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, p)
@@ -115,15 +119,16 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
 				return
 			}
-			effectiveBindings, _, resolveErr := s.prober.ResolveMemberBindings(r.Context(), eff, settings)
+			var resolveErr error
+			bindings, origins, resolveErr = s.prober.ResolveMemberBindings(r.Context(), eff, settings)
 			if resolveErr != nil {
 				writeError(w, http.StatusBadGateway, "读取当前套餐节点失败")
 				return
 			}
-			eff.InboundBindings = effectiveBindings
+			eff.InboundBindings = bindings
 			dto := toMemberPlanDTO(eff)
 			plan = &dto
-			nodeCount = len(effectiveBindings)
+			nodeCount = len(bindings)
 		} else if !errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "读取套餐配置失败")
 			return
@@ -142,6 +147,7 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 		"v2ray_sub_url": subURL + "?format=v2ray",
 		"clash_sub_url": subURL + "?format=clash",
 		"node_count":    nodeCount,
+		"target_counts": nodecatalog.MemberTargetCounts(bindings, origins, settings, u),
 	})
 }
 

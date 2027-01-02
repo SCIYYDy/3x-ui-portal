@@ -445,7 +445,7 @@ func TestStage2HWIDModesConcurrencyUnbindAndProbeE2E(t *testing.T) {
 		Nodes []probe.MemberNodeStatus `json:"nodes"`
 	}
 	_ = json.Unmarshal(raw, &memberProbeResp)
-	if len(memberProbeResp.Nodes) != 1 || memberProbeResp.Nodes[0].InboundID != 1 || memberProbeResp.Nodes[0].Status != probe.StatusOnline {
+	if len(memberProbeResp.Nodes) != 1 || memberProbeResp.Nodes[0].InboundID != 1 || memberProbeResp.Nodes[0].Status != probe.StatusOnline || memberProbeResp.Nodes[0].ProtocolStatus != model.ProtocolPending || memberProbeResp.Nodes[0].ProbeMode != probe.ProbeModeTCP {
 		t.Fatalf("expected 1 online node for member plan, got: %+v", memberProbeResp.Nodes)
 	}
 	memberRawStr := string(raw)

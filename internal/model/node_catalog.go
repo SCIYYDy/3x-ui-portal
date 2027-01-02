@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const ProtocolPending = "pending"
+
 const (
 	NodeModeUnconfigured = "unconfigured"
 	NodeModeDirect       = "direct"

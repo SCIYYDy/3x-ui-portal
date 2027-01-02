@@ -37,33 +37,36 @@ const (
 // MemberNodeStatus is the strictly sanitized node status view returned to team members.
 // It intentionally omits target host/port, listen address, and raw dial error details.
 type MemberNodeStatus struct {
-	InboundID int        `json:"inbound_id"`
-	Name      string     `json:"name"`
-	Protocol  string     `json:"protocol"`
-	Network   string     `json:"network"`
-	Security  string     `json:"security"`
-	Status    string     `json:"status"`
-	LatencyMs int64      `json:"latency_ms"`
-	UptimePct float64    `json:"uptime_pct"`
-	CheckedAt *time.Time `json:"checked_at"`
+	ProtocolStatus string     `json:"protocol_status"`
+	ProbeMode      string     `json:"probe_mode"`
+	InboundID      int        `json:"inbound_id"`
+	Name           string     `json:"name"`
+	Protocol       string     `json:"protocol"`
+	Network        string     `json:"network"`
+	Security       string     `json:"security"`
+	Status         string     `json:"status"`
+	LatencyMs      int64      `json:"latency_ms"`
+	UptimePct      float64    `json:"uptime_pct"`
+	CheckedAt      *time.Time `json:"checked_at"`
 }
 
 // AdminNodeStatus is the detailed node status view returned to administrators.
 type AdminNodeStatus struct {
-	InboundID   int        `json:"inbound_id"`
-	Name        string     `json:"name"`
-	PlanNames   []string   `json:"plan_names,omitempty"`
-	Protocol    string     `json:"protocol"`
-	Network     string     `json:"network"`
-	Security    string     `json:"security"`
-	Target      string     `json:"target"`
-	ProbeMode   string     `json:"probe_mode"`
-	Status      string     `json:"status"`
-	LatencyMs   int64      `json:"latency_ms"`
-	UptimePct   float64    `json:"uptime_pct"`
-	SampleCount int        `json:"sample_count"`
-	Error       string     `json:"error,omitempty"`
-	CheckedAt   *time.Time `json:"checked_at"`
+	ProtocolStatus string     `json:"protocol_status"`
+	InboundID      int        `json:"inbound_id"`
+	Name           string     `json:"name"`
+	PlanNames      []string   `json:"plan_names,omitempty"`
+	Protocol       string     `json:"protocol"`
+	Network        string     `json:"network"`
+	Security       string     `json:"security"`
+	Target         string     `json:"target"`
+	ProbeMode      string     `json:"probe_mode"`
+	Status         string     `json:"status"`
+	LatencyMs      int64      `json:"latency_ms"`
+	UptimePct      float64    `json:"uptime_pct"`
+	SampleCount    int        `json:"sample_count"`
+	Error          string     `json:"error,omitempty"`
+	CheckedAt      *time.Time `json:"checked_at"`
 }
 
 // ProbeTarget represents a deduplicated host:port endpoint to probe.
@@ -497,15 +500,16 @@ func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 			planNames = append([]string(nil), d.PlanNames...)
 		}
 		item := AdminNodeStatus{
-			InboundID: d.InboundID,
-			Name:      d.Name,
-			PlanNames: planNames,
-			Protocol:  d.Protocol,
-			Network:   d.Network,
-			Security:  d.Security,
-			Target:    d.Target.Key,
-			ProbeMode: d.Target.ProbeMode,
-			Status:    StatusUnknown,
+			ProtocolStatus: model.ProtocolPending,
+			InboundID:      d.InboundID,
+			Name:           d.Name,
+			PlanNames:      planNames,
+			Protocol:       d.Protocol,
+			Network:        d.Network,
+			Security:       d.Security,
+			Target:         d.Target.Key,
+			ProbeMode:      d.Target.ProbeMode,
+			Status:         StatusUnknown,
 		}
 		if st, ok := targetCopy[d.Target.cacheKey()]; ok {
 			item.Status = st.Status
@@ -606,6 +610,7 @@ func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) ([]Me
 		in, hasInbound := inMap[b.InboundID]
 		desc := buildDescriptor(in, hasInbound, &b, settings)
 		item := MemberNodeStatus{
+			ProtocolStatus: model.ProtocolPending, ProbeMode: desc.Target.ProbeMode,
 			InboundID: desc.InboundID,
 			Name:      desc.Name,
 			Protocol:  desc.Protocol,
