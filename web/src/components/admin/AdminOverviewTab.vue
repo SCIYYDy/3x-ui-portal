@@ -53,7 +53,7 @@
               title="点击前往节点探测查看异常详情"
               @click="onSelectTab('probe')"
             >
-              <template v-if="probeSummary.offline > 0">节点离线 {{ probeSummary.offline }}</template>
+              <template v-if="probeSummary.offline > 0">入口不可达 {{ probeSummary.offline }}</template>
               <template v-if="probeSummary.offline > 0 && probeSummary.degraded > 0"> · </template>
               <template v-if="probeSummary.degraded > 0">高延迟 {{ probeSummary.degraded }}</template>
             </button>
@@ -186,14 +186,14 @@
           <div>
             <h3 class="card-title">单机节点探活状态</h3>
             <div class="form-hint">
-              每 {{ probeData.interval_seconds || 120 }} 秒自动探测入站/对外覆盖入口（优先探测 Public Host:Port）
+              每 {{ probeData.interval_seconds || 120 }} 秒自动探测入站/对外覆盖入口（TCP 或 TLS 握手）
               <span v-if="probeData.last_probed_at"> · 上次探活：{{ formatTimeShort(probeData.last_probed_at) }}</span>
             </div>
           </div>
           <div class="btn-group">
-            <span class="badge badge-success">在线 {{ probeSummary.online }}</span>
+            <span class="badge badge-success">可达 {{ probeSummary.online }}</span>
             <span v-if="probeSummary.degraded > 0" class="badge badge-warning">高延迟 {{ probeSummary.degraded }}</span>
-            <span v-if="probeSummary.offline > 0" class="badge badge-danger">离线 {{ probeSummary.offline }}</span>
+            <span v-if="probeSummary.offline > 0" class="badge badge-danger">不可达 {{ probeSummary.offline }}</span>
             <button class="btn btn-primary btn-sm" :disabled="probing" @click="onProbeNow">
               {{ probing ? '探活中...' : '立即探活' }}
             </button>
@@ -216,7 +216,7 @@
                 <th>协议 / 传输</th>
                 <th>探活目标</th>
                 <th>延迟</th>
-                <th>近 10 次可用率</th>
+                <th>近 10 次入口可达率</th>
                 <th>最近检测</th>
                 <th>错误信息</th>
               </tr>
@@ -227,6 +227,7 @@
                   <div style="display: flex; align-items: center; gap: 6px; white-space: nowrap;">
                     <span class="status-dot" :class="`status-dot-${n.status}`" />
                     <span class="badge" :class="probeBadgeClass(n.status)">{{ probeStatusLabel(n.status) }}</span>
+                    <small class="form-hint">业务请求：{{ businessLabel(n.protocol_status, n.protocol_evidence) }}</small>
                   </div>
                 </td>
                 <td><strong>{{ n.name }}</strong></td>
@@ -272,6 +273,7 @@ import { useRoute } from 'vue-router'
 import { apiGetCached, apiPost, peekApiCache, setApiCacheData } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type { AdminNodesStatusResponse, AdminOverview, SyncReport } from '../../types'
+import { businessLabel } from '../../utils/publishRoute'
 import { formatBytes, formatDate, formatTimeShort, probeStatusLabel } from '../../utils/format'
 import {
   OVERVIEW_TABS,

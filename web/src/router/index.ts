@@ -33,7 +33,7 @@ const router = createRouter({
       meta: {
         requiresAuth: true,
         title: '个人概览',
-        subtitle: '查看套餐流量、通用订阅地址、节点在线状态与已绑设备',
+        subtitle: '查看套餐流量、通用订阅地址、入口探测结果与已绑设备',
       },
     },
     {
