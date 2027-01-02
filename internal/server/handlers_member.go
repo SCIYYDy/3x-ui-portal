@@ -18,7 +18,6 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
-	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
 // memberUserDTO intentionally omits raw_traffic_* so members only see billed traffic.
@@ -109,8 +108,7 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 
 	var plan *memberPlanDTO
 	nodeCount := 0
-	var bindings []model.PlanInboundBinding
-	var origins []xui.Inbound
+	targetCounts := nodecatalog.MemberTargetCounts(nil)
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
 			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, p)
@@ -119,16 +117,21 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
 				return
 			}
-			var resolveErr error
-			bindings, origins, resolveErr = s.prober.ResolveMemberBindings(r.Context(), eff, settings)
+			directory, resolveErr := s.prober.ResolveMemberDirectory(r.Context(), eff, settings)
 			if resolveErr != nil {
 				writeError(w, http.StatusBadGateway, "读取当前套餐节点失败")
 				return
 			}
-			eff.InboundBindings = bindings
+			if directory.Current {
+				nodes := nodecatalog.SubscriptionNodes(eff, directory.Bindings, directory.Inbounds, settings, u)
+				targetCounts = nodecatalog.MemberTargetCounts(nodes)
+			} else {
+				targetCounts = nil
+			}
+			eff.InboundBindings = directory.Bindings
 			dto := toMemberPlanDTO(eff)
 			plan = &dto
-			nodeCount = len(bindings)
+			nodeCount = len(directory.Bindings)
 		} else if !errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "读取套餐配置失败")
 			return
@@ -149,7 +152,7 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 		"xray_sub_url":       subURL + "?format=xray",
 		"mihomo_uri_sub_url": subURL + "?format=mihomo-uri",
 		"node_count":         nodeCount,
-		"target_counts":      nodecatalog.MemberTargetCounts(bindings, origins, settings, u),
+		"target_counts":      targetCounts,
 	})
 }
 

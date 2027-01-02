@@ -560,33 +560,40 @@ func (p *Prober) MemberStatusForUser(ctx context.Context, u model.User) ([]Membe
 	return p.memberStatusForPlan(ctx, eff)
 }
 
-// ResolveMemberBindings reads the same live inbound directory used for subscriptions.
-// A cached directory is usable during a panel outage; a checkpoint's frozen
-// bindings alone cannot describe current catalog membership.
-func (p *Prober) ResolveMemberBindings(ctx context.Context, plan model.Plan, settings model.SiteSettings) ([]model.PlanInboundBinding, []xui.Inbound, error) {
+// MemberDirectory holds the bindings used by the status list and the inbound
+// snapshot used to resolve them. Cached data may describe status during a panel
+// outage, but only a current snapshot can determine what a subscription exports.
+type MemberDirectory struct {
+	Bindings []model.PlanInboundBinding
+	Inbounds []xui.Inbound
+	Current  bool
+}
+
+func (p *Prober) ResolveMemberDirectory(ctx context.Context, plan model.Plan, settings model.SiteSettings) (MemberDirectory, error) {
 	if len(plan.InboundBindings) == 0 && len(plan.NodeIDs) == 0 {
-		return []model.PlanInboundBinding{}, nil, nil
+		return MemberDirectory{Bindings: []model.PlanInboundBinding{}, Current: true}, nil
 	}
-	var inbounds []xui.Inbound
+	var directory MemberDirectory
 	var known bool
 	if strings.TrimSpace(settings.XUI.BaseURL) != "" {
 		cli, err := xui.NewClient(settings.XUI)
 		if err == nil {
-			inbounds, err = cli.ListInbounds(ctx)
+			directory.Inbounds, err = cli.ListInbounds(ctx)
 		}
 		if err == nil {
-			known = true
+			directory.Current, known = true, true
 		} else {
-			inbounds, known = p.CachedInbounds()
+			directory.Inbounds, known = p.CachedInbounds()
 			if !known && len(plan.NodeIDs) > 0 {
-				return nil, nil, err
+				return directory, err
 			}
 		}
 	}
 	if !known && len(plan.NodeIDs) > 0 {
-		return nil, nil, errors.New("缺少入站目录，无法读取当前套餐节点")
+		return directory, errors.New("缺少入站目录，无法读取当前套餐节点")
 	}
-	return nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plan, inbounds, known), inbounds, nil
+	directory.Bindings = nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plan, directory.Inbounds, known)
+	return directory, nil
 }
 
 func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) ([]MemberNodeStatus, error) {
@@ -594,19 +601,19 @@ func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) ([]Me
 	if err != nil {
 		return nil, err
 	}
-	effectiveBindings, inbounds, err := p.ResolveMemberBindings(ctx, plan, settings)
+	directory, err := p.ResolveMemberDirectory(ctx, plan, settings)
 	if err != nil {
 		return nil, err
 	}
-	inMap := make(map[int]xui.Inbound, len(inbounds))
-	for _, in := range inbounds {
+	inMap := make(map[int]xui.Inbound, len(directory.Inbounds))
+	for _, in := range directory.Inbounds {
 		inMap[in.ID] = in
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	out := make([]MemberNodeStatus, 0, len(effectiveBindings))
-	for i := range effectiveBindings {
-		b := effectiveBindings[i]
+	out := make([]MemberNodeStatus, 0, len(directory.Bindings))
+	for i := range directory.Bindings {
+		b := directory.Bindings[i]
 		in, hasInbound := inMap[b.InboundID]
 		desc := buildDescriptor(in, hasInbound, &b, settings)
 		item := MemberNodeStatus{

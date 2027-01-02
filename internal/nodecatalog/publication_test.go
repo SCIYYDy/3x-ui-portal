@@ -71,14 +71,11 @@ func TestPlainVLESSClientScope(t *testing.T) {
 }
 
 func TestMemberTargetCounts(t *testing.T) {
-	a := xui.Inbound{ID: 1, Protocol: "vmess", StreamSettings: `{"network":"xhttp"}`}
-	b := xui.Inbound{ID: 2, Protocol: "vless", StreamSettings: `{"network":"tcp"}`}
+	a := xui.Inbound{ID: 1, Enable: true, Protocol: "vmess", StreamSettings: `{"network":"xhttp"}`}
+	b := xui.Inbound{ID: 2, Enable: true, Protocol: "vless", StreamSettings: `{"network":"tcp"}`}
 	rows := []model.PlanInboundBinding{{InboundID: 1, PublicHost: "one.example.org"}, {InboundID: 2, PublicHost: "two.example.org"}}
-	counts := nodecatalog.MemberTargetCounts(rows, []xui.Inbound{a, b}, model.SiteSettings{}, model.User{})
+	counts := nodecatalog.MemberTargetCounts(nodecatalog.SubscriptionNodes(model.Plan{InboundBindings: rows}, nil, []xui.Inbound{a, b}, model.SiteSettings{}, model.User{}))
 	if counts["generic_uri"] != 2 || counts["xray_uri"] != 1 || counts["mihomo_yaml"] != 1 || counts["mihomo_uri"] != 1 {
 		t.Fatal(counts)
-	}
-	if nodecatalog.MemberTargetCounts(rows, nil, model.SiteSettings{}, model.User{}) != nil {
-		t.Fatal("unresolved bindings returned a compatibility count")
 	}
 }

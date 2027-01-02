@@ -201,32 +201,43 @@ func BindingIssue(in xui.Inbound, binding model.PlanInboundBinding, settings mod
 	return effectiveIssue(ParseOrigin(in), n)
 }
 
-// MemberTargetCounts evaluates the actual account-specific parsed nodes. No
-// network probe or client credential is needed by the resulting dashboard DTO.
-func MemberTargetCounts(bindings []model.PlanInboundBinding, inbounds []xui.Inbound, settings model.SiteSettings, member model.User) map[string]int {
-	counts := map[string]int{"generic_uri": 0, "xray_uri": 0, "mihomo_yaml": 0, "mihomo_uri": 0}
+// SubscriptionNodes parses each active public binding with this member's client settings.
+// Catalog plans use their expanded routes. Legacy plans export the stored mappings,
+// including candidates the status list can exclude before inspecting a member.
+func SubscriptionNodes(plan model.Plan, catalogBindings []model.PlanInboundBinding, inbounds []xui.Inbound, settings model.SiteSettings, member model.User) []xui.ParsedNode {
+	bindings := plan.InboundBindings
+	if len(plan.NodeIDs) > 0 {
+		bindings = catalogBindings
+	}
 	byID := make(map[int]xui.Inbound, len(inbounds))
 	for _, in := range inbounds {
 		byID[in.ID] = in
 	}
+	nodes := make([]xui.ParsedNode, 0, len(bindings))
 	for _, b := range bindings {
 		in, ok := byID[b.InboundID]
-		if !ok {
-			return nil
-		} // A stored binding alone cannot establish format capability.
-		n := xui.ParseInboundNode(in, &b, settings.DefaultPublicHost, settings.XUI.BaseURL, member.ClientUUID, member.XUIEmail)
-		c := clientSupport(n, effectiveIssue(ParseOrigin(in), n))
+		if ok && in.Enable {
+			nodes = append(nodes, xui.ParseInboundNode(in, &b, settings.DefaultPublicHost, settings.XUI.BaseURL, member.ClientUUID, member.XUIEmail))
+		}
+	}
+	return nodes
+}
+
+// MemberTargetCounts reports compatibility at export time. Both Mihomo encodings
+// use the same target in RenderSubscription.
+func MemberTargetCounts(nodes []xui.ParsedNode) map[string]int {
+	counts := map[string]int{"generic_uri": 0, "xray_uri": 0, "mihomo_yaml": 0, "mihomo_uri": 0}
+	for _, n := range nodes {
+		c := clientSupport(n, "")
 		if c.GenericURI.Supported {
 			counts["generic_uri"]++
 		}
 		if c.XrayURI.Supported {
 			counts["xray_uri"]++
 		}
-		if c.MihomoYAML.Supported {
-			counts["mihomo_yaml"]++
-		}
 		if c.MihomoURI.Supported {
 			counts["mihomo_uri"]++
+			counts["mihomo_yaml"]++
 		}
 	}
 	return counts
