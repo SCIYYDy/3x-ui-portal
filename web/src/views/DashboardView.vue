@@ -15,6 +15,11 @@
       正在加载个人看板...
     </div>
 
+    <div v-else-if="dashboardError" class="banner banner-danger" role="alert" data-testid="member-dashboard-error">
+      {{ dashboardError }}
+      <button class="btn btn-sm" type="button" @click="fetchDashboard(true)">重新加载</button>
+    </div>
+
     <template v-else-if="data">
       <div v-if="data.user.status !== 'active'" class="banner banner-danger">
         当前账号状态为 <strong>{{ statusLabel(data.user.status) }}</strong>，订阅链接已暂停服务。如有疑问请联系管理员。
@@ -107,7 +112,7 @@
           </div>
         </div>
 
-        <div v-if="hasPlan && data.node_count === 0 && data.target_counts" class="banner banner-warning" role="status">套餐中暂无可下发入口，请联系管理员检查节点映射。</div>
+        <div v-if="hasPlan && data.node_count === 0 && subscriptionTargets.every(({ target }) => data?.target_counts?.[target] === 0)" class="banner banner-warning" role="status">套餐中暂无可下发入口，请联系管理员检查节点映射。</div>
 
         <div v-if="hasPlan" class="form-hint" data-testid="member-target-counts">{{ targetSummary }}</div>
         <div class="sub-url-box" :class="{ 'is-disabled': !hasPlan }" :aria-disabled="!hasPlan ? 'true' : undefined">
@@ -411,6 +416,7 @@ const cachedDashboard = peekApiCache<DashboardData>('/api/member/dashboard')
 const cachedDevices = peekApiCache<MemberDevicesResponse>('/api/member/devices')
 const cachedNodes = peekApiCache<MemberNodesStatusResponse>('/api/member/nodes/status')
 
+const dashboardError = ref('')
 const loading = ref(!cachedDashboard)
 const data = ref<DashboardData | null>(cachedDashboard || null)
 const showResetModal = ref(false)
@@ -488,22 +494,30 @@ async function fetchDashboard(force = false) {
   if (!data.value) {
     loading.value = true
   }
+  const onError = (err: unknown) => {
+    if (unmounted) return
+    data.value = null
+    dashboardError.value = err instanceof Error ? err.message : '读取成员看板失败，请重新加载。'
+  }
   try {
     const res = await apiGetCached<DashboardData>('/api/member/dashboard', {
       force,
+      onRevalidateError: onError,
       onRevalidate: (fresh) => {
         if (!unmounted) {
+          dashboardError.value = ''
           data.value = fresh
           authState.user = fresh.user
         }
       },
     })
     if (!unmounted) {
+      dashboardError.value = ''
       data.value = res
       authState.user = res.user
     }
-  } catch (err: any) {
-    showToast(err?.message || '加载失败', 'error')
+  } catch (err) {
+    onError(err)
   } finally {
     loading.value = false
   }
