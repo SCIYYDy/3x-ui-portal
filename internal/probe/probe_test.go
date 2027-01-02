@@ -246,7 +246,7 @@ func TestProberUptimeHistoryAndMemberSanitization(t *testing.T) {
 			Listen:         "0.0.0.0", // should map to 127.0.0.1:<tcpPort> when no PublicHost override
 			Port:           tcpPort,
 			Protocol:       "vless",
-			StreamSettings: `{"network":"tcp","security":"reality"}`,
+			StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"serverNames":["edge.example.org"],"shortIds":["ab"],"settings":{"publicKey":"test-public-key"}}}`,
 		},
 		{
 			ID:             2,
@@ -263,7 +263,7 @@ func TestProberUptimeHistoryAndMemberSanitization(t *testing.T) {
 			Enable:         true,
 			Listen:         "127.0.0.1",
 			Port:           closedPort,
-			Protocol:       "trojan",
+			Protocol:       "vless",
 			StreamSettings: `{"network":"tcp","security":"none"}`,
 		},
 	}
@@ -351,6 +351,10 @@ func TestProberUptimeHistoryAndMemberSanitization(t *testing.T) {
 	if byID[2].Status != probe.StatusOnline || byID[2].ProbeMode != probe.ProbeModeTLS {
 		t.Fatalf("unexpected inbound 2 TLS status: %+v", byID[2])
 	}
+	if byID[2].ProtocolStatus != model.ProtocolPending {
+		t.Fatal("TLS handshake claimed protocol success")
+	}
+
 	if byID[3].Status != probe.StatusOffline || byID[3].UptimePct != 0 || byID[3].Error == "" {
 		t.Fatalf("unexpected inbound 3 offline status: %+v", byID[3])
 	}
@@ -573,7 +577,7 @@ func TestProbeSingleInboundMultipleCFEndpointsNoConflict(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": true,
 			"obj": []xui.Inbound{
-				{ID: 1, Remark: "US-gRPC", Listen: "127.0.0.1", Port: 20443, Protocol: "vless", Enable: true, StreamSettings: `{"network":"grpc","security":"none"}`},
+				{ID: 1, Remark: "US-gRPC", Listen: "127.0.0.1", Port: 20443, Protocol: "vless", Enable: true, StreamSettings: `{"network":"grpc","security":"none","grpcSettings":{"serviceName":"probe"}}`},
 			},
 		})
 	}))

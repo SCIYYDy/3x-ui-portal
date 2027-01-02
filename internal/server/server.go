@@ -40,6 +40,7 @@ type ctxKey string
 const ctxKeyUser ctxKey = "auth_user"
 
 type Server struct {
+	nodeReviews       conversionReviewCache
 	inboundEdits      [32]sync.Mutex
 	conversionReviews conversionReviewCache
 	cfg               config.Config
@@ -266,6 +267,7 @@ func (s *Server) setupRoutes() {
 			adm.Post("/xui/inbounds/{id}/reset-traffic", s.handleAdminResetXUIInboundTraffic)
 			adm.Delete("/xui/inbounds/{id}", s.handleAdminDeleteXUIInbound)
 			adm.Get("/node-catalog", s.handleAdminGetNodeCatalog)
+			adm.Post("/node-catalog/{id}/preview", s.handleAdminPreviewNode)
 			adm.Put("/node-catalog/{id}", s.handleAdminUpsertNodeCatalogEntry)
 			adm.Get("/cf-pool", s.handleAdminGetPool)
 			adm.Post("/cf-pool/preview", s.handleAdminPoolPreview)

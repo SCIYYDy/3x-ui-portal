@@ -19,6 +19,8 @@ import (
 
 // PlanEditPreview is the read-only response for POST /api/admin/plans/{id}/preview.
 type PlanEditPreview struct {
+	BeforeRoutes        []nodecatalog.Route        `json:"before_routes"`
+	AfterRoutes         []nodecatalog.Route        `json:"after_routes"`
 	ConversionPreviewID string                     `json:"conversion_preview_id,omitempty"`
 	BeforeNodes         int                        `json:"before_nodes"`
 	AfterNodes          int                        `json:"after_nodes"`
@@ -353,6 +355,7 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	req.preview = true
 	if isLegacyConversion(existing, req) {
 		req.conversion = &conversionCatalogSnapshot{}
 	}
@@ -408,9 +411,31 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 	// Optional read-only 3x-ui snapshot to estimate settled traffic and validate target inbounds.
 	var snap *syncer.PlanSyncSnapshot
 	var snapErr error
-	if len(users) > 0 || len(topDiff.AddedInboundIDs) > 0 || len(topDiff.RetainedInboundIDs) > 0 {
+	if len(users) > 0 || len(topDiff.AddedInboundIDs) > 0 || len(topDiff.RetainedInboundIDs) > 0 || len(topDiff.RemovedInboundIDs) > 0 {
 		snap, snapErr = s.syncer.LoadPlanSyncSnapshot(ctx)
 	}
+	var origins map[int]xui.Inbound
+	var settings model.SiteSettings
+	if req.conversion != nil {
+		origins, settings = req.conversion.inbounds, req.conversion.settings
+	} else if snap != nil && snap.XUIConfigured {
+		origins = snap.InboundMap
+		settings, err = s.store.GetSiteSettings(ctx)
+		if err != nil {
+			writeError(w, 500, "读取站点配置失败")
+			return
+		}
+	}
+	routes := func(bindings []model.PlanInboundBinding) []nodecatalog.Route {
+		result := make([]nodecatalog.Route, 0, len(bindings))
+		for _, b := range bindings {
+			if in, ok := origins[b.InboundID]; ok {
+				result = append(result, nodecatalog.DescribeRoute(in, b, settings))
+			}
+		}
+		return result
+	}
+	preview.BeforeRoutes, preview.AfterRoutes = routes(preview.BeforeBindings), routes(preview.AfterBindings)
 	if snapErr != nil {
 		preview.Warnings = append(preview.Warnings, fmt.Sprintf("当前无法连接 3x-ui（%v），超限人数仅按已同步流量估算，且保存时可能同步失败", snapErr))
 	} else if snap != nil && !snap.XUIConfigured && len(users) > 0 && topDiff.HasClientRelevantChange() {

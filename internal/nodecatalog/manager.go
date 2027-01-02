@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -506,13 +507,8 @@ func (m *Manager) BuildCurrentSnapshot(ctx context.Context, inbounds []xui.Inbou
 	return snap, nil
 }
 
-// GetSnapshot returns the current NodeCatalogSnapshot, running one-time lossless legacy bootstrap first if needed.
-func (m *Manager) GetSnapshot(ctx context.Context, inbounds []xui.Inbound, inboundsKnown bool, settings model.SiteSettings) (CatalogSnapshot, error) {
-	if inboundsKnown && len(inbounds) > 0 {
-		if _, err := m.EnsureBootstrapped(ctx, inbounds, settings); err != nil {
-			return CatalogSnapshot{}, err
-		}
-	}
+// GetSnapshot retains the existing API and never migrates stored plans on read.
+func (m *Manager) GetSnapshot(ctx context.Context, inbounds []xui.Inbound, inboundsKnown bool, _ model.SiteSettings) (CatalogSnapshot, error) {
 	return m.BuildCurrentSnapshot(ctx, inbounds, inboundsKnown)
 }
 
@@ -520,6 +516,12 @@ func (m *Manager) GetSnapshot(ctx context.Context, inbounds []xui.Inbound, inbou
 // then refreshes materialized bindings on referencing plans (never resetting user identities or
 // losing concurrent edits to other inbounds).
 func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeRequest, inbounds []xui.Inbound) (NodeView, PoolView, error) {
+	return m.ChangeNode(ctx, inboundID, req, inbounds, false, nil)
+}
+
+// ChangeNode computes the candidate from the same transactional catalog, pool and
+// plan references for preview and save. A failed review leaves storage untouched.
+func (m *Manager) ChangeNode(ctx context.Context, inboundID int, req UpsertNodeRequest, inbounds []xui.Inbound, preview bool, review func(NodeView, int64, int64) error) (NodeView, PoolView, error) {
 	if inboundID <= 0 {
 		return NodeView{}, PoolView{}, errors.New("无效的入站 ID")
 	}
@@ -539,12 +541,32 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 		}
 	}
 
-	var savedEntry model.NodeCatalogEntry
+	var candidate NodeView
 	var prevCatalogVer int64
 	now := m.now()
 
 	catalog, pool, plans, err := m.store.MutateNodeCatalog(ctx, now, true, func(cat *model.NodeCatalog, pool model.CFPool, currentPlans []model.Plan) (bool, error) {
 		prevCatalogVer = cat.Version
+		evaluate := func(entry *model.NodeCatalogEntry) error {
+			var origin *xui.Inbound
+			if in, ok := inMap[inboundID]; ok {
+				origin = &in
+			}
+			refs := 0
+			for _, plan := range currentPlans {
+				if slices.Contains(plan.NodeIDs, inboundID) {
+					refs++
+				}
+			}
+			candidate = EvaluateNode(origin, entry, pool, refs)
+			if origin == nil {
+				candidate.InboundID = inboundID
+			}
+			if review != nil {
+				return review(candidate, cat.Version, pool.Version)
+			}
+			return nil
+		}
 		if mode == model.NodeModeUnconfigured {
 			var refNames []string
 			for _, p := range currentPlans {
@@ -558,8 +580,13 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 			if len(refNames) > 0 {
 				return false, fmt.Errorf("%w: 入站 #%d 正被套餐 %s 引用，请先从套餐取消选择后再取消配置", ErrPoolReferenced, inboundID, strings.Join(refNames, "、"))
 			}
-			delete(cat.Entries, inboundID)
-			return true, nil
+			if err := evaluate(nil); err != nil {
+				return false, err
+			}
+			if !preview {
+				delete(cat.Entries, inboundID)
+			}
+			return !preview, nil
 		}
 
 		in := inMap[inboundID]
@@ -617,54 +644,25 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 		if inherit {
 			normalized.Host = ""
 		}
-		cat.Entries[inboundID] = normalized
-		savedEntry = normalized
-		return true, nil
+		if err := evaluate(&normalized); err != nil {
+			return false, err
+		}
+		if !preview {
+			cat.Entries[inboundID] = normalized
+		}
+		return !preview, nil
 	})
 	if err != nil {
 		return NodeView{}, PoolView{}, err
 	}
 
-	if mode == model.NodeModeUnconfigured {
+	if !preview {
 		if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeInbound, inboundID, prevCatalogVer, catalog.Version); err != nil {
-			m.logger.Warn("refresh plans after node unconfigure failed", "inbound_id", inboundID, "error", err)
+			m.logger.Warn("refresh plans after node catalog update failed", "inbound_id", inboundID, "error", err)
 		}
-		var inPtr *xui.Inbound
-		if in, ok := inMap[inboundID]; ok {
-			cp := in
-			inPtr = &cp
-		}
-		plans, _ = m.store.ListCatalogReferencePlans(ctx)
 		m.notifyChanged()
-		return EvaluateNode(inPtr, nil, pool, 0), m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, true)), nil
 	}
-
-	if err := m.refreshPlansScoped(ctx, inbounds, refreshScopeInbound, inboundID, prevCatalogVer, catalog.Version); err != nil {
-		m.logger.Warn("refresh plans after node catalog update failed", "inbound_id", inboundID, "error", err)
-	}
-
-	freshCatalog, cErr := m.store.GetNodeCatalog(ctx)
-	if cErr == nil {
-		catalog = freshCatalog
-	}
-	freshPool, pErr := m.store.GetCFPool(ctx)
-	if pErr == nil {
-		pool = freshPool
-	}
-	plans, _ = m.store.ListCatalogReferencePlans(ctx)
-	refCount := 0
-	for _, p := range plans {
-		for _, nid := range p.NodeIDs {
-			if nid == inboundID {
-				refCount++
-				break
-			}
-		}
-	}
-
-	in := inMap[inboundID]
-	m.notifyChanged()
-	return EvaluateNode(&in, &savedEntry, pool, refCount), m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, true)), nil
+	return candidate, m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, true)), nil
 }
 
 // UpdateCFPool atomically validates and saves the shared CF address pool, preserving remote/manual

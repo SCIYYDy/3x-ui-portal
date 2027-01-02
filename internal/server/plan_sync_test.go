@@ -1011,7 +1011,7 @@ func TestPlanSync_MultiCFDedupPureIPSwapAndRateInboundSettlement(t *testing.T) {
 		t.Fatalf("initial sync: %v", err)
 	}
 
-	// Step A: Pure CF IP swap + remove 1 duplicate row of in2 (in2 still bound!) -> ZERO 3x-ui calls!
+	// Step A: Pure CF IP swap + remove 1 duplicate row of in2 (in2 still bound!) -> one read-only publication check!
 	env.mockXUI.resetCallCounters()
 	resp, raw := doJSONReq(t, env.adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/plans/%d", env.portalTS.URL, plan.ID), map[string]any{
 		"name":             "多CF入口套餐",
@@ -1029,10 +1029,10 @@ func TestPlanSync_MultiCFDedupPureIPSwapAndRateInboundSettlement(t *testing.T) {
 		t.Fatalf("pure IP swap (%d): %s", resp.StatusCode, string(raw))
 	}
 	env.mockXUI.mu.Lock()
-	if env.mockXUI.listCalls != 0 || len(env.mockXUI.addCalls) != 0 || len(env.mockXUI.updateCalls) != 0 ||
+	if env.mockXUI.listCalls != 1 || len(env.mockXUI.addCalls) != 0 || len(env.mockXUI.updateCalls) != 0 ||
 		len(env.mockXUI.deleteCalls) != 0 || len(env.mockXUI.resetCalls) != 0 {
 		env.mockXUI.mu.Unlock()
-		t.Fatalf("pure CF IP swap must make ZERO 3x-ui calls! list=%d add=%v upd=%v del=%v rst=%v",
+		t.Fatalf("validate the changed mappings with one list and zero 3x-ui mutations list=%d add=%v upd=%v del=%v rst=%v",
 			env.mockXUI.listCalls, env.mockXUI.addCalls, env.mockXUI.updateCalls, env.mockXUI.deleteCalls, env.mockXUI.resetCalls)
 	}
 	env.mockXUI.mu.Unlock()
@@ -1341,7 +1341,7 @@ func TestPlanSync_PartialFailureRecoveryRetryRollbackAndIdempotency(t *testing.T
 		t.Fatalf("plan or sync checkpoint not finalized: plan=%+v pending=%+v", planDone, pendingAfter)
 	}
 
-	// Idempotent repeat PUT of exact same target -> 200 OK with ZERO 3x-ui calls!
+	// Idempotent repeat PUT of exact same target -> 200 OK with one read-only publication check!
 	env.mockXUI.resetCallCounters()
 	resp, raw = doJSONReq(t, env.adminCli, http.MethodPut, fmt.Sprintf("%s/api/admin/plans/%d", env.portalTS.URL, plan.ID), targetPayload)
 	if resp.StatusCode != http.StatusOK {
@@ -1430,7 +1430,7 @@ func TestPlanSync_SaveAsNewPlanZeroImpactAndSingleMemberSwitchNoRegression(t *te
 		t.Fatalf("save-as-new duplicate name expected 409, got (%d): %s", resp.StatusCode, string(raw))
 	}
 
-	// 6b. Save-as-new with NEW name (even cloning original id field!) -> 201 Created, ZERO 3x-ui calls, origPlan & users untouched!
+	// 6b. Save-as-new with NEW name (even cloning original id field!) -> 201 Created, one read-only publication check, origPlan & users untouched!
 	resp, raw = doJSONReq(t, env.adminCli, http.MethodPost, env.portalTS.URL+"/api/admin/plans", map[string]any{
 		"id":               origPlan.ID, // must NEVER overwrite origPlan!
 		"name":             "另存新套餐V2",
@@ -1456,9 +1456,9 @@ func TestPlanSync_SaveAsNewPlanZeroImpactAndSingleMemberSwitchNoRegression(t *te
 	}
 
 	env.mockXUI.mu.Lock()
-	if env.mockXUI.listCalls != 0 || len(env.mockXUI.addCalls)+len(env.mockXUI.updateCalls)+len(env.mockXUI.deleteCalls)+len(env.mockXUI.resetCalls) != 0 {
+	if env.mockXUI.listCalls != 1 || len(env.mockXUI.addCalls)+len(env.mockXUI.updateCalls)+len(env.mockXUI.deleteCalls)+len(env.mockXUI.resetCalls) != 0 {
 		env.mockXUI.mu.Unlock()
-		t.Fatalf("save-as-new POST MUST make ZERO 3x-ui calls!")
+		t.Fatalf("validate the changed mappings with one list and zero 3x-ui mutations")
 	}
 	env.mockXUI.mu.Unlock()
 
@@ -1846,8 +1846,10 @@ func TestPlanSync_AdditionalEdgeCases_UnlimitedEmptyBindingsFlowSelfHealAnd3WayR
 			t.Fatalf("bound no-op preview must return non-null empty JSON array %s, got: %s", needle, string(rawNoop))
 		}
 	}
-	// Simulate legacy missing client on uCustomUnlim-in1 and edit ONLY Flow on inbound 1
+	// Vision requires RAW TLS. This fixture tests member reconciliation after a
+	// valid Flow-only plan edit, with one historical member missing upstream.
 	env.mockXUI.mu.Lock()
+	env.mockXUI.inbounds[0].StreamSettings = `{"network":"tcp","security":"tls"}`
 	delete(env.mockXUI.clients, "edge_unlim-in1")
 	env.mockXUI.mu.Unlock()
 	env.mockXUI.resetCallCounters()

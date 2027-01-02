@@ -64,6 +64,17 @@ func TestInboundValidationBeforeUpstreamWrite(t *testing.T) {
 			check("POST", api, p, 201, "")
 		}
 	}
+	// Existing member credentials survive an inbound edit. Reject changing a
+	// Vision TCP/TLS listener to plaintext before an upstream mutation.
+	mock.mu.Lock()
+	original := mock.inbounds[0]
+	mock.inbounds[0].Settings = `{"decryption":"none","clients":[{"flow":"xtls-rprx-vision"}]}`
+	mock.inbounds[0].StreamSettings = `{"network":"tcp","security":"tls"}`
+	mock.mu.Unlock()
+	check("PUT", api+"/1", map[string]any{"protocol": "vless", "network": "tcp", "port": 12001, "security": "none"}, 400, "Vision")
+	mock.mu.Lock()
+	mock.inbounds[0] = original
+	mock.mu.Unlock()
 	// Metadata-only editing revalidates an imported XHTTP configuration.
 	meta := map[string]any{"protocol": "vless", "native": true, "port": 18443, "remark": "renamed"}
 	check("PUT", api+"/2", meta, 400, "downloadSettings")

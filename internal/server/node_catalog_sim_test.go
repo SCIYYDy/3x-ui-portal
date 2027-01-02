@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -743,7 +744,23 @@ CREATE TABLE plans (
 	clashBefore := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=clash")
 	v2rayBefore := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=v2ray")
 
-	// 3. Trigger GET /api/admin/node-catalog -> lossless extraction!
+	// Explicitly exercise the lossless migration helper. Admin reads never initiate it.
+	ctx := context.Background()
+	settings, err := st.GetSiteSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := xui.NewClient(settings.XUI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := cli.ListInbounds(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodecatalog.New(st, nil).EnsureBootstrapped(ctx, inputs, settings); err != nil {
+		t.Fatal(err)
+	}
 	resp, raw = doJSONReq(t, adminCli, http.MethodGet, portalTS.URL+"/api/admin/node-catalog", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET node-catalog: %d %s", resp.StatusCode, string(raw))
@@ -835,7 +852,7 @@ CREATE TABLE plans (
 	wg.Wait()
 }
 
-func TestParallelFirstLoadPlansAndNodeCatalogBootstrapConsistency(t *testing.T) {
+func TestParallelFirstLoadPreservesLegacyPlans(t *testing.T) {
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "parallel_first_load.db")
 
@@ -996,45 +1013,16 @@ CREATE TABLE plans (
 		t.Fatalf("expected unbootstrapped before admin first load")
 	}
 
-	// Simulate a mid-bootstrap DB failure on the first attempt -> verify complete atomic rollback
-	// and unchanged subscriptions before retrying parallel first load!
-	rawTrigDB, err := sql.Open("sqlite", dbPath)
+	// Protect both reads with SQLite write-denying triggers. Any accidental
+	// migration or projection also fails the HTTP request.
+	installLegacyReadGuard, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		t.Fatalf("open trigger sqlite: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := rawTrigDB.Exec(`PRAGMA busy_timeout = 5000;`); err != nil {
-		t.Fatalf("pragma: %v", err)
+	defer installLegacyReadGuard.Close()
+	if _, err := installLegacyReadGuard.Exec(`CREATE TRIGGER forbid_implicit_plan_update BEFORE UPDATE ON plans BEGIN SELECT RAISE(ABORT,'read attempted to change plan'); END;`); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := rawTrigDB.Exec(`
-		CREATE TRIGGER fail_http_bootstrap_plan7 BEFORE UPDATE ON plans
-		WHEN NEW.id = ` + itoa64(plan7ID) + `
-		BEGIN
-			SELECT RAISE(ABORT, 'simulated mid-bootstrap failure');
-		END;
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
-	respFail, _ := doJSONReq(t, adminCli, http.MethodGet, portalTS.URL+"/api/admin/node-catalog", nil)
-	if respFail.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("expected 500 on simulated mid-bootstrap DB failure, got %d", respFail.StatusCode)
-	}
-	if done, _ := st.IsNodeCatalogBootstrapped(context.Background()); done {
-		t.Fatalf("failed bootstrap must not set bootstrapped marker")
-	}
-	if cat, _ := st.GetNodeCatalog(context.Background()); len(cat.Entries) != 0 {
-		t.Fatalf("failed bootstrap must roll back catalog, got %+v", cat.Entries)
-	}
-	if pool, _ := st.GetCFPool(context.Background()); len(pool.EffectiveAddresses()) != 0 {
-		t.Fatalf("failed bootstrap must roll back pool, got %+v", pool)
-	}
-	if clashMid := getRaw(portalTS.URL + "/sub/" + reg.User.SubToken + "?format=clash"); clashMid != clashBefore {
-		t.Fatalf("Clash subscription changed after rolled-back bootstrap")
-	}
-	if _, err := rawTrigDB.Exec(`DROP TRIGGER fail_http_bootstrap_plan7;`); err != nil {
-		t.Fatalf("drop trigger: %v", err)
-	}
-	_ = rawTrigDB.Close()
-
 	// Simulate frontend first load firing GET /api/admin/plans and GET /api/admin/node-catalog IN PARALLEL!
 	gateOn.Store(true)
 	type httpRes struct {
@@ -1084,20 +1072,11 @@ CREATE TABLE plans (
 	}
 	var loadedPlan6 model.Plan
 	for _, p := range plansOut.Plans {
-		switch p.Name {
-		case "Legacy-Plan-6":
+		if len(p.NodeIDs) != 0 {
+			t.Fatalf("read converted plan %s", p.Name)
+		}
+		if p.Name == "Legacy-Plan-6" {
 			loadedPlan6 = p
-			if len(p.NodeIDs) != 2 || p.NodeIDs[0] != 1 || p.NodeIDs[1] != 2 {
-				t.Fatalf("parallel first-load GET /plans returned stale Legacy-Plan-6 node_ids=%v, want [1 2]", p.NodeIDs)
-			}
-		case "Legacy-Plan-7":
-			if len(p.NodeIDs) != 3 || p.NodeIDs[2] != 4 {
-				t.Fatalf("parallel first-load GET /plans returned stale Legacy-Plan-7 node_ids=%v, want [1 2 4]", p.NodeIDs)
-			}
-		case "Legacy-Interleaved":
-			if len(p.NodeIDs) != 0 || len(p.InboundBindings) != 3 {
-				t.Fatalf("Legacy-Interleaved must stay untouched: %+v", p)
-			}
 		}
 	}
 
@@ -1105,12 +1084,14 @@ CREATE TABLE plans (
 	if err := json.Unmarshal(catalogRes.body, &snap); err != nil {
 		t.Fatalf("unmarshal catalog: %v", err)
 	}
-	if len(snap.Pool.Addresses) != 3 || snap.Pool.RefCount != 2 {
+	if len(snap.Pool.Addresses) != 0 || snap.Pool.RefCount != 0 {
 		t.Fatalf("unexpected catalog snapshot on parallel first load: %+v", snap.Pool)
 	}
 
-	// Simulate UI editing Legacy-Plan-6 quota using the EXACT plan returned by first-load GET /api/admin/plans:
-	// because GET /plans returned migrated node_ids=[1,2], saving keeps it migrated!
+	if _, err := installLegacyReadGuard.Exec("DROP TRIGGER forbid_implicit_plan_update"); err != nil {
+		t.Fatal(err)
+	}
+	// Editing credit on the original rows preserves the legacy mapping.
 	resp, raw = doJSONReq(t, adminCli, http.MethodPut, portalTS.URL+"/api/admin/plans/"+itoa64(plan6ID), map[string]any{
 		"name":             loadedPlan6.Name,
 		"description":      "updated quota",
@@ -1125,8 +1106,8 @@ CREATE TABLE plans (
 		t.Fatalf("UI save after parallel first load failed (%d): %s", resp.StatusCode, string(raw))
 	}
 	afterSave, _ := st.GetPlan(context.Background(), plan6ID)
-	if len(afterSave.NodeIDs) != 2 || afterSave.NodeIDs[0] != 1 || afterSave.NodeIDs[1] != 2 || afterSave.TrafficLimitGB != 200 {
-		t.Fatalf("UI save regressed migrated plan back to legacy! got %+v", afterSave)
+	if len(afterSave.NodeIDs) != 0 || !reflect.DeepEqual(afterSave.InboundBindings, plan6Bindings) || afterSave.TrafficLimitGB != 200 {
+		t.Fatalf("quota edit changed legacy bindings! got %+v", afterSave)
 	}
 
 	// Verify Clash & V2Ray subscriptions remain byte-for-byte identical after parallel first-load bootstrap!
