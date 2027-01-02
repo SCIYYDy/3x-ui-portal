@@ -225,7 +225,7 @@ func ParseInboundNode(
 	}
 
 	// Security details
-	if security != "reality" && rawStream.TLSSettings != nil {
+	if security == "tls" && rawStream.TLSSettings != nil {
 		node.SNI = strings.TrimSpace(rawStream.TLSSettings.ServerName)
 		node.ALPN = rawStream.TLSSettings.ALPN
 		if len(rawStream.TLSSettings.Certificates) > 0 {
@@ -280,6 +280,9 @@ func ParseInboundNode(
 		}
 		if strings.TrimSpace(binding.SNI) != "" {
 			node.SNI = strings.TrimSpace(binding.SNI)
+			if security == "reality" && node.SNI != node.ExplicitSNI && !matchesRealityServerName(node.SNI, node.RealityServerNames) {
+				node.SubscriptionIssue = "REALITY 覆盖 SNI 必须位于入站 serverNames 允许列表中"
+			}
 		}
 		if strings.TrimSpace(binding.WSHost) != "" {
 			if node.Network == "xhttp" {
@@ -397,4 +400,21 @@ func resolveBaseHost(listen, defaultPublicHost, panelBaseURL string) string {
 		return l
 	}
 	return "127.0.0.1"
+}
+
+func matchesRealityServerName(sni string, allowed []string) bool {
+	target := strings.ToLower(strings.TrimSpace(sni))
+	for _, cand := range allowed {
+		c := strings.ToLower(strings.TrimSpace(cand))
+		if c == "" {
+			continue
+		}
+		if c == target {
+			return true
+		}
+		if strings.HasPrefix(c, "*.") && strings.HasSuffix(target, c[1:]) && len(target) > len(c)-1 {
+			return true
+		}
+	}
+	return false
 }

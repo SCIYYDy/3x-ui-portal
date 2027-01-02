@@ -408,9 +408,7 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 		if effectiveSNI == "" {
 			return model.NodeCatalogEntry{}, errors.New("REALITY 入站缺少 serverNames/SNI")
 		}
-		if ov.SNI != "" && len(parsed.RealityServerNames) > 0 && !matchesRealityServerName(ov.SNI, parsed.RealityServerNames) {
-			return model.NodeCatalogEntry{}, errors.New("REALITY 覆盖 SNI 必须位于入站 serverNames 允许列表中")
-		}
+
 	}
 
 	out := model.NodeCatalogEntry{
@@ -439,23 +437,6 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func matchesRealityServerName(sni string, allowed []string) bool {
-	target := strings.ToLower(strings.TrimSpace(sni))
-	for _, cand := range allowed {
-		c := strings.ToLower(strings.TrimSpace(cand))
-		if c == "" {
-			continue
-		}
-		if c == target {
-			return true
-		}
-		if strings.HasPrefix(c, "*.") && strings.HasSuffix(target, c[1:]) && len(target) > len(c)-1 {
-			return true
-		}
-	}
-	return false
 }
 
 func copyStringMap(src map[string]string) map[string]string {

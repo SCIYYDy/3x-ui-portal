@@ -31,6 +31,7 @@ func TestTLSServerNameComesFromPublication(t *testing.T) {
 		{`{"network":"xhttp","security":"tls","xhttpSettings":{"host":"old.example"}}`, model.PlanInboundBinding{PublicHost: "192.0.2.3", WSHost: "route.example"}, "", "route.example"},
 		{`{"network":"grpc","security":"tls","grpcSettings":{"authority":"grpc.example:443"}}`, model.PlanInboundBinding{PublicHost: "front.example"}, "", "grpc.example"},
 		{`{"network":"tcp","security":"tls","wsSettings":{"host":"stale.example"},"realitySettings":{"serverNames":["stale.example"]}}`, model.PlanInboundBinding{PublicHost: "front.example"}, "", "front.example"},
+		{`{"network":"tcp","security":"none","tlsSettings":{"serverName":"inactive.example"}}`, model.PlanInboundBinding{TLSOverride: "tls", PublicHost: "outside.example"}, "", "outside.example"},
 		{raw, model.PlanInboundBinding{PublicHost: "192.0.2.3"}, "", ""},
 		{raw, model.PlanInboundBinding{PublicHost: "192.0.2.3", SNI: "explicit.example"}, "", "explicit.example"},
 	} {
@@ -50,6 +51,8 @@ func TestRejectConflictingSecurityOrMemberFlow(t *testing.T) {
 		{model.PlanInboundBinding{Flow: "xtls-rprx-vision"}, true},
 		{model.PlanInboundBinding{TLSOverride: "tls"}, true},
 		{model.PlanInboundBinding{PublicHost: "front.example"}, false},
+		{model.PlanInboundBinding{SNI: "other.test"}, true},
+		{model.PlanInboundBinding{SNI: "cover.test"}, false},
 	} {
 		n := xui.ParseInboundNode(in, &tc.bind, "", "", "fixture", "")
 		if (n.SubscriptionIssue != "") != tc.invalid {

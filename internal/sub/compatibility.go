@@ -106,6 +106,15 @@ func ExportIssue(n xui.ParsedNode, target string) string {
 	if n.Flow != "" && (n.Flow != "xtls-rprx-vision" || n.Protocol != "vless" || n.Network != "tcp" || n.Security == "none") {
 		return "当前 Flow 仅支持 VLESS RAW + TLS/REALITY 的 xtls-rprx-vision"
 	}
+	if n.Network == "ws" || n.Network == "xhttp" {
+		path := n.WSPath
+		if n.Network == "xhttp" {
+			path = n.XHTTPPath
+		}
+		if path != "" && (!strings.HasPrefix(path, "/") || strings.IndexFunc(path, func(r rune) bool { return r <= 0x20 || r == 0x7f }) >= 0) {
+			return "生效的传输路径必须以 / 开头且不能包含空白字符"
+		}
+	}
 	switch n.Network {
 	case "tcp":
 	case "ws":

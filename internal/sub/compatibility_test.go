@@ -137,3 +137,14 @@ func TestDoNotPublishInsecureTLS(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectInvalidLegacyTransportPath(t *testing.T) {
+	for _, net := range []string{"ws", "xhttp"} {
+		n := xui.ParsedNode{Network: net, Protocol: "vless", Security: "tls", WSPath: "/invalid path", XHTTPPath: "missing-slash"}
+		for _, target := range []string{sub.TargetGenericURI, sub.TargetXray, sub.TargetMihomo} {
+			if !strings.Contains(sub.ExportIssue(n, target), "路径") {
+				t.Fatalf("%s accepted %s", target, net)
+			}
+		}
+	}
+}

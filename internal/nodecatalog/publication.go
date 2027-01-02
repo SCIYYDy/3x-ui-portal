@@ -93,12 +93,6 @@ func effectiveIssue(origin, public xui.ParsedNode) string {
 	if public.Network == "grpc" && strings.TrimSpace(public.GRPCServiceName) == "" {
 		return "gRPC 对外入口需要 serviceName"
 	}
-	if public.Network == "ws" || public.Network == "xhttp" {
-		path := endpoint(public).Path
-		if !strings.HasPrefix(path, "/") || hasControlOrWhitespace(path) {
-			return "生效的传输路径必须以 / 开头且不能包含空白字符"
-		}
-	}
 	return sub.ExportIssue(public, sub.TargetGenericURI)
 }
 
@@ -204,9 +198,6 @@ func describeEffectiveRoute(in xui.Inbound, origin, n xui.ParsedNode) Route {
 // a legacy row. Legitimate edge TLS termination and path rewriting remain possible.
 func BindingIssue(in xui.Inbound, binding model.PlanInboundBinding, settings model.SiteSettings) string {
 	n := xui.ParseInboundNode(in, &binding, settings.DefaultPublicHost, settings.XUI.BaseURL, "", "")
-	if n.Security == "reality" && binding.SNI != "" && !matchesRealityServerName(binding.SNI, n.RealityServerNames) {
-		return "REALITY 覆盖 SNI 必须位于入站 serverNames 允许列表中"
-	}
 	return effectiveIssue(ParseOrigin(in), n)
 }
 
