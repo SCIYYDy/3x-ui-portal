@@ -107,9 +107,9 @@
           </div>
         </div>
 
-        <div v-if="hasPlan && data.node_count === 0" class="banner banner-warning" role="status">套餐中暂无可下发入口，请联系管理员检查节点映射。</div>
+        <div v-if="hasPlan && data.node_count === 0 && data.target_counts" class="banner banner-warning" role="status">套餐中暂无可下发入口，请联系管理员检查节点映射。</div>
 
-        <div v-if="targetSummary" class="form-hint" data-testid="member-target-counts">{{ targetSummary }}</div>
+        <div v-if="hasPlan" class="form-hint" data-testid="member-target-counts">{{ targetSummary }}</div>
         <div class="sub-url-box" :class="{ 'is-disabled': !hasPlan }" :aria-disabled="!hasPlan ? 'true' : undefined">
           <span class="mono sub-url-text">{{ data.sub_url }}</span>
         </div>
@@ -158,22 +158,14 @@
           <summary>客户端无法自动识别格式？展开手动复制</summary>
           <div class="sub-fallback-actions">
             <button
+              v-for="link in manualSubscriptions"
+              :key="link.target"
               type="button"
               class="text-action-btn"
-              :disabled="!hasPlan || data.target_counts?.mihomo_yaml === 0"
-              @click="copySub(data.clash_sub_url, 'Clash 格式订阅链接')"
-            >
-              {{ data.target_counts?.mihomo_yaml === 0 ? 'Clash 格式无兼容节点' : '复制 Clash 格式' }}
-            </button>
-            <span class="sub-fallback-sep">·</span>
-            <button
-              type="button"
-              class="text-action-btn"
-              :disabled="!hasPlan || data.target_counts?.generic_uri === 0"
-              @click="copySub(data.v2ray_sub_url, 'V2Ray 格式订阅链接')"
-            >
-              {{ data.target_counts?.generic_uri === 0 ? '通用格式无兼容节点' : '复制 V2Ray 格式' }}
-            </button>
+              :data-target="link.target"
+              :disabled="!hasPlan || data.target_counts?.[link.target] === 0"
+              @click="copySub(link.url, link.name + '订阅链接')"
+            >{{ data.target_counts?.[link.target] === 0 ? link.name + ' 无兼容节点' : '复制 ' + link.name }}</button>
           </div>
         </details>
       </div>
@@ -452,13 +444,26 @@ const hasPlan = computed(() => {
   return data.value.user.plan_id != null && data.value.plan !== null
 })
 
+const subscriptionTargets = [
+  { target: 'generic_uri', name: '通用 URI（V2Ray 格式）', url: 'v2ray_sub_url' },
+  { target: 'xray_uri', name: 'Xray URI', url: 'xray_sub_url' },
+  { target: 'mihomo_yaml', name: 'Mihomo YAML（Clash 格式）', url: 'clash_sub_url' },
+  { target: 'mihomo_uri', name: 'Mihomo URI', url: 'mihomo_uri_sub_url' },
+] as const
+
+const manualSubscriptions = computed(() => subscriptionTargets.flatMap(({ target, name, url }) => {
+  const href = data.value?.[url]
+  return href ? [{ target, name, url: href }] : []
+}))
+
 const targetSummary = computed(() => {
   const counts = data.value?.target_counts
-  if (!counts) return ''
-  const targets = [['generic_uri', '通用 URI'], ['xray_uri', 'Xray URI'], ['mihomo_yaml', 'Mihomo YAML'], ['mihomo_uri', 'Mihomo URI']] as const
-  return targets.filter(([k]) => Number.isSafeInteger(counts[k])).map(([k, name]) =>
-    name + (counts[k] === 0 ? ' 无兼容节点' : ' 可导出 ' + counts[k] + ' 个'),
-  ).join(' · ')
+  if (!counts) return '各目标的兼容节点数待确认。'
+  return subscriptionTargets.map(({ target, name }) => {
+    const n = counts[target]
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return name + ' 待确认'
+    return name + (n === 0 ? ' 无兼容节点' : ' 可导出 ' + n + ' 个')
+  }).join(' · ')
 })
 
 const trafficPercent = computed(() => {

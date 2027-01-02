@@ -543,7 +543,7 @@
               <PublishRouteView v-if="draftRoutes[0]" :route="draftRoutes[0]" :draft="!nodePreview" hints />
               <details v-if="draftRoutes.length > 1" class="sub-fallback-details">
                 <summary>其余 {{ draftRoutes.length - 1 }} 个入口</summary>
-                <PublishRouteView v-for="(route, index) in draftRoutes.slice(1)" :key="index" :route="route" :draft="!nodePreview" />
+                <PublishRouteView v-for="(route, index) in draftRoutes.slice(1)" :key="index" :route="route" :draft="!nodePreview" hints />
               </details>
               <div v-if="nodeItem?.mode !== 'unconfigured' && nodeItem?.bindings?.length && isNodeConfigDirty" class="form-hint">
                 当前入口：{{ endpointText(catalogRoute(nodeItem, nodeConfigModal.inbound).public, nodeConfigNetwork) }}

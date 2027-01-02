@@ -1,13 +1,13 @@
 package nodecatalog
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
 
@@ -52,13 +52,7 @@ type Route struct {
 // or panel management address is never an inbound certificate name declaration.
 func ParseOrigin(in xui.Inbound) xui.ParsedNode {
 	n := xui.ParseInboundNode(in, nil, "", "", "", "")
-	if n.Security != "reality" {
-		var stream struct {
-			TLS struct{ ServerName string } `json:"tlsSettings"`
-		}
-		_ = json.Unmarshal([]byte(in.StreamSettings), &stream)
-		n.SNI = strings.TrimSpace(stream.TLS.ServerName)
-	}
+	n.SNI = n.ExplicitSNI
 	return n
 }
 
@@ -66,19 +60,7 @@ func directSNI(origin xui.ParsedNode, override, transportHost, publicHost, secur
 	if security != "tls" && security != "reality" {
 		return ""
 	}
-	return firstNonEmpty(override, origin.SNI, dnsName(transportHost), dnsName(publicHost))
-}
-
-func dnsName(host string) string {
-	host = strings.TrimSpace(host)
-	if name, _, err := net.SplitHostPort(host); err == nil {
-		host = name
-	}
-	host = strings.Trim(host, "[]")
-	if net.ParseIP(host) != nil {
-		return ""
-	}
-	return host
+	return firstNonEmpty(override, origin.ExplicitSNI, xui.TLSNameFromHost(transportHost), xui.TLSNameFromHost(publicHost))
 }
 
 func flowIssue(origin, public xui.ParsedNode) string {
@@ -117,24 +99,19 @@ func effectiveIssue(origin, public xui.ParsedNode) string {
 			return "生效的传输路径必须以 / 开头且不能包含空白字符"
 		}
 	}
-	return ""
+	return sub.ExportIssue(public, sub.TargetGenericURI)
 }
 
 func clientSupport(n xui.ParsedNode, issue string) ClientSupport {
-	generic := ClientCapability{Supported: issue == "", Reason: issue}
-	mihomo := generic
-	if generic.Supported && n.Network == "xhttp" && (n.Protocol == "vmess" || n.Protocol == "trojan") {
-		mihomo = ClientCapability{Reason: fmt.Sprintf("Mihomo 不支持 %s 的 XHTTP 传输", n.Protocol)}
-	}
-	xray := generic
-	if generic.Supported && n.Protocol == "vless" && n.Security == "none" {
-		host := strings.Trim(n.Host, "[]")
-		ip := net.ParseIP(host)
-		if (ip == nil && isValidPublicDomain(host)) || (ip != nil && !ip.IsPrivate() && !ip.IsLoopback()) {
-			xray = ClientCapability{Reason: "Xray 拒绝公开地址上的明文 VLESS；需选用兼容的客户端或配置实际 TLS/REALITY"}
+	capability := func(target string) ClientCapability {
+		reason := issue
+		if reason == "" {
+			reason = sub.ExportIssue(n, target)
 		}
+		return ClientCapability{Supported: reason == "", Reason: reason}
 	}
-	return ClientSupport{GenericURI: generic, XrayURI: xray, MihomoURI: mihomo, MihomoYAML: mihomo}
+	mihomo := capability(sub.TargetMihomo)
+	return ClientSupport{GenericURI: capability(sub.TargetGenericURI), XrayURI: capability(sub.TargetXray), MihomoURI: mihomo, MihomoYAML: mihomo}
 }
 
 func endpoint(n xui.ParsedNode) Endpoint {
@@ -172,7 +149,9 @@ func mappingConditions(network string, origin, public Endpoint) []string {
 		return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(e.Port))
 	}
 	loopback := net.ParseIP(strings.Trim(origin.Host, "[]")).IsLoopback() || strings.EqualFold(origin.Host, "localhost")
-	if loopback || origin.Port != public.Port || network == "ws" || network == "grpc" || network == "xhttp" {
+	if loopback {
+		conditions = append(conditions, fmt.Sprintf("源站仅监听本机 %s。对外入口 %s 必须有转发到该监听的代理或端口映射；外部转发尚未验证。", label(origin), label(public)))
+	} else if origin.Port != public.Port || network == "ws" || network == "grpc" || network == "xhttp" {
 		conditions = append(conditions, fmt.Sprintf("核对 %s 是否能到达源站 %s；使用前置时需转发到实际监听地址和端口。", label(public), label(origin)))
 	}
 	if public.Path != "" {
@@ -194,6 +173,9 @@ func mappingConditions(network string, origin, public Endpoint) []string {
 	}
 	if public.Security == "tls" && public.SNI != "" {
 		conditions = append(conditions, fmt.Sprintf("对外 TLS 证书需覆盖 %s。", public.SNI))
+	}
+	if public.Security == "tls" && public.SNI == "" && net.ParseIP(strings.Trim(public.Host, "[]")) != nil {
+		conditions = append(conditions, fmt.Sprintf("对外 TLS 证书的 IP SAN 需包含 %s。", public.Host))
 	}
 	if public.Security != origin.Security {
 		conditions = append(conditions, fmt.Sprintf("前置对外使用 %s，回源连接需使用 %s。", public.Security, origin.Security))

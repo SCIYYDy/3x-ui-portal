@@ -78,7 +78,9 @@ export function endpointText(ep: PublishEndpoint | undefined, network: string, o
 export function mappingConditions(origin: PublishEndpoint | undefined, external: PublishEndpoint | undefined, network: string): string[] {
   if (!origin || !external) return []
   const hints = []
-  if (isLoopback(origin.host || '') || external.port !== origin.port) {
+  if (isLoopback(origin.host || '')) {
+    hints.push('源站仅监听本机 ' + addressText(origin, true) + '。请确认从 ' + addressText(external) + ' 到该监听的外部转发，当前尚未验证。')
+  } else if (external.port !== origin.port) {
     hints.push('核对前置将外部连接转发至源站监听 ' + addressText(origin, true) + '。')
   }
   if (['ws', 'xhttp', 'grpc'].includes(network)) {

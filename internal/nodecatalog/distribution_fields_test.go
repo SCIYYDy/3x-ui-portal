@@ -33,7 +33,7 @@ func TestDistributionRequiredFields(t *testing.T) {
 		{"grpc-default", "vless", "", grpc, "cf_pool", "", true},
 		{"grpc-multi", "vless", "", strings.Replace(grpc, `"authority":`, `"multiMode":true,"authority":`, 1), "cf_pool", "", false},
 		{"grpc-authority-sni-fallback", "vless", "", strings.Replace(grpc, "edge.example.org", "different.example.org", 1), "direct", "", true},
-		{"grpc-explicit-sni-mismatch", "vless", "", strings.Replace(grpc, `"grpcSettings":`, `"tlsSettings":{"serverName":"different.example.org"},"grpcSettings":`, 1), "direct", "", false},
+		{"grpc-explicit-sni-mismatch", "vless", "", strings.Replace(grpc, `"grpcSettings":`, `"tlsSettings":{"serverName":"different.example.org"},"grpcSettings":`, 1), "direct", "", true},
 		{"vmess-xhttp-auto", "vmess", "", xhttp, "cf_pool", "", true},
 		{"vmess-xhttp-mode", "vmess", "", strings.Replace(xhttp, "auto", "stream-one", 1), "cf_pool", "", false},
 		{"vless-xhttp-mode", "vless", "", strings.Replace(xhttp, "auto", "stream-one", 1), "direct", "", true},

@@ -139,15 +139,17 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 	subURL := fmt.Sprintf("%s/sub/%s", baseURL, u.SubToken)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":          toMemberUserDTO(u),
-		"plan":          plan,
-		"site_name":     settings.SiteName,
-		"announcement":  settings.Announcement,
-		"sub_url":       subURL,
-		"v2ray_sub_url": subURL + "?format=v2ray",
-		"clash_sub_url": subURL + "?format=clash",
-		"node_count":    nodeCount,
-		"target_counts": nodecatalog.MemberTargetCounts(bindings, origins, settings, u),
+		"user":               toMemberUserDTO(u),
+		"plan":               plan,
+		"site_name":          settings.SiteName,
+		"announcement":       settings.Announcement,
+		"sub_url":            subURL,
+		"v2ray_sub_url":      subURL + "?format=v2ray",
+		"clash_sub_url":      subURL + "?format=clash",
+		"xray_sub_url":       subURL + "?format=xray",
+		"mihomo_uri_sub_url": subURL + "?format=mihomo-uri",
+		"node_count":         nodeCount,
+		"target_counts":      nodecatalog.MemberTargetCounts(bindings, origins, settings, u),
 	})
 }
 
@@ -219,12 +221,14 @@ func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
 	subURL := fmt.Sprintf("%s/sub/%s", baseURL, newToken)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sub_token":       newToken,
-		"client_uuid":     newUUID,
-		"sub_url":         subURL,
-		"v2ray_sub_url":   subURL + "?format=v2ray",
-		"clash_sub_url":   subURL + "?format=clash",
-		"cleared_devices": clearedDevices,
+		"sub_token":          newToken,
+		"client_uuid":        newUUID,
+		"sub_url":            subURL,
+		"v2ray_sub_url":      subURL + "?format=v2ray",
+		"clash_sub_url":      subURL + "?format=clash",
+		"xray_sub_url":       subURL + "?format=xray",
+		"mihomo_uri_sub_url": subURL + "?format=mihomo-uri",
+		"cleared_devices":    clearedDevices,
 	})
 }
 

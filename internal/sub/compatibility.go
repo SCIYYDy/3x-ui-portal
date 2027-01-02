@@ -25,6 +25,12 @@ var ErrNoCompatibleNodes = errors.New("当前订阅没有适用于所选目标�
 // ExportTarget selects the node profile independently of the requested encoding.
 // In particular, a Mihomo provider can fetch format=v2ray from the same URL.
 func ExportTarget(queryFormat, userAgent string) string {
+	switch strings.ToLower(strings.TrimSpace(queryFormat)) {
+	case "xray":
+		return TargetXray
+	case "mihomo-uri":
+		return TargetMihomo
+	}
 	ua := strings.ToLower(userAgent)
 	switch {
 	case strings.Contains(ua, "mihomo"), strings.Contains(ua, "clash.meta"), strings.Contains(ua, "clashmeta"),
@@ -39,7 +45,7 @@ func ExportTarget(queryFormat, userAgent string) string {
 		return targetUnverifiedApp
 	case DetectFormat(queryFormat, userAgent) == FormatClash:
 		return TargetMihomo // the requested YAML dialect, even for manual downloads
-	case strings.EqualFold(strings.TrimSpace(queryFormat), "xray"), ua == "xray", strings.HasPrefix(ua, "xray/"), strings.HasPrefix(ua, "xray-core/"):
+	case ua == "xray", strings.HasPrefix(ua, "xray/"), strings.HasPrefix(ua, "xray-core/"):
 		return TargetXray
 	case strings.EqualFold(strings.TrimSpace(queryFormat), "shadowrocket"):
 		return targetUnverifiedApp

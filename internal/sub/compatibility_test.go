@@ -28,6 +28,8 @@ func TestCompatibleSubscriptionUsesClientAndEncoding(t *testing.T) {
 		{"yaml", "manual", sub.FormatClash, sub.TargetMihomo, 1},
 		{"base64", "manual", sub.FormatV2Ray, sub.TargetGenericURI, 3},
 		{"", "Unknown/1.0", sub.FormatV2Ray, sub.TargetGenericURI, 3},
+		{"mihomo-uri", "manual", sub.FormatV2Ray, sub.TargetMihomo, 1},
+		{"xray", "Mihomo/1.19.35", sub.FormatV2Ray, sub.TargetXray, 3},
 		{"xray", "Xray/26", sub.FormatV2Ray, sub.TargetXray, 3},
 	} {
 		format := sub.DetectFormat(tc.query, tc.ua)

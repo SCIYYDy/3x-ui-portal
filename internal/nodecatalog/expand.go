@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -303,22 +302,6 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 	if parsed.Protocol == "trojan" && effectiveTLS != "tls" {
 		return model.NodeCatalogEntry{}, errors.New("Trojan 的 Clash 订阅需要对外 TLS")
 	}
-	if parsed.Network == "grpc" {
-		authority := parsed.GRPCAuthority
-		effectiveSNI := directSNI(parsed, ov.SNI, parsed.GRPCAuthority, cleanHost, effectiveTLS)
-		if effectiveTLS == "none" {
-			effectiveSNI = cleanHost
-		}
-		if mode != model.NodeModeDirect {
-			effectiveSNI = firstNonEmpty(ov.SNI, cleanHost)
-			if entry.InheritCFDomain != nil {
-				authority = cleanHost
-			}
-		}
-		if authority != "" && !strings.EqualFold(authority, effectiveSNI) {
-			return model.NodeCatalogEntry{}, errors.New("Clash gRPC 无法导出独立于端点 SNI 的 authority")
-		}
-	}
 	// Validate SNI override if explicitly specified.
 	if ov.SNI != "" {
 		cleanSNI, sniErr := ValidateDomainHost(ov.SNI, "SNI")
@@ -427,22 +410,6 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 		}
 		if ov.SNI != "" && len(parsed.RealityServerNames) > 0 && !matchesRealityServerName(ov.SNI, parsed.RealityServerNames) {
 			return model.NodeCatalogEntry{}, errors.New("REALITY 覆盖 SNI 必须位于入站 serverNames 允许列表中")
-		}
-	}
-
-	// Validate effective TLS SNI on direct TLS override against a bare IP without SNI.
-	if mode == model.NodeModeDirect && ov.TLSOverride == "tls" {
-		transportHost := ""
-		switch parsed.Network {
-		case "ws":
-			transportHost = firstNonEmpty(ov.WSHost, parsed.WSHost)
-		case "xhttp":
-			transportHost = firstNonEmpty(ov.WSHost, parsed.XHTTPHost)
-		case "grpc":
-			transportHost = parsed.GRPCAuthority
-		}
-		if firstNonEmpty(ov.SNI, parsed.SNI, dnsName(transportHost)) == "" && net.ParseIP(cleanHost) != nil {
-			return model.NodeCatalogEntry{}, errors.New("直连模式使用裸 IP 并强制开启 TLS 时必须填写 SNI 域名")
 		}
 	}
 

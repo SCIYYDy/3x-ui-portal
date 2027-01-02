@@ -294,13 +294,15 @@ export interface User {
 }
 
 export interface DashboardData {
-  target_counts?: Partial<Record<ClientTarget, number>>
+  target_counts?: Partial<Record<ClientTarget, number>> | null
   user: User
   plan: Plan | null
   site_name: string
   announcement: string
   sub_url: string
   v2ray_sub_url: string
+  xray_sub_url?: string
+  mihomo_uri_sub_url?: string
   clash_sub_url: string
   node_count: number
 }
