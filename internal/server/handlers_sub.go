@@ -136,26 +136,11 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "failed to load upstream inbounds", http.StatusBadGateway)
 				return
 			}
-			inMap := make(map[int]xui.Inbound, len(inbounds))
-			for _, in := range inbounds {
-				inMap[in.ID] = in
-			}
-
-			// Legacy bindings are already the public routes. Pass all live candidates to
-			// the renderer so an unsupported old binding gets a compatibility result.
-			effectiveBindings := plan.InboundBindings
+			var catalogBindings []model.PlanInboundBinding
 			if len(plan.NodeIDs) > 0 {
-				effectiveBindings = nodecatalog.ResolvePlanBindingsForInbounds(r.Context(), s.store, plan, inbounds, true)
+				catalogBindings = nodecatalog.ResolvePlanBindingsForInbounds(r.Context(), s.store, plan, inbounds, true)
 			}
-			for i := range effectiveBindings {
-				b := effectiveBindings[i]
-				in, ok := inMap[b.InboundID]
-				if !ok || !in.Enable {
-					continue
-				}
-				node := xui.ParseInboundNode(in, &b, settings.DefaultPublicHost, settings.XUI.BaseURL, u.ClientUUID, u.XUIEmail)
-				nodes = append(nodes, node)
-			}
+			nodes = nodecatalog.SubscriptionNodes(plan, catalogBindings, inbounds, settings, u)
 		}
 	}
 
