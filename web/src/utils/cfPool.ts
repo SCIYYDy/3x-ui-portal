@@ -68,6 +68,10 @@ export function checkPoolPreview(result: PoolPreview, revision: number) {
   }
 }
 
+export function enabledEntriesFirst(entries: readonly CFPoolEntry[]): CFPoolEntry[] {
+  return [...entries.filter(entry => entry.enabled), ...entries.filter(entry => !entry.enabled)]
+}
+
 export function protectLastAddress(pool: PoolSnapshot, entry: CFPoolEntry) {
   return (pool.ref_count > 0 || (pool.plan_ref_count || 0) > 0) && pool.addresses.length === 1 && entry.enabled && !entry.deleted
 }
