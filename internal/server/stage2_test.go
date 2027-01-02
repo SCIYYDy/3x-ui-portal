@@ -92,7 +92,7 @@ func TestStage2HWIDModesConcurrencyUnbindAndProbeE2E(t *testing.T) {
 			Listen:         "0.0.0.0",
 			Port:           livePort,
 			Protocol:       "vless",
-			StreamSettings: `{"network":"tcp","security":"reality"}`,
+			StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"serverNames":["cover.example.test"],"shortIds":["ab"],"settings":{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}`,
 		},
 		{
 			ID:             2,

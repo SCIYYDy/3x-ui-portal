@@ -2,6 +2,7 @@ package sub_test
 
 import (
 	"encoding/base64"
+	"errors"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -155,8 +156,8 @@ func TestGenerateV2RayAndClashWithProtocolsAndOverrides(t *testing.T) {
 	if uReality.Query().Get("security") != "reality" || uReality.Query().Get("pbk") != "PUBKEY_PLACEHOLDER_123" || uReality.Query().Get("flow") != "xtls-rprx-vision" {
 		t.Fatalf("unexpected reality uri: %s", lines[3])
 	}
-	if strings.Contains(lines[3], "mlkem") || strings.Contains(lines[3], "support-x25519mlkem768") {
-		t.Fatalf("v2ray reality uri must not contain clash mlkem parameter: %s", lines[3])
+	if uReality.Query().Get("support-x25519mlkem768") != "true" {
+		t.Fatalf("REALITY URI missing the YAML compatibility option")
 	}
 	if !strings.HasPrefix(lines[4], "vmess://") || !strings.HasPrefix(lines[5], "trojan://") || !strings.HasPrefix(lines[6], "ss://") {
 		t.Fatalf("expected vmess, trojan, ss URIs in lines 4..6: %v", lines[4:])
@@ -669,87 +670,31 @@ func TestGenerateClashYAMLMihomoBinaryCheck(t *testing.T) {
 	}
 }
 
-func TestClashRealityMLKEM768Compatibility(t *testing.T) {
-	uid := "11111111-2222-3333-4444-555555555555"
-	cases := []struct {
-		name        string
-		stream      string
-		wantRO      bool
-		wantPubKey  string
-		wantShortID string
+func TestRealityRequiresEffectiveHandshakeFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings string
+		valid          bool
 	}{
-		{
-			name:       "pubkey-only",
-			stream:     `{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.example.com"],"settings":{"publicKey":"PUBKEY_ONLY_123","fingerprint":"chrome"}}}`,
-			wantRO:     true,
-			wantPubKey: "PUBKEY_ONLY_123",
-		},
-		{
-			name:        "shortid-only",
-			stream:      `{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.example.com"],"shortIds":["ab12cd"]}}`,
-			wantRO:      true,
-			wantShortID: "ab12cd",
-		},
-		{
-			name:   "empty-reality-opts",
-			stream: `{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.example.com"]}}`,
-			wantRO: false,
-		},
-	}
-
-	for _, tc := range cases {
+		{"public key only", `"settings":{"publicKey":"fixture"}`, false},
+		{"short ID only", `"shortIds":["ab"]`, false},
+		{"missing options", `"settings":{}`, false},
+		{"empty short ID explicitly allowed", `"settings":{"publicKey":"fixture"},"shortIds":[""]`, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := xui.Inbound{
-				ID:             1,
-				Remark:         tc.name,
-				Enable:         true,
-				Listen:         "0.0.0.0",
-				Port:           443,
-				Protocol:       "vless",
-				StreamSettings: tc.stream,
-			}
-			node := xui.ParseInboundNode(in, nil, "edge.example.com", "", uid, "alice")
-
-			yml, err := sub.GenerateClashYAML([]xui.ParsedNode{node}, "")
-			if err != nil {
-				t.Fatalf("GenerateClashYAML: %v", err)
-			}
-			var parsed struct {
-				Proxies []map[string]any `yaml:"proxies"`
-			}
-			if err := yaml.Unmarshal([]byte(yml), &parsed); err != nil {
-				t.Fatalf("yaml.Unmarshal: %v", err)
-			}
-			if len(parsed.Proxies) != 1 {
-				t.Fatalf("expected 1 proxy, got %d", len(parsed.Proxies))
-			}
-			ro, hasRO := parsed.Proxies[0]["reality-opts"].(map[string]any)
-			if hasRO != tc.wantRO {
-				t.Fatalf("has reality-opts = %v, want %v (proxy=%+v)", hasRO, tc.wantRO, parsed.Proxies[0])
-			}
-			if tc.wantRO {
-				if ro["support-x25519mlkem768"] != true {
-					t.Fatalf("expected support-x25519mlkem768=true, got %#v", ro["support-x25519mlkem768"])
+			in := xui.Inbound{Protocol: "vless", StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"serverNames":["cover.example.org"],` + tc.settings + `}}`}
+			n := xui.ParseInboundNode(in, nil, "edge.example.org", "", "test-user", "")
+			nodes := []xui.ParsedNode{n}
+			y, yamlErr := sub.GenerateClashYAML(nodes, "")
+			b, uriErr := sub.GenerateV2RayBase64(nodes)
+			if !tc.valid {
+				if !errors.Is(yamlErr, sub.ErrNoCompatibleNodes) || !errors.Is(uriErr, sub.ErrNoCompatibleNodes) {
+					t.Fatalf("incomplete REALITY accepted: YAML %v, URI %v", yamlErr, uriErr)
 				}
-				if tc.wantPubKey != "" && ro["public-key"] != tc.wantPubKey {
-					t.Fatalf("expected public-key=%q, got %#v", tc.wantPubKey, ro["public-key"])
-				}
-				if tc.wantShortID != "" && ro["short-id"] != tc.wantShortID {
-					t.Fatalf("expected short-id=%q, got %#v", tc.wantShortID, ro["short-id"])
-				}
+				return
 			}
-
-			// Verify V2Ray Base64 output remains unaffected
-			b64, err := sub.GenerateV2RayBase64([]xui.ParsedNode{node})
-			if err != nil {
-				t.Fatalf("GenerateV2RayBase64: %v", err)
-			}
-			rawURI, err := base64.StdEncoding.DecodeString(b64)
-			if err != nil {
-				t.Fatalf("decode v2ray base64: %v", err)
-			}
-			if strings.Contains(string(rawURI), "mlkem") || strings.Contains(string(rawURI), "support-x25519mlkem768") {
-				t.Fatalf("v2ray URI unexpectedly modified: %s", string(rawURI))
+			decoded, err := base64.StdEncoding.DecodeString(b)
+			if yamlErr != nil || uriErr != nil || err != nil || !strings.Contains(y, "support-x25519mlkem768: true") || !strings.Contains(string(decoded), "support-x25519mlkem768=true") {
+				t.Fatal("complete REALITY must carry the option in both formats")
 			}
 		})
 	}
