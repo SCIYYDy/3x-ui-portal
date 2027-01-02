@@ -10,16 +10,18 @@ import (
 
 // ParsedNode represents a clean, resolved proxy node ready for V2Ray URI & Clash YAML generation.
 type ParsedNode struct {
-	InboundID  int
-	Name       string
-	Protocol   string // vless | vmess | trojan | shadowsocks
-	Host       string
-	Port       int
-	UUID       string
-	Password   string // trojan password or shadowsocks password
-	SSMethod   string // shadowsocks cipher method
-	SSServerPW string // shadowsocks 2022 multi-user server password if present
-	Flow       string
+	SubscriptionIssue       string
+	RequiresVLESSEncryption bool
+	InboundID               int
+	Name                    string
+	Protocol                string // vless | vmess | trojan | shadowsocks
+	Host                    string
+	Port                    int
+	UUID                    string
+	Password                string // trojan password or shadowsocks password
+	SSMethod                string // shadowsocks cipher method
+	SSServerPW              string // shadowsocks 2022 multi-user server password if present
+	Flow                    string
 
 	Network         string // tcp | ws | grpc | xhttp
 	WSPath          string
@@ -50,17 +52,32 @@ type ParsedNode struct {
 }
 
 type rawInboundSettings struct {
-	Method   string `json:"method"`
-	Password string `json:"password"`
-	Clients  []struct {
+	Decryption string `json:"decryption"`
+	Encryption string `json:"encryption"`
+	Method     string `json:"method"`
+	Password   string `json:"password"`
+	Clients    []struct {
 		ID       string `json:"id"`
 		Email    string `json:"email"`
 		Password string `json:"password"`
 		Flow     string `json:"flow"`
+		Method   string `json:"method"`
 	} `json:"clients"`
 }
 
 type rawStreamSettings struct {
+	FinalMask   map[string]any `json:"finalmask"`
+	TCPSettings *struct {
+		Header struct {
+			Type string `json:"type"`
+		} `json:"header"`
+	} `json:"tcpSettings"`
+	RAWSettings *struct {
+		Header struct {
+			Type string `json:"type"`
+		} `json:"header"`
+	} `json:"rawSettings"`
+	Method      string `json:"method"`
 	Network     string `json:"network"`
 	Security    string `json:"security"`
 	TLSSettings *struct {
@@ -81,9 +98,11 @@ type rawStreamSettings struct {
 		ServerNames  []string `json:"serverNames"`
 		PrivateKey   string   `json:"privateKey"`
 		ShortIDs     []string `json:"shortIds"`
+		MLDSASeed    string   `json:"mldsa65Seed"`
 		MinClientVer string   `json:"minClientVer"`
 		Settings     *struct {
 			PublicKey   string `json:"publicKey"`
+			MLDSAVerify string `json:"mldsa65Verify"`
 			Fingerprint string `json:"fingerprint"`
 			SpiderX     string `json:"spiderX"`
 			ServerName  string `json:"serverName"`
@@ -97,17 +116,10 @@ type rawStreamSettings struct {
 	GRPCSettings *struct {
 		ServiceName string `json:"serviceName"`
 		Authority   string `json:"authority"`
+		MultiMode   bool   `json:"multiMode"`
 	} `json:"grpcSettings"`
-	XHTTPSettings *struct {
-		Path string `json:"path"`
-		Host string `json:"host"`
-		Mode string `json:"mode"`
-	} `json:"xhttpSettings"`
-	SplitHTTPSettings *struct {
-		Path string `json:"path"`
-		Host string `json:"host"`
-		Mode string `json:"mode"`
-	} `json:"splithttpSettings"`
+	XHTTPSettings     map[string]any `json:"xhttpSettings"`
+	SplitHTTPSettings map[string]any `json:"splithttpSettings"`
 }
 
 // ParseInboundNode combines a 3x-ui inbound definition, optional plan binding overrides,
@@ -121,15 +133,19 @@ func ParseInboundNode(
 	userEmail string,
 ) ParsedNode {
 	var rawSet rawInboundSettings
+	var settingsErr, streamErr error
 	if in.Settings != "" {
-		_ = json.Unmarshal([]byte(in.Settings), &rawSet)
+		settingsErr = json.Unmarshal([]byte(in.Settings), &rawSet)
 	}
 	var rawStream rawStreamSettings
 	if in.StreamSettings != "" {
-		_ = json.Unmarshal([]byte(in.StreamSettings), &rawStream)
+		streamErr = json.Unmarshal([]byte(in.StreamSettings), &rawStream)
 	}
 
 	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
+	if rawStream.Method != "" {
+		rawStream.Network = rawStream.Method
+	}
 	network := normalizeNetwork(rawStream.Network)
 	security := strings.ToLower(strings.TrimSpace(rawStream.Security))
 	if security == "" {
@@ -137,18 +153,19 @@ func ParseInboundNode(
 	}
 
 	node := ParsedNode{
-		InboundID:       in.ID,
-		Name:            strings.TrimSpace(in.Remark),
-		Protocol:        proto,
-		Host:            resolveBaseHost(in.Listen, defaultPublicHost, panelBaseURL),
-		Port:            in.Port,
-		UUID:            userUUID,
-		Password:        userUUID,
-		SSMethod:        rawSet.Method,
-		SSServerPW:      rawSet.Password,
-		Network:         network,
-		Security:        security,
-		SettingsClients: len(rawSet.Clients),
+		RequiresVLESSEncryption: proto == "vless" && ((rawSet.Decryption != "" && rawSet.Decryption != "none") || (rawSet.Encryption != "" && rawSet.Encryption != "none")),
+		InboundID:               in.ID,
+		Name:                    strings.TrimSpace(in.Remark),
+		Protocol:                proto,
+		Host:                    resolveBaseHost(in.Listen, defaultPublicHost, panelBaseURL),
+		Port:                    in.Port,
+		UUID:                    userUUID,
+		Password:                userUUID,
+		SSMethod:                rawSet.Method,
+		SSServerPW:              rawSet.Password,
+		Network:                 network,
+		Security:                security,
+		SettingsClients:         len(rawSet.Clients),
 	}
 	if node.Name == "" {
 		node.Name = in.Tag
@@ -160,12 +177,17 @@ func ParseInboundNode(
 	// Find per-client flow/password if already present in inbound settings.
 	inEmail := ClientEmailForInbound(userEmail, in.ID)
 	for _, cl := range rawSet.Clients {
-		if cl.Email == inEmail || cl.Email == userEmail || (userUUID != "" && cl.ID == userUUID) {
+		if (userEmail != "" && (cl.Email == inEmail || cl.Email == userEmail)) || (userUUID != "" && cl.ID == userUUID) {
 			if cl.Flow != "" {
 				node.Flow = cl.Flow
 			}
 			if cl.Password != "" {
 				node.Password = cl.Password
+			} else if (proto == "ss" || proto == "shadowsocks") && !strings.HasPrefix(rawSet.Method, "2022-") && rawSet.Password != "" {
+				node.Password = rawSet.Password
+			}
+			if (proto == "ss" || proto == "shadowsocks") && cl.Method != "" && !strings.HasPrefix(rawSet.Method, "2022-") {
+				node.SSMethod = cl.Method
 			}
 			break
 		}
@@ -188,14 +210,16 @@ func ParseInboundNode(
 		node.GRPCServiceName = rawStream.GRPCSettings.ServiceName
 		node.GRPCAuthority = rawStream.GRPCSettings.Authority
 	}
-	if rawStream.XHTTPSettings != nil {
-		node.XHTTPPath = rawStream.XHTTPSettings.Path
-		node.XHTTPHost = rawStream.XHTTPSettings.Host
-		node.XHTTPMode = rawStream.XHTTPSettings.Mode
-	} else if rawStream.SplitHTTPSettings != nil {
-		node.XHTTPPath = rawStream.SplitHTTPSettings.Path
-		node.XHTTPHost = rawStream.SplitHTTPSettings.Host
-		node.XHTTPMode = rawStream.SplitHTTPSettings.Mode
+	xh := rawStream.XHTTPSettings
+	if xh == nil {
+		xh = rawStream.SplitHTTPSettings
+	}
+	node.XHTTPPath, _ = xh["path"].(string)
+	node.XHTTPHost, _ = xh["host"].(string)
+	node.XHTTPMode, _ = xh["mode"].(string)
+	node.SubscriptionIssue = rawStream.subscriptionIssue(network, xh)
+	if settingsErr != nil || streamErr != nil {
+		node.SubscriptionIssue = "无法解析入站协议或传输参数"
 	}
 
 	// Security details
@@ -269,6 +293,9 @@ func ParseInboundNode(
 		}
 		if strings.TrimSpace(binding.Flow) != "" {
 			node.Flow = strings.TrimSpace(binding.Flow)
+		}
+		if strings.TrimSpace(binding.GRPCAuthority) != "" {
+			node.GRPCAuthority = strings.TrimSpace(binding.GRPCAuthority)
 		}
 		if strings.TrimSpace(binding.GRPCServiceName) != "" {
 			node.GRPCServiceName = strings.TrimSpace(binding.GRPCServiceName)

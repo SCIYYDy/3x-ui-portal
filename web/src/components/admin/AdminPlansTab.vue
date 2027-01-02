@@ -69,7 +69,7 @@
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                   <strong>{{ p.name }}</strong>
                   <span v-if="isPlanLegacyUnmigrated(p)" class="badge badge-warning" title="保留原有自定义入口绑定，编辑配额不会丢失">
-                    历史配置
+                    历史配置 · 未联动
                   </span>
                 </div>
                 <div v-if="p.description" class="form-hint" style="margin: 0;">{{ p.description }}</div>
@@ -91,7 +91,8 @@
               </td>
               <td>
                 <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-                  <span class="badge badge-success mono">{{ planDisplayNodeCount(p) }} 个节点</span>
+                  <span v-if="isPlanLegacyUnmigrated(p)" class="badge badge-muted mono">{{ p.inbound_bindings?.length }} 条历史绑定</span>
+                  <span v-else class="badge badge-success mono">{{ planDisplayNodeCount(p) }} 个节点</span>
                   <span v-if="p.node_ids && p.node_ids.length > 0" class="form-hint" style="margin: 0;">
                     {{ p.node_ids.length }} 条入站
                   </span>
@@ -126,7 +127,7 @@
       @close="closeModal"
     >
       <div
-        v-if="actionError && !syncFailure"
+        v-if="actionError && !syncFailure && !converting"
         class="banner banner-danger"
         style="margin-bottom: 12px;"
         data-testid="plan-action-error"
@@ -201,7 +202,7 @@
             data-testid="btn-plan-sync-recheck"
             @click="requestPlanPreviewNow"
           >
-            核对后重新计算预览
+            {{ converting ? '重新预览转换' : '核对后重新计算预览' }}
           </button>
         </div>
       </div>
@@ -337,9 +338,9 @@
               <div class="plan-legacy-card" data-testid="plan-legacy-preserved-box">
                 <div class="plan-legacy-head">
                   <div>
-                    <strong>历史自定义配置（已安全保留）</strong>
+                    <strong>历史自定义配置 · 未联动</strong>
                     <div class="form-hint" style="margin: 2px 0 0;">
-                      当前套餐尚未迁移至新版节点勾选，原样保留 {{ draft.legacy_bindings.length }} 条历史自定义入口。直接修改上方额度、倍率、重置周期、有效期或设备上限并保存，不会丢失这些配置。
+                      全局域名和地址池的变更不会更新此套餐。当前保留 {{ draft.legacy_bindings.length }} 条历史自定义入口。直接修改上方额度、倍率、重置周期、有效期或设备上限并保存，不会丢失这些配置。
                     </div>
                   </div>
                   <button
@@ -348,7 +349,7 @@
                     data-testid="btn-migrate-legacy-plan"
                     @click="switchLegacyToNodeMode"
                   >
-                    改为新版节点勾选
+                    预览转换为联动节点
                   </button>
                 </div>
 
@@ -376,7 +377,7 @@
                 data-testid="plan-legacy-migrating-banner"
               >
                 <div style="font-size: 12.5px;">
-                  <strong>即将迁移为新版节点选择：</strong>保存后将按当前勾选的节点展开覆盖原有 {{ originalLegacyBindings.length }} 条自定义入口。
+                  <strong>转换预览</strong> · 确认转换后将以勾选的节点替换原有 {{ originalLegacyBindings.length }} 条自定义入口。
                   <template v-if="legacyUnmatchedIds.length > 0">
                     原配置中有未就绪入站（{{ legacyUnmatchedIds.map((id) => `#${id}`).join('、') }}），请核对。
                   </template>
@@ -387,7 +388,7 @@
                   data-testid="btn-restore-legacy-plan"
                   @click="restoreLegacyMode"
                 >
-                  恢复保留历史配置
+                  保留历史配置
                 </button>
               </div>
 
@@ -467,7 +468,7 @@
                     </div>
                     <div v-if="node.mode !== 'unconfigured'" class="plan-node-sub mono">
                       <template v-if="node.mode === 'cf_pool' || node.mode === 'cf_domain'">
-                        {{ node.host ? `${node.host}:${node.port || 443}` : '未填业务域名' }}
+                        {{ (node.effective_cf_domain || node.host) ? `${node.effective_cf_domain || node.host}:${node.port || 443}` : '未填业务域名' }}
                       </template>
                       <template v-else-if="node.mode === 'direct'">
                         {{ node.host ? `${node.host}:${node.port}` : '未填直连地址' }}
@@ -535,6 +536,9 @@
               </button>
             </div>
 
+            <div v-if="converting && actionError && !syncFailure" class="banner banner-warning" role="alert" data-testid="plan-conversion-notice">
+              {{ actionError }}
+            </div>
             <div v-if="previewState.pending || previewState.loading" class="form-hint" style="margin: 6px 0 0;" data-testid="plan-preview-loading">
               {{ previewState.pending ? '配置已变更，正在重新计算对已绑定成员的同步影响...' : '正在计算对已绑定成员的同步影响...' }}
             </div>
@@ -543,7 +547,7 @@
               <div style="flex: 1;">
                 <div>影响预览失败：{{ previewState.error }}</div>
                 <div style="font-size: 12px; opacity: 0.9; margin-top: 2px;">
-                  未获取有效预览前不可直接「保存并同步」；可点击重试，或改用「另存为新套餐」。
+                  取得有效预览后可点击「{{ saveActionLabel }}」。也可选择「另存为新套餐」。
                 </div>
               </div>
               <button type="button" class="btn btn-sm" data-testid="btn-plan-preview-retry" @click="requestPlanPreviewNow">重试</button>
@@ -563,6 +567,8 @@
                 </span>
               </div>
 
+              <LegacyPlanComparison v-if="converting && previewState.data.before_bindings && previewState.data.after_bindings"
+                :before="previewState.data.before_bindings" :after="previewState.data.after_bindings" :nodes="catalog.nodes" />
               <div v-if="previewAddedLabels.length > 0" class="plan-impact-line">
                 <span class="badge badge-success">新增入站</span>
                 <span>{{ previewAddedLabels.join('、') }}</span>
@@ -582,7 +588,7 @@
               </ul>
 
               <div class="form-hint" style="margin: 6px 0 0;">
-                「保存并同步」会更新原套餐并同步已绑定成员（保留已用流量与到期日）；仅给新成员使用请选「另存为新套餐」。
+                「{{ saveActionLabel }}」会更新原套餐并同步已绑定成员，保留已用流量与到期日。仅给新成员使用请选「另存为新套餐」。
               </div>
             </div>
 
@@ -652,7 +658,8 @@
                 另存为新套餐
               </button>
               <button
-                type="submit"
+                :type="converting ? 'button' : 'submit'"
+                @click="converting && onSave()"
                 class="btn btn-primary"
                 :disabled="isBusy || createdWithoutId || (Boolean(editingId) && !isEditPreviewReady)"
                 data-testid="btn-plan-save-submit"
@@ -663,7 +670,7 @@
                     : createdWithoutId
                       ? '已创建（请关闭后重新进入编辑）'
                       : editingId
-                        ? '保存并同步'
+                        ? saveActionLabel
                         : '创建套餐'
                 }}
               </button>
@@ -678,6 +685,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import LegacyPlanComparison from './LegacyPlanComparison.vue'
 import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
@@ -701,6 +709,7 @@ import {
   buildPlanPreviewSignature,
   buildPlanSubmitPayload,
   computePlanNodePreview,
+  confirmedPlanUpdate,
   computePresetNodeIds,
   deduplicateNodeIds,
   detectPlanBindingMode,
@@ -841,6 +850,10 @@ const nodePreview = computed(() =>
 
 const hasOriginalLegacyBindings = computed(() => originalLegacyBindings.value.length > 0)
 
+const converting = computed(() => hasOriginalLegacyBindings.value && draft.binding_mode === 'nodes')
+
+const saveActionLabel = computed(() => converting.value ? '确认转换并同步' : '保存并同步')
+
 const previewAddedLabels = computed(() =>
   formatInboundIdLabels(previewState.data?.added_inbound_ids, catalog.value.nodes),
 )
@@ -883,6 +896,10 @@ const catalogReadinessSignature = computed(() =>
       ready: n.ready,
       enabled: n.enabled,
       count: n.node_count,
+      bindings: n.bindings,
+      protocol: n.protocol,
+      domain: n.effective_cf_domain,
+      distribution: n.distribution,
     })),
   ),
 )
@@ -905,9 +922,6 @@ const filteredPlans = computed(() => {
 })
 
 function planDisplayNodeCount(p: Plan): number {
-  if (Array.isArray(p.inbound_bindings) && p.inbound_bindings.length > 0) {
-    return p.inbound_bindings.length
-  }
   if (Array.isArray(p.node_ids) && p.node_ids.length > 0) {
     return computePlanNodePreview(p.node_ids, catalog.value.nodes, catalog.value.pool).totalNodes
   }
@@ -1005,6 +1019,7 @@ function normalizeBinding(b: Partial<PlanInboundBinding>): PlanInboundBinding {
     flow: b.flow ?? '',
     tls_override: b.tls_override ?? '',
     grpc_user_agent: b.grpc_user_agent ?? '',
+    ...(b.grpc_authority !== undefined ? { grpc_authority: b.grpc_authority } : {}),
     grpc_service_name: b.grpc_service_name ?? '',
   }
 }
@@ -1286,7 +1301,7 @@ async function requestPlanPreviewNow() {
     if (currentEditPreviewSignature.value !== requestSignature) {
       return
     }
-    const validated = validatePlanPreviewResponse(res)
+    const validated = validatePlanPreviewResponse(res, converting.value)
     if (!validated.valid || !validated.data) {
       previewState.data = null
       previewState.matchedSignature = ''
@@ -1326,7 +1341,7 @@ async function requestPlanPreviewNow() {
 
 // --- Form submit dispatcher (strictly isolated when Save-As-New mode is open) ---
 function onFormSubmit() {
-  if (saveAsNewOpen.value) {
+  if (converting.value || saveAsNewOpen.value) {
     // In Save-As-New mode, form submission / Enter in main form fields must NEVER PUT the original plan.
     return
   }
@@ -1334,7 +1349,7 @@ function onFormSubmit() {
 }
 
 function onRetryPlanSync() {
-  if (!syncFailure.value?.canDirectRetry) return
+  if (converting.value || !syncFailure.value?.canDirectRetry) return
   void onSave()
 }
 
@@ -1408,7 +1423,9 @@ async function onSave() {
 
     if (editingId.value) {
       const targetId = editingId.value
-      const res = await apiPut<{ plan?: Plan; sync?: PlanSyncSummary }>(`/api/admin/plans/${targetId}`, payload)
+      const confirmed = confirmedPlanUpdate(payload, converting.value, previewState.data)
+      if (converting.value) invalidatePlanPreview()
+      const res = await apiPut<{ plan?: Plan; sync?: PlanSyncSummary }>(`/api/admin/plans/${targetId}`, confirmed)
       if (unmounted) return
       syncFailure.value = null
       originalEditingName.value = res?.plan?.name || draft.name.trim()
@@ -1457,10 +1474,21 @@ async function onSave() {
       }
     }
   } catch (err: any) {
-    const failureState = extractPlanSyncFailureState(err)
+    const failureState = extractPlanSyncFailureState(err, converting.value)
     syncFailure.value = failureState
     const msg = failureState?.message || err?.message || '保存套餐失败'
     actionError.value = msg
+    if (converting.value && !failureState && err?.status === 409 && err.data?.error === '转换预览已失效，请重新预览') {
+      invalidatePlanPreview()
+      actionError.value = '转换预览已失效。草稿已保留，请核对最新节点与成员影响，再次确认转换。'
+      await loadCatalog(true)
+      await requestPlanPreviewNow()
+      return
+    }
+    if (converting.value && !failureState) {
+      actionError.value = `${msg} 草稿已保留，请核对套餐当前状态，重新预览后再次确认转换。`
+      return
+    }
     if (failureState?.isCheckpointAnomaly) {
       // Lock blind re-submit until the admin verifies DB & explicitly recomputes impact preview
       previewState.matchedSignature = ''

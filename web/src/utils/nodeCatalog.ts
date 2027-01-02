@@ -48,184 +48,6 @@ export function getNextInboundsTabKeyForKeyboard(
   return null
 }
 
-export type InboundTemplateKey = 'direct_reality' | 'cf_ws' | 'cf_grpc' | 'cf_xhttp' | 'custom'
-
-export interface InboundTemplateDef {
-  key: InboundTemplateKey
-  label: string
-  badge: string
-  description: string
-  defaultNodeMode: NodeCatalogMode
-  defaultPublicPort: number | null
-  inboundDefaults: {
-    protocol: 'vless' | 'vmess' | 'trojan' | 'shadowsocks'
-    network: 'tcp' | 'ws' | 'grpc' | 'xhttp'
-    security: 'none' | 'tls' | 'reality'
-    listen: string
-    ws_path: string
-    ws_host: string
-    grpc_service_name: string
-    xhttp_path: string
-    xhttp_host: string
-    xhttp_mode: string
-    sni: string
-    cert_file: string
-    key_file: string
-    reality_dest: string
-    reality_server_names_text: string
-    reality_min_client_ver: string
-    flow: string
-    tls_override: '' | 'tls' | 'none'
-  }
-}
-
-export const INBOUND_TEMPLATES: readonly InboundTemplateDef[] = [
-  {
-    key: 'direct_reality',
-    label: '直连 · VLESS TCP REALITY',
-    badge: '直连',
-    description: '适用于直连服务器对外提供 REALITY 节点，保留原生 REALITY 握手参数，不经 Cloudflare。',
-    defaultNodeMode: 'direct',
-    defaultPublicPort: null, // 跟随实际入站端口
-    inboundDefaults: {
-      protocol: 'vless',
-      network: 'tcp',
-      security: 'reality',
-      listen: '',
-      ws_path: '',
-      ws_host: '',
-      grpc_service_name: '',
-      xhttp_path: '',
-      xhttp_host: '',
-      xhttp_mode: 'auto',
-      sni: '',
-      cert_file: '',
-      key_file: '',
-      reality_dest: 'www.cloudflare.com:443',
-      reality_server_names_text: 'www.cloudflare.com',
-      reality_min_client_ver: '0.0.0',
-      flow: 'xtls-rprx-vision',
-      tls_override: '',
-    },
-  },
-  {
-    key: 'cf_ws',
-    label: 'CF 代理 · VLESS WS',
-    badge: 'CF',
-    description: '经前置反代与 Cloudflare 转发，可接入共享 CF 地址池或单业务域名（默认 443 + TLS）。',
-    defaultNodeMode: 'cf_pool',
-    defaultPublicPort: 443,
-    inboundDefaults: {
-      protocol: 'vless',
-      network: 'ws',
-      security: 'none',
-      listen: '127.0.0.1',
-      ws_path: '/ws',
-      ws_host: '',
-      grpc_service_name: '',
-      xhttp_path: '',
-      xhttp_host: '',
-      xhttp_mode: 'auto',
-      sni: '',
-      cert_file: '',
-      key_file: '',
-      reality_dest: '',
-      reality_server_names_text: '',
-      reality_min_client_ver: '',
-      flow: '',
-      tls_override: 'tls',
-    },
-  },
-  {
-    key: 'cf_grpc',
-    label: 'CF 代理 · VLESS gRPC',
-    badge: 'CF',
-    description: '经 Cloudflare gRPC 转发，需填写与反代匹配的 ServiceName 和业务域名（SNI）。',
-    defaultNodeMode: 'cf_pool',
-    defaultPublicPort: 443,
-    inboundDefaults: {
-      protocol: 'vless',
-      network: 'grpc',
-      security: 'none',
-      listen: '127.0.0.1',
-      ws_path: '',
-      ws_host: '',
-      grpc_service_name: 'grpc-service',
-      xhttp_path: '',
-      xhttp_host: '',
-      xhttp_mode: 'auto',
-      sni: '',
-      cert_file: '',
-      key_file: '',
-      reality_dest: '',
-      reality_server_names_text: '',
-      reality_min_client_ver: '',
-      flow: '',
-      tls_override: 'tls',
-    },
-  },
-  {
-    key: 'cf_xhttp',
-    label: 'CF 代理 · VLESS XHTTP',
-    badge: 'CF',
-    description: '经 Cloudflare XHTTP (SplitHTTP) 转发，需填写与反代匹配的 XHTTP Path 与业务域名。',
-    defaultNodeMode: 'cf_pool',
-    defaultPublicPort: 443,
-    inboundDefaults: {
-      protocol: 'vless',
-      network: 'xhttp',
-      security: 'none',
-      listen: '127.0.0.1',
-      ws_path: '',
-      ws_host: '',
-      grpc_service_name: '',
-      xhttp_path: '/xhttp',
-      xhttp_host: '',
-      xhttp_mode: 'auto',
-      sni: '',
-      cert_file: '',
-      key_file: '',
-      reality_dest: '',
-      reality_server_names_text: '',
-      reality_min_client_ver: '',
-      flow: '',
-      tls_override: 'tls',
-    },
-  },
-  {
-    key: 'custom',
-    label: '自定义入站',
-    badge: '通用',
-    description: '自由组合协议（VLESS/VMess/Trojan/Shadowsocks）、传输方式与安全参数。',
-    defaultNodeMode: 'unconfigured',
-    defaultPublicPort: null,
-    inboundDefaults: {
-      protocol: 'vless',
-      network: 'ws',
-      security: 'none',
-      listen: '',
-      ws_path: '/ws',
-      ws_host: '',
-      grpc_service_name: '',
-      xhttp_path: '/xhttp',
-      xhttp_host: '',
-      xhttp_mode: 'auto',
-      sni: '',
-      cert_file: '',
-      key_file: '',
-      reality_dest: 'www.cloudflare.com:443',
-      reality_server_names_text: 'www.cloudflare.com',
-      reality_min_client_ver: '0.0.0',
-      flow: '',
-      tls_override: '',
-    },
-  },
-] as const
-
-export function getInboundTemplate(key: InboundTemplateKey): InboundTemplateDef {
-  return INBOUND_TEMPLATES.find((t) => t.key === key) || INBOUND_TEMPLATES[0]
-}
-
 export function isRealityInbound(ib: Pick<XUIInboundSummary, 'security'> | null | undefined): boolean {
   return (ib?.security || '').toLowerCase() === 'reality'
 }
@@ -289,6 +111,9 @@ export function normalizeCFPoolConfig(p: Partial<CFPoolConfig> | null | undefine
   const cleanList = (arr: unknown): string[] =>
     Array.isArray(arr) ? arr.map((a) => String(a).trim()).filter(Boolean) : []
   return {
+    revision: p?.revision,
+    default_cf_domain: p?.default_cf_domain || '',
+    entries: p?.entries,
     addresses: cleanList(p?.addresses),
     source_url: p?.source_url || '',
     auto_refresh: Boolean(p?.auto_refresh),
@@ -301,6 +126,7 @@ export function normalizeCFPoolConfig(p: Partial<CFPoolConfig> | null | undefine
     ref_count: typeof p?.ref_count === 'number' && Number.isFinite(p.ref_count) ? p.ref_count : 0,
     manual_addresses: cleanList(p?.manual_addresses),
     source_addresses: cleanList(p?.source_addresses),
+    referenced_plans: p?.referenced_plans,
     plan_ref_count:
       typeof p?.plan_ref_count === 'number' && Number.isFinite(p.plan_ref_count) ? p.plan_ref_count : 0,
     projection_pending: Boolean(p?.projection_pending),
@@ -314,6 +140,10 @@ export function normalizeNodeCatalogResponse(raw: Partial<NodeCatalogResponse> |
         inbound_id: Number(n.inbound_id) || 0,
         name: n.name || '',
         mode: (n.mode || 'unconfigured') as NodeCatalogMode,
+        distribution: n.distribution || 'unsupported',
+        distribution_reason: n.distribution ? n.distribution_reason : '当前目录未提供分发能力，请刷新或升级 Portal。',
+        inherit_cf_domain: n.inherit_cf_domain,
+        effective_cf_domain: n.effective_cf_domain,
         host: n.host || '',
         port: Number(n.port) || 0,
         enabled: Boolean(n.enabled),
@@ -554,7 +384,35 @@ export function validateCFPoolDraft(
   return { valid: true, error: '' }
 }
 
+export function isCFMode(mode: NodeCatalogMode) {
+  return mode === 'cf_domain' || mode === 'cf_pool'
+}
+
+export function distributionFor(inbound: XUIInboundSummary, node?: NodeCatalogItem | null) {
+  if (node?.distribution) {
+    return { kind: node.distribution, reason: node.distribution_reason || '' }
+  }
+  const protocol = (inbound.protocol || '').toLowerCase().replace(/^ss$/, 'shadowsocks')
+  const transport = (inbound.network || 'tcp').toLowerCase()
+  const aliases: Record<string, string> = { raw: 'tcp', websocket: 'ws', splithttp: 'xhttp' }
+  const network = aliases[transport] || transport
+  const security = (inbound.security || 'none').toLowerCase()
+  const combination = [protocol || '未知协议', network, security].join(' / ').toUpperCase()
+  if (!['vless', 'vmess', 'trojan', 'shadowsocks'].includes(protocol) ||
+      !['tcp', 'ws', 'grpc', 'xhttp'].includes(network) ||
+      !['none', 'tls', 'reality'].includes(security) ||
+      (protocol === 'shadowsocks' && (network !== 'tcp' || security !== 'none')) ||
+      (security === 'reality' && (protocol !== 'vless' || network === 'ws'))) {
+    return { kind: 'unsupported', reason: `Portal 暂不支持分发 ${combination}，可继续管理此入站。` }
+  }
+  if (network === 'tcp' || security === 'reality' || protocol === 'shadowsocks') {
+    return { kind: 'direct', reason: `${combination} 仅支持直连。` }
+  }
+  return { kind: 'cf', reason: '' }
+}
+
 export interface NodeConfigDraft {
+  inherit_cf_domain: boolean
   name: string
   mode: NodeCatalogMode
   host: string
@@ -587,6 +445,7 @@ export function buildNodeConfigDraft(
   return {
     name: catalogItem?.name || inbound.remark || `入站 #${inbound.id}`,
     mode: initialMode,
+    inherit_cf_domain: !isCFMode(initialMode) || (catalogItem?.inherit_cf_domain ?? !catalogItem?.host),
     host: catalogItem?.host || '',
     port: defaultPort,
     sni: ov?.sni || '',
@@ -637,17 +496,36 @@ export function applyNodeModeTransition(
   }
 }
 
+export type EndpointDrafts = Partial<Record<'cf' | 'direct', NodeConfigDraft>>
+
+export function switchNodeDraftMode(draft: NodeConfigDraft, mode: NodeCatalogMode, inbound: XUIInboundSummary, saved: EndpointDrafts) {
+  if (draft.mode === mode) return
+  if (draft.mode !== 'unconfigured') saved[isCFMode(draft.mode) ? 'cf' : 'direct'] = { ...draft }
+  if (mode === 'unconfigured') {
+    draft.mode = mode
+    return
+  }
+  const name = draft.name
+  const previous = saved[isCFMode(mode) ? 'cf' : 'direct']
+  const next = previous ? { ...previous, mode } : buildNodeConfigDraft(inbound, null)
+  if (!previous) applyNodeModeTransition(next, mode, inbound)
+  Object.assign(draft, next, { name })
+}
+
 export function getMissingNodeHints(
   draft: NodeConfigDraft,
   inbound: XUIInboundSummary,
   poolAddressCount: number,
+  defaultDomain = '',
 ): string[] {
   const hints: string[] = []
   if (draft.mode === 'unconfigured') return hints
   const network = (inbound.network || 'tcp').toLowerCase()
   const security = (inbound.security || 'none').toLowerCase()
 
-  if (!draft.host.trim()) {
+  if (isCFMode(draft.mode) && draft.inherit_cf_domain) {
+    if (!defaultDomain) hints.push('请先在 CF 地址池设置全局业务域名，或展开高级设置指定域名')
+  } else if (!draft.host.trim()) {
     hints.push(
       draft.mode === 'direct'
         ? '需要填写对外直连地址（VPS 公网 IP 或直连域名）'
@@ -675,6 +553,8 @@ export function getMissingNodeHints(
 export function validateAndBuildNodeCatalogPayload(
   draft: NodeConfigDraft,
   inbound: XUIInboundSummary,
+  defaultDomain = '',
+  node?: NodeCatalogItem | null,
 ): { valid: boolean; error: string; payload?: NodeCatalogUpdatePayload } {
   const name = draft.name.trim()
   if (!name) {
@@ -684,11 +564,10 @@ export function validateAndBuildNodeCatalogPayload(
   const network = (inbound.network || 'tcp').toLowerCase()
   const security = (inbound.security || 'none').toLowerCase()
 
-  if ((draft.mode === 'cf_domain' || draft.mode === 'cf_pool') && !supportsCFMode(inbound)) {
-    return {
-      valid: false,
-      error: 'REALITY 或原生 TCP 入站不可经 Cloudflare 代理，请改选「直连」模式',
-    }
+  const capability = distributionFor(inbound, node)
+  if (draft.mode !== 'unconfigured' && (capability.kind === 'unsupported' ||
+      (isCFMode(draft.mode) && capability.kind !== 'cf'))) {
+    return { valid: false, error: capability.reason || '当前入站不支持此分发模式' }
   }
 
   if (draft.mode === 'unconfigured') {
@@ -704,7 +583,12 @@ export function validateAndBuildNodeCatalogPayload(
     }
   }
 
-  const hostErr = validateEndpointHost(draft.host)
+  const inherit = isCFMode(draft.mode) && draft.inherit_cf_domain
+  const effectiveHost = inherit ? defaultDomain : draft.host
+  if (isCFMode(draft.mode) && classifyAddressKind(effectiveHost) !== '域名') {
+    return { valid: false, error: inherit ? '请先设置有效的全局业务域名，或在高级设置中指定域名' : '请填写有效的 CF 业务域名' }
+  }
+  const hostErr = validateEndpointHost(effectiveHost)
   if (hostErr) {
     return { valid: false, error: hostErr }
   }
@@ -721,7 +605,21 @@ export function validateAndBuildNodeCatalogPayload(
     }
   }
 
-  // Only include overrides relevant to this inbound's protocol/network/security (zero cross-protocol leakage!)
+  const endpointTLS = draft.tls_override || (isCFMode(draft.mode) ? 'tls' : security)
+  if (inbound.protocol === 'trojan' && endpointTLS !== 'tls') {
+    return { valid: false, error: 'Trojan 订阅需要对外 TLS。明文源站请在高级设置选择强制开启 TLS，并配置对外 TLS 反代。' }
+  }
+  if (network === 'grpc' && !(draft.grpc_service_name.trim() || inbound.grpc_service_name?.trim())) {
+    return { valid: false, error: 'gRPC 需要有效的 ServiceName' }
+  }
+  if (isCFMode(draft.mode)) {
+    const ports = endpointTLS === 'tls' ? [443, 2053, 2083, 2087, 2096, 8443] : [80, 8080, 8880, 2052, 2082, 2086, 2095]
+    if (!ports.includes(port) || (network === 'grpc' && (port !== 443 || endpointTLS !== 'tls'))) {
+      return { valid: false, error: 'CF 端口须与对外 TLS 设置匹配，gRPC 需要 TLS 和 443 端口' }
+    }
+  }
+
+  // Only include overrides relevant to this inbound's protocol/network/security.
   const overrides: Partial<PlanInboundBinding> = {}
   if (draft.sni.trim()) overrides.sni = draft.sni.trim()
   if (network === 'ws' || network === 'xhttp') {
@@ -732,7 +630,7 @@ export function validateAndBuildNodeCatalogPayload(
     if (draft.grpc_service_name.trim()) overrides.grpc_service_name = draft.grpc_service_name.trim()
     if (draft.grpc_user_agent.trim()) overrides.grpc_user_agent = draft.grpc_user_agent.trim()
   }
-  if ((security === 'reality' || network === 'tcp') && draft.flow.trim()) {
+  if (inbound.protocol === 'vless' && network === 'tcp' && draft.flow.trim()) {
     overrides.flow = draft.flow.trim()
   }
   if (security !== 'reality' && draft.tls_override) {
@@ -742,7 +640,8 @@ export function validateAndBuildNodeCatalogPayload(
   const payload: NodeCatalogUpdatePayload = {
     name,
     mode: draft.mode,
-    host: draft.host.trim(),
+    host: inherit ? '' : draft.host.trim(),
+    ...(isCFMode(draft.mode) ? { inherit_cf_domain: inherit } : {}),
     port,
   }
   if (Object.keys(overrides).length > 0) {

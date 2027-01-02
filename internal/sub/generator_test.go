@@ -628,6 +628,15 @@ func TestGenerateClashYAMLMihomoBinaryCheck(t *testing.T) {
 	}
 
 	homeDir := t.TempDir()
+	if mmdbPath := os.Getenv("MIHOMO_TEST_MMDB"); mmdbPath != "" {
+		db, err := os.ReadFile(mmdbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "Country.mmdb"), db, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	rulesetDir := filepath.Join(homeDir, "ruleset")
 	if err := os.MkdirAll(rulesetDir, 0o755); err != nil {
 		t.Fatalf("mkdir ruleset: %v", err)
@@ -743,5 +752,37 @@ func TestClashRealityMLKEM768Compatibility(t *testing.T) {
 				t.Fatalf("v2ray URI unexpectedly modified: %s", string(rawURI))
 			}
 		})
+	}
+}
+
+func TestClassicShadowsocksMemberCredentialInBothFormats(t *testing.T) {
+	for _, row := range []struct{ settings, pw, method string }{
+		{`{"method":"aes-256-gcm","password":"server-fixture","clients":[{"email":"member-in1","password":"member-fixture","method":"aes-128-gcm"}]}`, "member-fixture", "aes-128-gcm"},
+		{`{"method":"aes-256-gcm","password":"server-fixture","clients":[{"email":"member-in1"}]}`, "server-fixture", "aes-256-gcm"},
+	} {
+		in := xui.Inbound{ID: 1, Port: 443, Protocol: "shadowsocks", Settings: row.settings}
+		n := xui.ParseInboundNode(in, nil, "edge.example.org", "", "member-uuid", "member")
+		uri, err := sub.BuildNodeURI(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(uri)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(u.User.Username())
+		if err != nil || string(raw) != row.method+":"+row.pw {
+			t.Fatal("URI credential differs from member readback")
+		}
+		y, err := sub.GenerateClashYAML([]xui.ParsedNode{n}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Proxies []struct{ Cipher, Password string }
+		}
+		if err = yaml.Unmarshal([]byte(y), &doc); err != nil || len(doc.Proxies) != 1 || doc.Proxies[0].Cipher != row.method || doc.Proxies[0].Password != row.pw {
+			t.Fatal("Clash credential differs from member readback")
+		}
 	}
 }

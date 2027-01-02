@@ -317,6 +317,10 @@ func SanitizeURLForError(rawURL string) string {
 // ParseRemoteCFAddresses strictly extracts only valid public preferred CF IP/domain addresses
 // from remote plain-text responses, rejecting HTML/JSON/binary/CIDR/internal/garbage payloads.
 func ParseRemoteCFAddresses(raw []byte) ([]string, error) {
+	return parseRemoteCFAddresses(raw, nil)
+}
+
+func parseRemoteCFAddresses(raw []byte, diff *AddressDiff) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, ErrEmptySourceResult
 	}
@@ -338,7 +342,7 @@ func ParseRemoteCFAddresses(raw []byte) ([]string, error) {
 		sampleLen = 4096
 	}
 	lowerSample := strings.ToLower(string(trimmedAll[:sampleLen]))
-	for _, badPrefix := range []string{"<!doctype", "<html", "<head", "<body", "<title", "<script", "<style", "<?xml", "{", "["} {
+	for _, badPrefix := range []string{"<!doctype", "<html", "<head", "<body", "<title", "<script", "<style", "<?xml", "{"} {
 		if strings.HasPrefix(lowerSample, badPrefix) {
 			return nil, fmt.Errorf("%w: 检测到 HTML/JSON/XML 响应而非纯地址列表", ErrInvalidSourceContent)
 		}
@@ -355,48 +359,39 @@ func ParseRemoteCFAddresses(raw []byte) ([]string, error) {
 	out := make([]string, 0, 16)
 	seen := make(map[string]struct{}, 16)
 
+	var invalid error
+	lineNumber := 0
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		lineNumber++
+		line := strings.TrimSpace(strings.SplitN(scanner.Text(), "#", 2)[0])
+		if line == "" {
 			continue
 		}
-		// Strip inline remark/comment completely: parse addresses ONLY, never adopt remote remarks.
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = strings.TrimSpace(line[:idx])
-			if line == "" {
-				continue
-			}
-		}
-		if strings.ContainsAny(line, "<>{}") || strings.Contains(line, "://") {
-			return nil, fmt.Errorf("%w: 包含非法结构或 URL 内容", ErrInvalidSourceContent)
-		}
-		if strings.Contains(line, "/") {
-			return nil, ErrCloudflareRangeBlocked
-		}
-		// Allow plain CSV rows like "198.51.100.1,42ms" by extracting only the first address column.
-		token := line
-		if commaIdx := strings.IndexByte(line, ','); commaIdx >= 0 {
-			token = strings.TrimSpace(line[:commaIdx])
-		}
-		addr, err := ValidateCFAddress(token)
+		addr, err := remoteAddress(line)
 		if err != nil {
-			if errors.Is(err, ErrCloudflareRangeBlocked) {
-				return nil, ErrCloudflareRangeBlocked
+			if diff == nil {
+				return nil, err
 			}
-			if errors.Is(err, ErrInternalAddress) {
-				return nil, fmt.Errorf("%w: 包含内网或保留地址", ErrInvalidSourceContent)
+			if invalid == nil {
+				invalid = err
 			}
-			return nil, fmt.Errorf("%w: 存在非法的地址行", ErrInvalidSourceContent)
-		}
-		key := strings.ToLower(addr)
-		if _, dup := seen[key]; dup {
+			diff.Invalid = append(diff.Invalid, InvalidLine{lineNumber, err.Error()})
 			continue
 		}
-		seen[key] = struct{}{}
+		if _, exists := seen[addr]; exists {
+			if diff != nil {
+				diff.Duplicates = append(diff.Duplicates, addr)
+			}
+			continue
+		}
+		seen[addr] = struct{}{}
 		out = append(out, addr)
 		if len(out) > model.MaxCFPoolAddresses {
-			return nil, fmt.Errorf("%w: 远端列表超过 %d 条上限，疑似非优选名单", ErrInvalidSourceContent, model.MaxCFPoolAddresses)
+			return nil, fmt.Errorf("%w: %s", ErrInvalidSourceContent, ErrTooManyAddresses)
 		}
+	}
+	if invalid != nil {
+		return nil, invalid
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("%w: 读取内容失败", ErrInvalidSourceContent)
@@ -432,4 +427,19 @@ func ValidateLegacyBindings(bindings []model.PlanInboundBinding) error {
 		}
 	}
 	return nil
+}
+
+func remoteAddress(line string) (string, error) {
+	if strings.ContainsAny(line, "<>{}") || strings.Contains(line, "://") {
+		return "", ErrInvalidSourceContent
+	}
+	if strings.Contains(line, "/") {
+		return "", ErrCloudflareRangeBlocked
+	}
+	token, _, _ := strings.Cut(line, ",")
+	addr, err := ValidateCFAddress(token)
+	if err != nil {
+		return "", fmt.Errorf("%w: %s", ErrInvalidSourceContent, err)
+	}
+	return addr, nil
 }

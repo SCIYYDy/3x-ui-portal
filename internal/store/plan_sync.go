@@ -170,10 +170,14 @@ func (s *PlanSyncState) EffectivePlanForUser(userID int64, plan model.Plan) mode
 	if s == nil || s.PlanID != plan.ID {
 		return plan
 	}
+	return s.effectiveMemberPlan(userID, s.HasSyncedUser(userID))
+}
+
+func (s *PlanSyncState) effectiveMemberPlan(userID int64, synced bool) model.Plan {
 	if customPlan, ok := s.UserPlans[userID]; ok {
 		return customPlan
 	}
-	if s.HasSyncedUser(userID) {
+	if synced {
 		return s.TargetPlan
 	}
 	return s.BasePlan
@@ -398,7 +402,13 @@ func getPlanSyncStateTx(ctx context.Context, tx *sql.Tx, planID int64) (*PlanSyn
 }
 
 func (s *Store) ListPlanSyncStates(ctx context.Context) (map[int64]*PlanSyncState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+planSyncStateSelectCols+` FROM plan_sync_state`)
+	return listPlanSyncStates(ctx, s.db)
+}
+
+func listPlanSyncStates(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (map[int64]*PlanSyncState, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+planSyncStateSelectCols+` FROM plan_sync_state`)
 	if err != nil {
 		return nil, err
 	}

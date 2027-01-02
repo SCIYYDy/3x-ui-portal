@@ -28,10 +28,11 @@ export function isPlanLegacyUnmigrated(plan: Plan): boolean {
 }
 
 export function isNodeSelectable(node: NodeCatalogItem): boolean {
-  return Boolean(node.ready && node.enabled && node.mode !== 'unconfigured')
+  return Boolean(node.ready && node.enabled && node.distribution !== 'unsupported' && node.mode !== 'unconfigured')
 }
 
 export function getNodeUnavailableReason(node: NodeCatalogItem): string {
+  if (node.distribution === 'unsupported') return node.distribution_reason || '此入站组合暂不支持分发'
   if (node.reason && node.reason.trim()) return node.reason.trim()
   if (!node.enabled) return '入站已停用'
   if (node.mode === 'unconfigured') return '尚未在入站管理中配置对外接入'
@@ -155,7 +156,7 @@ export function computePlanNodePreview(
     const derivedEntries: SubscriptionPreviewEntry[] = []
     if (Array.isArray(node.bindings) && node.bindings.length > 0) {
       for (const b of node.bindings) {
-        const host = (b.public_host || node.host || '').trim() || '未配置主机'
+        const host = (b.public_host || node.effective_cf_domain || node.host || '').trim() || '未配置主机'
         const port = b.public_port > 0 ? b.public_port : node.port
         derivedEntries.push({
           inbound_id: node.inbound_id,
@@ -176,7 +177,7 @@ export function computePlanNodePreview(
         })
       })
     } else if (node.mode === 'cf_domain' || node.mode === 'direct') {
-      const host = node.host.trim() || '未配置主机'
+      const host = (node.effective_cf_domain || node.host).trim() || '未配置主机'
       const port = node.port || (node.mode === 'cf_domain' ? 443 : 0)
       derivedEntries.push({
         inbound_id: node.inbound_id,
@@ -261,6 +262,13 @@ export interface PlanSubmitPayload {
   inbound_bindings?: PlanInboundBinding[]
 }
 
+export function confirmedPlanUpdate(payload: PlanSubmitPayload, converting: boolean, preview: PlanPreviewResponse | null) {
+  if (!converting) return payload
+  const ticket = preview?.conversion_preview_id
+  if (!ticket?.trim()) throw new Error('缺少转换预览标识，请重新预览')
+  return { ...payload, conversion_preview_id: ticket }
+}
+
 export function parseTrafficRate(raw: string): { valid: boolean; value: number; error: string } {
   const s = (raw ?? '').trim()
   if (!s) {
@@ -337,6 +345,8 @@ export function validatePlanSave(
     }
     const byId = new Map<number, NodeCatalogItem>()
     for (const n of catalogNodes) byId.set(n.inbound_id, n)
+    const missing = ids.filter(id => !byId.has(id))
+    if (missing.length) return { valid: false, error: `所选节点已不在目录中，请刷新并重新选择：${missing.join('、')}` }
     const unready = ids
       .map((id) => byId.get(id))
       .filter((n): n is NodeCatalogItem => Boolean(n && !isNodeSelectable(n)))
@@ -401,6 +411,7 @@ export function buildPlanPreviewSignature(
 
 export function validatePlanPreviewResponse(
   raw: unknown,
+  requireComparison = false,
 ): { valid: boolean; data: PlanPreviewResponse | null; error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
@@ -459,9 +470,29 @@ export function validatePlanPreviewResponse(
     }
   }
 
+  const isBindingList = (list: unknown, count: unknown): list is PlanInboundBinding[] =>
+    Array.isArray(list) && list.length === count && list.every(b =>
+      b && Number.isSafeInteger(b.inbound_id) && b.inbound_id > 0 && typeof b.remark === 'string' &&
+      typeof b.public_host === 'string' && Number.isInteger(b.public_port),
+    )
+  const comparison = isBindingList(obj.before_bindings, obj.before_nodes) &&
+    isBindingList(obj.after_bindings, obj.after_nodes)
+    ? { before_bindings: obj.before_bindings, after_bindings: obj.after_bindings,
+        before_nodes: obj.before_bindings.length, after_nodes: obj.after_bindings.length }
+    : undefined
+  const conversionId = obj.conversion_preview_id
+  if (requireComparison && (typeof conversionId !== 'string' || !conversionId.trim())) {
+    return { valid: false, data: null, error: '缺少转换预览标识，请重新预览' }
+  }
+  if (requireComparison && !comparison) {
+    return { valid: false, data: null, error: '缺少有效的转换前后节点清单，请重新预览' }
+  }
+
   return {
     valid: true,
     data: {
+      ...comparison,
+      ...(requireComparison && typeof conversionId === 'string' ? { conversion_preview_id: conversionId } : {}),
       affected_users: affected,
       over_quota_users: overQuota,
       added_inbound_ids: [...obj.added_inbound_ids],
@@ -513,14 +544,14 @@ export function evaluateOriginalPlanSaveGate(
   if (input.previewPending || input.previewLoading) {
     return {
       allowed: false,
-      reason: '正在计算保存前影响预览，请等待预览完成后再保存并同步',
+      reason: '正在计算影响，请等待预览完成后再确认',
       needsPreviewRefresh: input.previewPending && !input.previewLoading,
     }
   }
   if (input.previewError) {
     return {
       allowed: false,
-      reason: `保存前影响预览未成功（${input.previewError}），请重试预览后再保存并同步，或改用「另存为新套餐」`,
+      reason: `保存前影响预览未成功（${input.previewError}），请重试预览后再确认，或改用「另存为新套餐」`,
       needsPreviewRefresh: false,
     }
   }
@@ -532,7 +563,7 @@ export function evaluateOriginalPlanSaveGate(
   ) {
     return {
       allowed: false,
-      reason: '当前修改尚未完成匹配的影响预览，已阻止直接保存并同步，请等待或点击「重新计算」后再试',
+      reason: '当前修改尚无匹配的影响预览，请等待或点击「重新计算」后再确认',
       needsPreviewRefresh: true,
     }
   }
@@ -552,9 +583,9 @@ export interface PlanSyncFailureView {
   failures: PlanSyncUserFailure[]
 }
 
-export function extractPlanSyncFailureState(err: unknown): PlanSyncFailureView | null {
+export function extractPlanSyncFailureState(err: unknown, converting = false): PlanSyncFailureView | null {
   if (!err || typeof err !== 'object') return null
-  const errObj = err as { status?: unknown; message?: unknown; data?: { error?: unknown; sync?: unknown } }
+  const errObj = err as { status?: unknown; message?: unknown; data?: { error?: unknown; sync?: unknown; requires_conversion_preview?: boolean } }
   const rawSync = errObj.data?.sync
   if (!rawSync || typeof rawSync !== 'object' || Array.isArray(rawSync)) {
     return null
@@ -562,8 +593,9 @@ export function extractPlanSyncFailureState(err: unknown): PlanSyncFailureView |
   const sync = rawSync as Partial<PlanSyncSummary>
   const statusCode = typeof errObj.status === 'number' ? errObj.status : 0
   const checkpointError = typeof sync.checkpoint_error === 'string' ? sync.checkpoint_error.trim() : ''
-  const canDirectRetry = sync.retryable === true && !checkpointError
-  const isCheckpointAnomaly = !canDirectRetry && (Boolean(checkpointError) || statusCode === 500 || sync.retryable === false)
+  const needsReview = converting || errObj.data?.requires_conversion_preview === true
+  const canDirectRetry = sync.retryable === true && !checkpointError && !needsReview
+  const isCheckpointAnomaly = !canDirectRetry && (Boolean(checkpointError) || statusCode === 500 || (sync.retryable === false && !needsReview))
   const rawMessage =
     (typeof errObj.data?.error === 'string' && errObj.data.error.trim()) ||
     (typeof errObj.message === 'string' && errObj.message.trim()) ||

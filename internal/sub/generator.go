@@ -101,7 +101,7 @@ func BuildNodeURI(n xui.ParsedNode) (string, error) {
 		if pw == "" {
 			pw = n.UUID
 		}
-		if n.SSServerPW != "" && pw != "" && !strings.Contains(pw, ":") {
+		if strings.HasPrefix(method, "2022-") && n.SSServerPW != "" && pw != "" && !strings.Contains(pw, ":") {
 			pw = n.SSServerPW + ":" + pw
 		}
 		cred := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + pw))
@@ -571,7 +571,7 @@ func buildClashProxy(name string, n xui.ParsedNode, opts ClashOptions) map[strin
 		if pw == "" {
 			pw = n.UUID
 		}
-		if n.SSServerPW != "" && pw != "" && !strings.Contains(pw, ":") {
+		if strings.HasPrefix(method, "2022-") && n.SSServerPW != "" && pw != "" && !strings.Contains(pw, ":") {
 			pw = n.SSServerPW + ":" + pw
 		}
 		return map[string]any{

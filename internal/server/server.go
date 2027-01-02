@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -39,22 +40,24 @@ type ctxKey string
 const ctxKeyUser ctxKey = "auth_user"
 
 type Server struct {
-	cfg            config.Config
-	store          *store.Store
-	auth           *auth.Manager
-	syncer         *syncer.Syncer
-	prober         *probe.Prober
-	traffic        *traffic.Collector
-	rulesets       *rulesets.Manager
-	nodeCatalog    *nodecatalog.Manager
-	ipGuard        *ipguard.Manager
-	logger         *slog.Logger
-	loginLimiter   *auth.RateLimiter
-	regLimiter     *auth.RateLimiter
-	router         chi.Router
-	spaFS          fs.FS
-	nowFunc        func() time.Time
-	maxUploadBytes int64
+	inboundEdits      [32]sync.Mutex
+	conversionReviews conversionReviewCache
+	cfg               config.Config
+	store             *store.Store
+	auth              *auth.Manager
+	syncer            *syncer.Syncer
+	prober            *probe.Prober
+	traffic           *traffic.Collector
+	rulesets          *rulesets.Manager
+	nodeCatalog       *nodecatalog.Manager
+	ipGuard           *ipguard.Manager
+	logger            *slog.Logger
+	loginLimiter      *auth.RateLimiter
+	regLimiter        *auth.RateLimiter
+	router            chi.Router
+	spaFS             fs.FS
+	nowFunc           func() time.Time
+	maxUploadBytes    int64
 }
 
 func resolveRulesetsDir(cfg config.Config) string {
@@ -264,6 +267,9 @@ func (s *Server) setupRoutes() {
 			adm.Delete("/xui/inbounds/{id}", s.handleAdminDeleteXUIInbound)
 			adm.Get("/node-catalog", s.handleAdminGetNodeCatalog)
 			adm.Put("/node-catalog/{id}", s.handleAdminUpsertNodeCatalogEntry)
+			adm.Get("/cf-pool", s.handleAdminGetPool)
+			adm.Post("/cf-pool/preview", s.handleAdminPoolPreview)
+			adm.Post("/cf-pool/apply", s.handleAdminPoolApply)
 			adm.Put("/cf-pool", s.handleAdminUpdateCFPool)
 			adm.Post("/cf-pool/refresh", s.handleAdminRefreshCFPool)
 			adm.Post("/sync", s.handleAdminTriggerSync)

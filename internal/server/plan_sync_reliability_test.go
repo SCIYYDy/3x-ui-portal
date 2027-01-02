@@ -10,9 +10,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -626,14 +628,24 @@ func TestPlanSync_CancelAndCrashMidSyncDurabilityReopenAndRetry(t *testing.T) {
 	env.mockXUI.resetCalls()
 	reqCtx2, cancelReq2 := context.WithCancel(context.Background())
 	defer cancelReq2()
-	env.mockXUI.mu.Lock()
-	// Call 1 = initial snapshot; Call 2 = u1's Phase 4 refresh ListInbounds -> cancel right after it writes response!
-	env.mockXUI.onAfterList = func(call int) {
-		if call == 2 {
-			cancelReq2()
-		}
-	}
-	env.mockXUI.mu.Unlock()
+	// Only trace this PUT. After u1's add and delete, its next panel request
+	// refreshes the raw baseline. Cancel when that HTTP/1 response reaches EOF,
+	// before ListInbounds returns to the handler and the user transaction starts.
+	var refreshingU1 atomic.Bool
+	reqCtx2 = httptrace.WithClientTrace(reqCtx2, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			env.mockXUI.mu.Lock()
+			defer env.mockXUI.mu.Unlock()
+			_, added := env.mockXUI.clients["cancel_u1-in4"]
+			_, old := env.mockXUI.clients["cancel_u1-in3"]
+			refreshingU1.Store(added && !old)
+		},
+		PutIdleConn: func(err error) {
+			if err == nil && refreshingU1.Load() {
+				cancelReq2()
+			}
+		},
+	})
 
 	v3Bytes, _ := json.Marshal(v3Payload)
 	req2 := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/admin/plans/%d", plan.ID), bytes.NewReader(v3Bytes))
@@ -644,7 +656,6 @@ func TestPlanSync_CancelAndCrashMidSyncDurabilityReopenAndRetry(t *testing.T) {
 	env.srv.ServeHTTP(rec2, req2)
 
 	env.mockXUI.mu.Lock()
-	env.mockXUI.onAfterList = nil
 	u2Touched := false
 	for _, c := range append(append([]string{}, env.mockXUI.addCalls...), env.mockXUI.deleteCalls...) {
 		if strings.HasPrefix(c, "cancel_u2-") {

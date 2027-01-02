@@ -28,11 +28,12 @@ const (
 
 // UpsertNodeRequest is the payload accepted by PUT /api/admin/node-catalog/{id}.
 type UpsertNodeRequest struct {
-	Name      string                      `json:"name"`
-	Mode      string                      `json:"mode"`
-	Host      string                      `json:"host"`
-	Port      int                         `json:"port"`
-	Overrides *model.NodeCatalogOverrides `json:"overrides,omitempty"`
+	InheritCFDomain *bool                       `json:"inherit_cf_domain"`
+	Name            string                      `json:"name"`
+	Mode            string                      `json:"mode"`
+	Host            string                      `json:"host"`
+	Port            int                         `json:"port"`
+	Overrides       *model.NodeCatalogOverrides `json:"overrides,omitempty"`
 }
 
 // UpdateCFPoolRequest is the payload accepted by PUT /api/admin/cf-pool.
@@ -86,6 +87,8 @@ const (
 // Manager orchestrates reusable node catalog configs, the shared CF address pool,
 // safe HTTPS remote refreshes, lossless legacy bootstrap, and plan binding materialization.
 type Manager struct {
+	previewsMu         sync.Mutex
+	previews           map[string]poolTicket
 	store              *store.Store
 	logger             *slog.Logger
 	httpClient         *http.Client
@@ -319,7 +322,7 @@ func (m *Manager) attachProjectionStatus(ctx context.Context, pv PoolView) PoolV
 func (m *Manager) currentPoolView(ctx context.Context, inbounds []xui.Inbound, inboundsKnown bool) PoolView {
 	pool, _ := m.store.GetCFPool(ctx)
 	catalog, _ := m.store.GetNodeCatalog(ctx)
-	plans, _ := m.store.ListPlans(ctx)
+	plans, _ := m.store.ListCatalogReferencePlans(ctx)
 	return m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, inboundsKnown))
 }
 
@@ -383,7 +386,7 @@ func (m *Manager) RefreshIfDue(ctx context.Context) (bool, error) {
 	m.lastAutoRefreshSourceVersion = pool.SourceVersion
 	m.flightMu.Unlock()
 
-	_, err = m.RefreshCFPool(ctx, false, nil)
+	_, err = m.refreshSource(ctx, pool, false, nil)
 	if err == nil {
 		m.flightMu.Lock()
 		if m.lastAutoRefreshSourceVersion == pool.SourceVersion {
@@ -494,7 +497,7 @@ func (m *Manager) BuildCurrentSnapshot(ctx context.Context, inbounds []xui.Inbou
 	if err != nil {
 		return CatalogSnapshot{}, err
 	}
-	plans, err := m.store.ListPlans(ctx)
+	plans, err := m.store.ListCatalogReferencePlans(ctx)
 	if err != nil {
 		return CatalogSnapshot{}, err
 	}
@@ -540,7 +543,7 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 	var prevCatalogVer int64
 	now := m.now()
 
-	catalog, pool, plans, err := m.store.MutateNodeCatalog(ctx, now, true, func(cat *model.NodeCatalog, _ model.CFPool, currentPlans []model.Plan) (bool, error) {
+	catalog, pool, plans, err := m.store.MutateNodeCatalog(ctx, now, true, func(cat *model.NodeCatalog, pool model.CFPool, currentPlans []model.Plan) (bool, error) {
 		prevCatalogVer = cat.Version
 		if mode == model.NodeModeUnconfigured {
 			var refNames []string
@@ -581,9 +584,38 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 			}
 		}
 
+		inherit := mode != model.NodeModeDirect && strings.TrimSpace(req.Host) == "" && req.InheritCFDomain == nil
+		if inherit {
+			prev := cat.Entries[inboundID]
+			if (prev.Mode == model.NodeModeCFDomain || prev.Mode == model.NodeModeCFPool) && prev.Host != "" {
+				return false, errors.New("此入站已有专属域名，请填写域名或明确选择继承")
+			}
+		}
+		if req.InheritCFDomain != nil {
+			inherit = *req.InheritCFDomain
+		}
+		if inherit {
+			if mode == model.NodeModeDirect || strings.TrimSpace(req.Host) != "" {
+				return false, errors.New("仅 CF 模式可继承，继承时请清空单入站域名")
+			}
+			cand.Host = pool.DefaultCFDomain
+		}
+		if mode != model.NodeModeDirect {
+			prev := cat.Entries[inboundID]
+			sameDomain := prev.Mode == mode && strings.EqualFold(prev.Host, strings.TrimSpace(req.Host))
+			// Editing an existing v1 mapping must preserve its original transport
+			// Host and authority until the administrator changes the domain mode.
+			preserveV1 := sameDomain && !inherit && prev.InheritCFDomain == nil
+			if !preserveV1 && (inherit || req.InheritCFDomain != nil || (sameDomain && prev.InheritCFDomain != nil)) {
+				cand.InheritCFDomain = &inherit
+			}
+		}
 		normalized, vErr := ValidateAndNormalizeEntry(in, cand)
 		if vErr != nil {
 			return false, vErr
+		}
+		if inherit {
+			normalized.Host = ""
 		}
 		cat.Entries[inboundID] = normalized
 		savedEntry = normalized
@@ -602,7 +634,7 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 			cp := in
 			inPtr = &cp
 		}
-		plans, _ = m.store.ListPlans(ctx)
+		plans, _ = m.store.ListCatalogReferencePlans(ctx)
 		m.notifyChanged()
 		return EvaluateNode(inPtr, nil, pool, 0), m.attachProjectionStatus(ctx, BuildPoolView(pool, catalog, plans, inbounds, true)), nil
 	}
@@ -619,7 +651,7 @@ func (m *Manager) UpsertNode(ctx context.Context, inboundID int, req UpsertNodeR
 	if pErr == nil {
 		pool = freshPool
 	}
-	plans, _ = m.store.ListPlans(ctx)
+	plans, _ = m.store.ListCatalogReferencePlans(ctx)
 	refCount := 0
 	for _, p := range plans {
 		for _, nid := range p.NodeIDs {
@@ -745,13 +777,8 @@ func (m *Manager) UpdateCFPool(ctx context.Context, req UpdateCFPoolRequest, inb
 			}
 		}
 
-		if len(next.EffectiveAddresses()) > model.MaxCFPoolAddresses {
-			return false, ErrTooManyAddresses
-		}
-
-		nodeRefCount, planRefCount := CountPoolReferences(currentCatalog, currentPlans, inbounds, inboundsKnown)
-		if len(next.EffectiveAddresses()) == 0 && (nodeRefCount > 0 || planRefCount > 0) {
-			return false, fmt.Errorf("%w（正被 %d 个节点配置引用，请先切换节点模式后再清空）", ErrPoolReferenced, nodeRefCount)
+		if err := validatePoolAvailability(next, currentCatalog, currentPlans, inbounds, inboundsKnown); err != nil {
+			return false, err
 		}
 
 		*existing = next
@@ -778,7 +805,7 @@ func (m *Manager) UpdateCFPool(ctx context.Context, req UpdateCFPoolRequest, inb
 		}
 	}
 
-	freshPlans, _ := m.store.ListPlans(ctx)
+	freshPlans, _ := m.store.ListCatalogReferencePlans(ctx)
 	m.notifyChanged()
 	return m.attachProjectionStatus(ctx, BuildPoolView(savedPool, catalog, freshPlans, inbounds, inboundsKnown)), nil
 }
@@ -808,6 +835,10 @@ func (m *Manager) RefreshCFPool(ctx context.Context, manual bool, inbounds []xui
 	if err != nil {
 		return PoolView{}, err
 	}
+	return m.refreshSource(ctx, pool, manual, inbounds)
+}
+
+func (m *Manager) refreshSource(ctx context.Context, pool model.CFPool, manual bool, inbounds []xui.Inbound) (PoolView, error) {
 	inboundsKnown := inbounds != nil
 	rawURL := strings.TrimSpace(pool.SourceURL)
 	sourceVer := pool.SourceVersion
@@ -874,7 +905,7 @@ func (m *Manager) RefreshCFPool(ctx context.Context, manual bool, inbounds []xui
 			m.flightMu.Unlock()
 			close(flight.done)
 		}()
-		refreshErr = m.doRefreshCFPool(ctx, rawURL, sourceVer, inbounds)
+		refreshErr = m.doRefreshCFPool(ctx, rawURL, sourceVer, manual, inbounds)
 	}()
 
 	return m.currentPoolView(ctx, inbounds, inboundsKnown), refreshErr
@@ -916,48 +947,12 @@ func wrapSanitizedFetchError(err error) error {
 	}
 }
 
-func (m *Manager) doRefreshCFPool(ctx context.Context, fetchURL string, fetchSourceVersion int64, inbounds []xui.Inbound) error {
-	if err := ValidateCFPoolSourceURL(fetchURL); err != nil {
-		m.recordCFPoolFetchErrorIfCurrent(ctx, fetchURL, fetchSourceVersion, err.Error())
-		return err
+func (m *Manager) doRefreshCFPool(ctx context.Context, fetchURL string, fetchSourceVersion int64, manual bool, inbounds []xui.Inbound) error {
+	raw, err := m.fetchCFSource(ctx, fetchURL)
+	var parsedAddrs []string
+	if err == nil {
+		parsedAddrs, err = ParseRemoteCFAddresses(raw)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
-	if err != nil {
-		msg := "构造远端请求失败，已保留上次可用版本"
-		m.recordCFPoolFetchErrorIfCurrent(ctx, fetchURL, fetchSourceVersion, msg)
-		return errors.New(msg)
-	}
-	req.Header.Set("User-Agent", "3x-ui-portal-cf-pool-sync/1.0")
-	req.Header.Set("Accept", "text/plain, text/csv;q=0.5, */*;q=0.1")
-
-	// Remote network I/O runs completely without holding DB transactions or Manager mutexes.
-	resp, err := m.getHTTPClient().Do(req)
-	if err != nil {
-		safeErr := wrapSanitizedFetchError(err)
-		m.recordCFPoolFetchErrorIfCurrent(ctx, fetchURL, fetchSourceVersion, safeErr.Error())
-		return safeErr
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		msg := fmt.Sprintf("远端来源返回 HTTP %d，已保留上次可用版本", resp.StatusCode)
-		m.recordCFPoolFetchErrorIfCurrent(ctx, fetchURL, fetchSourceVersion, msg)
-		return errors.New(msg)
-	}
-
-	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, MaxCFPoolFetchBytes+1))
-	if err != nil {
-		msg := "读取远端响应失败，已保留上次可用版本"
-		m.recordCFPoolFetchErrorIfCurrent(ctx, fetchURL, fetchSourceVersion, msg)
-		return errors.New(msg)
-	}
-	if len(rawBytes) > MaxCFPoolFetchBytes {
-		m.recordCFPoolFetchErrorIfCurrent(ctx, fetchURL, fetchSourceVersion, ErrResponseTooLarge.Error())
-		return ErrResponseTooLarge
-	}
-
-	parsedAddrs, err := ParseRemoteCFAddresses(rawBytes)
 	if err != nil {
 		m.recordCFPoolFetchErrorIfCurrent(ctx, fetchURL, fetchSourceVersion, err.Error())
 		return err
@@ -971,18 +966,20 @@ func (m *Manager) doRefreshCFPool(ctx context.Context, fetchURL string, fetchSou
 	var prevPoolVer int64
 	now := m.now()
 
-	savedPool, _, _, effectiveChanged, dbErr := m.store.MutateCFPool(ctx, now, true, func(latest *model.CFPool, _ model.NodeCatalog, _ []model.Plan) (bool, error) {
+	savedPool, _, _, effectiveChanged, dbErr := m.store.MutateCFPool(ctx, now, true, func(latest *model.CFPool, cat model.NodeCatalog, plans []model.Plan) (bool, error) {
 		prevPoolVer = latest.Version
 		if strings.TrimSpace(latest.SourceURL) != fetchURL || latest.SourceVersion != fetchSourceVersion {
 			stale = true
 			return false, nil
 		}
+		if !manual && !latest.AutoRefresh {
+			return false, nil
+		}
 		candidate := *latest
 		candidate.RemoteAddresses = parsedAddrs
-		if len(candidate.EffectiveAddresses()) > model.MaxCFPoolAddresses {
-			msg := fmt.Sprintf("合并手动项与远端项后超过 %d 条上限，已保留上次可用版本", model.MaxCFPoolAddresses)
-			latest.LastError = msg
-			capErr = fmt.Errorf("%w: %s", ErrTooManyAddresses, msg)
+		if err := validatePoolAvailability(candidate, cat, plans, nil, false); err != nil {
+			latest.LastError = err.Error()
+			capErr = err
 			return true, nil
 		}
 
@@ -1009,6 +1006,44 @@ func (m *Manager) doRefreshCFPool(ctx context.Context, fetchURL string, fetchSou
 	}
 	m.notifyChanged()
 	return nil
+}
+
+func (m *Manager) fetchCFSource(ctx context.Context, fetchURL string) ([]byte, error) {
+	if err := ValidateCFPoolSourceURL(fetchURL); err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
+	if err != nil {
+		msg := "构造远端请求失败，已保留上次可用版本"
+		return nil, errors.New(msg)
+	}
+	req.Header.Set("User-Agent", "3x-ui-portal-cf-pool-sync/1.0")
+	req.Header.Set("Accept", "text/plain, text/csv;q=0.5, */*;q=0.1")
+
+	// Remote network I/O runs completely without holding DB transactions or Manager mutexes.
+	resp, err := m.getHTTPClient().Do(req)
+	if err != nil {
+		safeErr := wrapSanitizedFetchError(err)
+		return nil, safeErr
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		msg := fmt.Sprintf("远端来源返回 HTTP %d，已保留上次可用版本", resp.StatusCode)
+		return nil, errors.New(msg)
+	}
+
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, MaxCFPoolFetchBytes+1))
+	if err != nil {
+		msg := "读取远端响应失败，已保留上次可用版本"
+		return nil, errors.New(msg)
+	}
+	if len(rawBytes) > MaxCFPoolFetchBytes {
+		return nil, ErrResponseTooLarge
+	}
+
+	return rawBytes, nil
 }
 
 func bindingsSliceEqual(a, b []model.PlanInboundBinding) bool {

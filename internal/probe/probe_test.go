@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,61 @@ import (
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/xui"
 )
+
+func TestQueuedProbeRefreshesAfterInFlightRound(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "probe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	started, release, refreshed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		case 2:
+			close(refreshed)
+		}
+		_, _ = w.Write([]byte(`{"success":true,"obj":[]}`))
+	}))
+	defer panel.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := store.DefaultSiteSettings()
+	cfg.XUI = model.XUIConfig{BaseURL: panel.URL, AuthMode: model.XUIAuthBearer, APIToken: "mock", APIVersion: model.XUIAPIVersionV3}
+	if err = st.SaveSiteSettings(ctx, cfg); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	p := probe.New(st, time.Hour, nil)
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-started:
+	case <-time.After(time.Second * 3):
+		t.Fatal("no initial probe")
+	}
+	for range 10 {
+		p.RequestProbe()
+	}
+	close(release)
+	select {
+	case <-refreshed:
+	case <-time.After(time.Second * 3):
+		t.Fatal("edit during initial probe was dropped")
+	}
+	cancel()
+	<-done
+	if calls.Load() != 2 {
+		t.Fatalf("expected two coalesced checks, got %d", calls.Load())
+	}
+}
 
 func generateSelfSignedCert(t *testing.T) tls.Certificate {
 	t.Helper()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,37 +16,50 @@ import (
 
 // NodeView matches the GET /api/admin/node-catalog nodes[] contract (plus non-breaking metadata).
 type NodeView struct {
-	InboundID int                         `json:"inbound_id"`
-	Name      string                      `json:"name"`
-	Mode      string                      `json:"mode"` // "direct" | "cf_domain" | "cf_pool" | "unconfigured"
-	Host      string                      `json:"host"`
-	Port      int                         `json:"port"`
-	Enabled   bool                        `json:"enabled"`
-	Ready     bool                        `json:"ready"`
-	Reason    string                      `json:"reason"`
-	NodeCount int                         `json:"node_count"`
-	Bindings  []model.PlanInboundBinding  `json:"bindings"`
-	Protocol  string                      `json:"protocol,omitempty"`
-	Network   string                      `json:"network,omitempty"`
-	Security  string                      `json:"security,omitempty"`
-	Overrides *model.NodeCatalogOverrides `json:"overrides,omitempty"`
-	RefCount  int                         `json:"ref_count"`
+	InheritCFDomain    bool                        `json:"inherit_cf_domain"`
+	EffectiveCFDomain  string                      `json:"effective_cf_domain"`
+	Distribution       string                      `json:"distribution"`
+	DistributionReason string                      `json:"distribution_reason"`
+	InboundID          int                         `json:"inbound_id"`
+	Name               string                      `json:"name"`
+	Mode               string                      `json:"mode"` // "direct" | "cf_domain" | "cf_pool" | "unconfigured"
+	Host               string                      `json:"host"`
+	Port               int                         `json:"port"`
+	Enabled            bool                        `json:"enabled"`
+	Ready              bool                        `json:"ready"`
+	Reason             string                      `json:"reason"`
+	NodeCount          int                         `json:"node_count"`
+	Bindings           []model.PlanInboundBinding  `json:"bindings"`
+	Protocol           string                      `json:"protocol,omitempty"`
+	Network            string                      `json:"network,omitempty"`
+	Security           string                      `json:"security,omitempty"`
+	Overrides          *model.NodeCatalogOverrides `json:"overrides,omitempty"`
+	RefCount           int                         `json:"ref_count"`
 }
 
-// PoolView matches the GET /api/admin/node-catalog pool contract (plus non-breaking breakdown fields).
+type PoolPlanReference struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// PoolView describes the shared address pool and its current catalog references.
 type PoolView struct {
-	Addresses         []string `json:"addresses"`
-	SourceURL         string   `json:"source_url"`
-	AutoRefresh       bool     `json:"auto_refresh"`
-	IntervalHours     int      `json:"interval_hours"`
-	LastSuccessAt     string   `json:"last_success_at,omitempty"`
-	LastError         string   `json:"last_error,omitempty"`
-	RefCount          int      `json:"ref_count"`
-	ManualAddresses   []string `json:"manual_addresses"`
-	SourceAddresses   []string `json:"source_addresses"`
-	PlanRefCount      int      `json:"plan_ref_count"`
-	ProjectionPending bool     `json:"projection_pending,omitempty"`
-	ProjectionError   string   `json:"projection_error,omitempty"`
+	ReferencedPlans   []PoolPlanReference `json:"referenced_plans"`
+	Revision          int64               `json:"revision"`
+	DefaultCFDomain   string              `json:"default_cf_domain"`
+	Entries           []model.CFPoolEntry `json:"entries"`
+	Addresses         []string            `json:"addresses"`
+	SourceURL         string              `json:"source_url"`
+	AutoRefresh       bool                `json:"auto_refresh"`
+	IntervalHours     int                 `json:"interval_hours"`
+	LastSuccessAt     string              `json:"last_success_at,omitempty"`
+	LastError         string              `json:"last_error,omitempty"`
+	RefCount          int                 `json:"ref_count"`
+	ManualAddresses   []string            `json:"manual_addresses"`
+	SourceAddresses   []string            `json:"source_addresses"`
+	PlanRefCount      int                 `json:"plan_ref_count"`
+	ProjectionPending bool                `json:"projection_pending,omitempty"`
+	ProjectionError   string              `json:"projection_error,omitempty"`
 }
 
 // CatalogSnapshot is the full GET /api/admin/node-catalog response payload.
@@ -64,19 +78,106 @@ func defaultInboundDisplayName(in xui.Inbound) string {
 	return fmt.Sprintf("Inbound #%d", in.ID)
 }
 
-func supportsCFMode(parsed xui.ParsedNode) (bool, string) {
-	if parsed.Security == "reality" {
-		return false, "REALITY 入站仅支持直连模式，禁止配置为 CF 域名或 CF 地址池"
-	}
-	if parsed.Protocol == "shadowsocks" || parsed.Protocol == "ss" {
-		return false, "Shadowsocks 入站不支持 CF 代理模式，请使用直连模式"
-	}
-	switch parsed.Network {
-	case "ws", "grpc", "xhttp":
-		return true, ""
+func hasSubscriptionFormat(protocol string) bool {
+	switch strings.ToLower(protocol) {
+	case "vless", "vmess", "trojan", "shadowsocks", "ss":
+		return true
 	default:
-		return false, fmt.Sprintf("传输方式 %s 不支持 CF 代理模式（仅 ws/grpc/xhttp 支持 CF），请使用直连模式", parsed.Network)
+		return false
 	}
+}
+
+// Distribution describes the combinations the portal can actually export in both formats.
+func distribution(p xui.ParsedNode) (string, string) {
+	if !hasSubscriptionFormat(p.Protocol) {
+		return "unsupported", "订阅生成器不支持该入站协议"
+	}
+	if p.SubscriptionIssue != "" {
+		return "unsupported", p.SubscriptionIssue
+	}
+	if p.RequiresVLESSEncryption {
+		return "unsupported", "当前订阅生成器仅支持 VLESS encryption=none"
+	}
+	switch p.Network {
+	case "ws", "xhttp", "grpc", "tcp":
+	default:
+		return "unsupported", "订阅生成器不支持该传输的参数"
+	}
+	switch p.Security {
+	case "none", "tls", "reality":
+	default:
+		return "unsupported", "未知的传输安全类型"
+	}
+	if p.Protocol == "shadowsocks" || p.Protocol == "ss" {
+		if p.Network != "tcp" || p.Security != "none" {
+			return "unsupported", "Shadowsocks 订阅仅支持原生 TCP，无额外 TLS 封装"
+		}
+		switch p.SSMethod {
+		case "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305":
+			return "direct", "原生 Shadowsocks 仅支持直连"
+		default:
+			return "unsupported", "门户仅支持已知的经典 Shadowsocks AEAD 方法；2022 成员密钥不能回退到 UUID"
+		}
+	}
+	if p.Security == "reality" {
+		if p.Network == "ws" {
+			return "unsupported", "Xray REALITY 仅支持 RAW、XHTTP、gRPC 传输"
+		}
+		if p.Protocol != "vless" {
+			return "unsupported", "当前订阅仅支持 VLESS REALITY"
+		}
+		if strings.TrimSpace(p.RealityPubKey) == "" || len(p.RealityShortIDs) == 0 || strings.TrimSpace(p.SNI) == "" {
+			return "unsupported", "REALITY 订阅需要 publicKey、shortIds 和 SNI"
+		}
+		return "direct", "REALITY 仅支持直连"
+	}
+	if p.Protocol == "vmess" && p.Network == "xhttp" && p.XHTTPMode != "" && p.XHTTPMode != "auto" {
+		return "unsupported", "VMess URI 无法导出非默认 XHTTP mode"
+	}
+	if p.Security == "tls" && len(p.ALPN) > 0 {
+		if p.Network == "grpc" && !slices.Contains(p.ALPN, "h2") {
+			return "unsupported", "gRPC TLS 需要通过 ALPN 协商 h2"
+		}
+		if p.Network == "ws" && !slices.Contains(p.ALPN, "http/1.1") {
+			return "unsupported", "WebSocket TLS 需要可用的 http/1.1"
+		}
+	}
+	if p.Protocol == "trojan" && p.Security == "none" {
+		if p.Network == "tcp" {
+			return "direct", "Trojan 需要配置对外 TLS 终结点"
+		}
+		return "cf", "Trojan 需要对外 TLS，支持明文源站前置 TLS 反代"
+	}
+	if p.Network == "grpc" && p.GRPCServiceName == "" {
+		return "cf", "就绪前需填写 gRPC serviceName"
+	}
+	if p.Network == "tcp" {
+		return "direct", "普通 CF HTTP 代理不支持原始 TCP"
+	}
+	return "cf", ""
+}
+
+func supportsCFMode(p xui.ParsedNode) (bool, string) {
+	d, reason := distribution(p)
+	return d == "cf", reason
+}
+
+func validateCFPort(network string, port int, tlsOverride string) error {
+	if network == "grpc" && (port != 443 || tlsOverride == "none") {
+		return errors.New("CF gRPC 对外端点要求 443、TLS 和 HTTP/2")
+	}
+	if tlsOverride == "none" {
+		switch port {
+		case 80, 8080, 8880, 2052, 2082, 2086, 2095:
+			return nil
+		}
+	} else {
+		switch port {
+		case 443, 2053, 2083, 2087, 2096, 8443:
+			return nil
+		}
+	}
+	return errors.New("端口与 TLS 配置不符合 Cloudflare 普通 HTTP/HTTPS 代理端口")
 }
 
 func validateOverrideText(val, label string) (string, error) {
@@ -163,7 +264,16 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 		if effectivePort == 0 {
 			effectivePort = 443
 		}
+		if err := validateCFPort(parsed.Network, effectivePort, ov.TLSOverride); err != nil {
+			return model.NodeCatalogEntry{}, err
+		}
 	case model.NodeModeDirect:
+		if d, reason := distribution(parsed); d == "unsupported" {
+			return model.NodeCatalogEntry{}, errors.New(reason)
+		}
+		if (parsed.Protocol == "ss" || parsed.Protocol == "shadowsocks") && (ov.TLSOverride == "tls" || ov.SNI != "") {
+			return model.NodeCatalogEntry{}, errors.New("原生 Shadowsocks 订阅无法携带 TLS 或 SNI 覆盖")
+		}
 		cleanHost, err = ValidateDirectHost(entry.Host)
 		if err != nil {
 			return model.NodeCatalogEntry{}, err
@@ -179,6 +289,30 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 		}
 	}
 
+	effectiveTLS := ov.TLSOverride
+	if effectiveTLS == "" {
+		if mode == model.NodeModeDirect {
+			effectiveTLS = parsed.Security
+		} else {
+			effectiveTLS = "tls"
+		}
+	}
+	if parsed.Protocol == "trojan" && effectiveTLS != "tls" {
+		return model.NodeCatalogEntry{}, errors.New("Trojan 的 Clash 订阅需要对外 TLS")
+	}
+	if parsed.Network == "grpc" {
+		authority := parsed.GRPCAuthority
+		effectiveSNI := firstNonEmpty(ov.SNI, parsed.SNI, cleanHost)
+		if mode != model.NodeModeDirect {
+			effectiveSNI = firstNonEmpty(ov.SNI, cleanHost)
+			if entry.InheritCFDomain != nil {
+				authority = cleanHost
+			}
+		}
+		if authority != "" && !strings.EqualFold(authority, effectiveSNI) {
+			return model.NodeCatalogEntry{}, errors.New("Clash gRPC 无法导出独立于端点 SNI 的 authority")
+		}
+	}
 	// Validate SNI override if explicitly specified.
 	if ov.SNI != "" {
 		cleanSNI, sniErr := ValidateDomainHost(ov.SNI, "SNI")
@@ -312,14 +446,15 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 	}
 
 	out := model.NodeCatalogEntry{
-		InboundID:      in.ID,
-		Name:           name,
-		Mode:           mode,
-		Host:           cleanHost,
-		Port:           effectivePort,
-		Overrides:      ov,
-		AddressRemarks: copyStringMap(entry.AddressRemarks),
-		UpdatedAt:      entry.UpdatedAt,
+		InheritCFDomain: entry.InheritCFDomain,
+		InboundID:       in.ID,
+		Name:            name,
+		Mode:            mode,
+		Host:            cleanHost,
+		Port:            effectivePort,
+		Overrides:       ov,
+		AddressRemarks:  copyStringMap(entry.AddressRemarks),
+		UpdatedAt:       entry.UpdatedAt,
 	}
 	return out, nil
 }
@@ -367,25 +502,32 @@ func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry
 	ov := entry.Overrides
 
 	// Effective transport fields inherited from inbound + overrides.
-	var wsHost, wsPath, grpcServiceName, grpcUserAgent, flow string
+	var wsHost, wsPath, grpcServiceName, grpcAuthority, grpcUserAgent, flow string
+	// V1 explicitly inherited the transport Host from the inbound. New CF domain
+	// selections route WS/XHTTP Host and gRPC authority through the selected domain.
+	cf := entry.Mode == model.NodeModeCFPool || entry.Mode == model.NodeModeCFDomain
+	transportHost := func(override, origin string) string {
+		if !cf {
+			return firstNonEmpty(override, origin)
+		}
+		if entry.InheritCFDomain == nil {
+			return firstNonEmpty(override, origin, entry.Host)
+		}
+		return firstNonEmpty(override, entry.Host)
+	}
 	switch parsed.Network {
 	case "ws":
 		wsPath = firstNonEmpty(ov.WSPath, parsed.WSPath, "/")
-		if entry.Mode == model.NodeModeCFDomain || entry.Mode == model.NodeModeCFPool {
-			wsHost = firstNonEmpty(ov.WSHost, parsed.WSHost, entry.Host)
-		} else {
-			wsHost = firstNonEmpty(ov.WSHost, parsed.WSHost)
-		}
+		wsHost = transportHost(ov.WSHost, parsed.WSHost)
 	case "xhttp":
 		wsPath = firstNonEmpty(ov.WSPath, ov.XHTTPPath, parsed.XHTTPPath, "/")
-		if entry.Mode == model.NodeModeCFDomain || entry.Mode == model.NodeModeCFPool {
-			wsHost = firstNonEmpty(ov.WSHost, ov.XHTTPHost, parsed.XHTTPHost, entry.Host)
-		} else {
-			wsHost = firstNonEmpty(ov.WSHost, ov.XHTTPHost, parsed.XHTTPHost)
-		}
+		wsHost = transportHost(firstNonEmpty(ov.WSHost, ov.XHTTPHost), parsed.XHTTPHost)
 	case "grpc":
 		grpcServiceName = firstNonEmpty(ov.GRPCServiceName, parsed.GRPCServiceName)
 		grpcUserAgent = strings.TrimSpace(ov.GRPCUserAgent)
+		if cf && entry.InheritCFDomain != nil {
+			grpcAuthority = entry.Host
+		}
 	case "tcp":
 		if parsed.Protocol == "vless" {
 			flow = strings.TrimSpace(ov.Flow)
@@ -427,6 +569,7 @@ func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry
 			TLSOverride:     tlsOverride,
 			GRPCUserAgent:   grpcUserAgent,
 			GRPCServiceName: grpcServiceName,
+			GRPCAuthority:   grpcAuthority,
 		}
 		return []model.PlanInboundBinding{b}, ""
 
@@ -450,6 +593,7 @@ func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry
 			TLSOverride:     tlsOverride,
 			GRPCUserAgent:   grpcUserAgent,
 			GRPCServiceName: grpcServiceName,
+			GRPCAuthority:   grpcAuthority,
 		}
 		return []model.PlanInboundBinding{b}, ""
 
@@ -513,6 +657,7 @@ func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry
 				TLSOverride:     tlsOverride,
 				GRPCUserAgent:   grpcUserAgent,
 				GRPCServiceName: grpcServiceName,
+				GRPCAuthority:   grpcAuthority,
 			})
 		}
 		return bindings, ""
@@ -524,6 +669,38 @@ func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry
 
 // EvaluateNode computes the complete admin status and expanded bindings for a single inbound.
 func EvaluateNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFPool, refCount int) NodeView {
+	var resolved *model.NodeCatalogEntry
+	var inherited bool
+	var domain string
+	if entry != nil {
+		cp := *entry
+		if cp.Mode == model.NodeModeCFDomain || cp.Mode == model.NodeModeCFPool {
+			inherited = cp.InheritCFDomain != nil && *cp.InheritCFDomain
+			if inherited {
+				cp.Host = pool.DefaultCFDomain
+			}
+			domain = cp.Host
+		}
+		resolved = &cp
+	}
+	view := evaluateResolvedNode(in, resolved, pool, refCount)
+	view.InheritCFDomain = inherited
+	view.EffectiveCFDomain = domain
+	if inherited {
+		view.Host = ""
+	}
+	view.Distribution = "unsupported"
+	view.DistributionReason = "3x-ui 入站不存在"
+	if in != nil {
+		view.Distribution, view.DistributionReason = distribution(xui.ParseInboundNode(*in, nil, "", "", "", ""))
+		if view.Distribution == "unsupported" {
+			view.Reason = view.DistributionReason
+		}
+	}
+	return view
+}
+
+func evaluateResolvedNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFPool, refCount int) NodeView {
 	if in == nil {
 		id := 0
 		name := ""
@@ -698,6 +875,13 @@ func EvaluateNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFP
 
 // CountPoolReferences computes how many active cf_pool nodes and plans reference the shared CF pool.
 func CountPoolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool) (nodeRefCount int, planRefCount int) {
+	n, refs := poolReferences(catalog, plans, inbounds, inboundsKnown)
+	return n, len(refs)
+}
+
+func poolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool) (int, []PoolPlanReference) {
+	nodeRefCount := 0
+	refs := []PoolPlanReference{}
 	inMap := make(map[int]bool, len(inbounds))
 	for _, in := range inbounds {
 		inMap[in.ID] = true
@@ -719,7 +903,7 @@ func CountPoolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds
 			}
 		}
 		if usesPool {
-			planRefCount++
+			refs = append(refs, PoolPlanReference{ID: p.ID, Name: p.Name})
 		}
 	}
 	for id := range cfPoolNodes {
@@ -727,12 +911,12 @@ func CountPoolReferences(catalog model.NodeCatalog, plans []model.Plan, inbounds
 			nodeRefCount++
 		}
 	}
-	return nodeRefCount, planRefCount
+	return nodeRefCount, refs
 }
 
 // BuildPoolView constructs the GET /api/admin/node-catalog pool view.
 func BuildPoolView(pool model.CFPool, catalog model.NodeCatalog, plans []model.Plan, inbounds []xui.Inbound, inboundsKnown bool) PoolView {
-	nodeRefCount, planRefCount := CountPoolReferences(catalog, plans, inbounds, inboundsKnown)
+	nodeRefCount, references := poolReferences(catalog, plans, inbounds, inboundsKnown)
 	eff := pool.EffectiveAddresses()
 	if eff == nil {
 		eff = []string{}
@@ -754,6 +938,7 @@ func BuildPoolView(pool model.CFPool, catalog model.NodeCatalog, plans []model.P
 		lastSuccess = pool.LastSuccessAt.UTC().Format("2006-01-02T15:04:05Z")
 	}
 	return PoolView{
+		Revision: pool.Revision, DefaultCFDomain: pool.DefaultCFDomain, Entries: pool.Entries(),
 		Addresses:       eff,
 		SourceURL:       pool.SourceURL,
 		AutoRefresh:     pool.AutoRefresh,
@@ -763,7 +948,7 @@ func BuildPoolView(pool model.CFPool, catalog model.NodeCatalog, plans []model.P
 		RefCount:        nodeRefCount,
 		ManualAddresses: manual,
 		SourceAddresses: remote,
-		PlanRefCount:    planRefCount,
+		ReferencedPlans: references, PlanRefCount: len(references),
 	}
 }
 
@@ -908,9 +1093,13 @@ func ResolvePlanBindingsForInbounds(ctx context.Context, st *store.Store, plan m
 		return expanded
 	}
 
+	return legacyBindingsForInbounds(plan.InboundBindings, inbounds, inboundsKnown)
+}
+
+func legacyBindingsForInbounds(bindings []model.PlanInboundBinding, inbounds []xui.Inbound, inboundsKnown bool) []model.PlanInboundBinding {
 	if !inboundsKnown {
-		out := make([]model.PlanInboundBinding, len(plan.InboundBindings))
-		copy(out, plan.InboundBindings)
+		out := make([]model.PlanInboundBinding, len(bindings))
+		copy(out, bindings)
 		return out
 	}
 
@@ -918,10 +1107,10 @@ func ResolvePlanBindingsForInbounds(ctx context.Context, st *store.Store, plan m
 	for _, in := range inbounds {
 		inMap[in.ID] = in
 	}
-	out := make([]model.PlanInboundBinding, 0, len(plan.InboundBindings))
-	for _, b := range plan.InboundBindings {
+	out := make([]model.PlanInboundBinding, 0, len(bindings))
+	for _, b := range bindings {
 		in, ok := inMap[b.InboundID]
-		if !ok || !in.Enable {
+		if !ok || !in.Enable || !hasSubscriptionFormat(in.Protocol) {
 			continue
 		}
 		out = append(out, b)

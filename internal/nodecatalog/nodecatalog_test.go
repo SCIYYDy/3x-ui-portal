@@ -98,7 +98,7 @@ func sampleInbounds() []xui.Inbound {
 			Listen:         "0.0.0.0",
 			Port:           18388,
 			Protocol:       "shadowsocks",
-			Settings:       `{"method":"2022-blake3-aes-128-gcm","password":"serverpw","clients":[]}`,
+			Settings:       `{"method":"aes-128-gcm","password":"serverpw","clients":[]}`,
 			StreamSettings: `{"network":"tcp","security":"none"}`,
 		},
 	}
