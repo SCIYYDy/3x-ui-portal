@@ -7,7 +7,7 @@
         <div class="summary-value">{{ plans.length }}</div>
       </div>
       <div class="summary-item">
-        <div class="summary-label">可用节点目录</div>
+        <div class="summary-label">可选节点目录</div>
         <div class="summary-value">
           <span>{{ readyCatalogNodes.length }}</span>
           <span class="summary-value-unit">条入站 · 共 {{ totalCatalogExpectedNodes }} 个入口</span>
@@ -305,7 +305,7 @@
           <div class="plan-nodes-section">
             <div class="plan-nodes-header">
               <div>
-                <strong style="font-size: 14px;">可用节点</strong>
+                <strong style="font-size: 14px;">订阅节点</strong>
                 <div class="form-hint" style="margin: 2px 0 0;">
                   勾选已配置节点（每条入站至多一次），支持纯直连、纯 CF 或混合。
                 </div>
@@ -427,6 +427,9 @@
                 </button>
               </div>
 
+              <div v-if="catalog.nodes.length && !readyCatalogNodes.length && !catalogLoading && !catalogError" class="banner banner-warning">
+                目录中暂无可选入口，请核对各入站的分发范围和配置原因。
+              </div>
               <!-- 节点目录勾选列表 -->
               <div v-if="catalog.nodes.length === 0 && !catalogLoading" class="empty-guide" style="margin: 8px 0;">
                 <div class="empty-guide-title">暂无可选节点</div>
@@ -466,14 +469,8 @@
                       </span>
                       <span v-if="!isNodeSelectable(node)" class="badge badge-warning">不可选</span>
                     </div>
-                    <div v-if="node.mode !== 'unconfigured'" class="plan-node-sub mono">
-                      <template v-if="node.mode === 'cf_pool' || node.mode === 'cf_domain'">
-                        {{ (node.effective_cf_domain || node.host) ? `${node.effective_cf_domain || node.host}:${node.port || 443}` : '未填业务域名' }}
-                      </template>
-                      <template v-else-if="node.mode === 'direct'">
-                        {{ node.host ? `${node.host}:${node.port}` : '未填直连地址' }}
-                      </template>
-                    </div>
+                    <PublishRouteView :route="catalogRoute(node)" />
+                    <small v-if="node.mode === 'cf_pool' && node.node_count > 1">首个池入口 · 共 {{ node.node_count }} 个</small>
                     <div v-if="!isNodeSelectable(node)" class="plan-node-reason">
                       {{ getNodeUnavailableReason(node) }}
                     </div>
@@ -483,6 +480,8 @@
                   </div>
                 </label>
               </div>
+
+              <div v-if="!editingId || saveAsNewOpen" class="form-hint">新套餐尚未绑定成员。</div>
 
               <!-- 实时节点统计栏 -->
               <div class="plan-node-result" aria-live="polite" data-testid="plan-node-summary">
@@ -511,7 +510,8 @@
                 <ul class="plan-preview-node-list" style="margin-top: 8px;" data-testid="plan-subscription-preview-list">
                   <li v-for="(entry, idx) in nodePreview.entries" :key="`${entry.inbound_id}-${idx}`">
                     <strong>{{ entry.label }}</strong>
-                    <span class="mono" style="color: var(--text-muted);">{{ entry.endpoint }}</span>
+                    <PublishRouteView v-if="entry.route" :route="entry.route" hints />
+                    <span v-else class="mono">{{ entry.endpoint }} · 详细参数待确认</span>
                   </li>
                 </ul>
               </details>
@@ -568,7 +568,9 @@
               </div>
 
               <LegacyPlanComparison v-if="converting && previewState.data.before_bindings && previewState.data.after_bindings"
-                :before="previewState.data.before_bindings" :after="previewState.data.after_bindings" :nodes="catalog.nodes" />
+                :before="previewState.data.before_bindings" :after="previewState.data.after_bindings" :nodes="catalog.nodes" :before-routes="previewState.data.before_routes" :after-routes="previewState.data.after_routes" />
+              <LegacyPlanComparison v-else-if="previewState.data.before_routes?.length || previewState.data.after_routes?.length"
+                :before="[]" :after="[]" :nodes="catalog.nodes" :before-routes="previewState.data.before_routes" :after-routes="previewState.data.after_routes" editing />
               <div v-if="previewAddedLabels.length > 0" class="plan-impact-line">
                 <span class="badge badge-success">新增入站</span>
                 <span>{{ previewAddedLabels.join('、') }}</span>
@@ -685,6 +687,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import PublishRouteView from './PublishRouteView.vue'
+import { catalogRoute, originFromInbound } from '../../utils/publishRoute'
 import LegacyPlanComparison from './LegacyPlanComparison.vue'
 import PanelModal from '../PanelModal.vue'
 import { apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
@@ -696,6 +700,7 @@ import type {
   PlanInboundBinding,
   PlanPreviewResponse,
   PlanSyncSummary,
+  XUIInboundSummary,
 } from '../../types'
 import { resetCycleLabel } from '../../utils/format'
 import { isReliableEntityId, serializeBaseline } from '../../utils/panelCloseGuard'
@@ -900,6 +905,9 @@ const catalogReadinessSignature = computed(() =>
       protocol: n.protocol,
       domain: n.effective_cf_domain,
       distribution: n.distribution,
+      routes: n.routes,
+      origin: n.origin,
+      support: n.client_support,
     })),
   ),
 )
@@ -1048,6 +1056,21 @@ async function loadPlans(force = false) {
   }
 }
 
+// Older catalogs have no origin projection. Read the authorized inbound list on demand
+// and retain only displayable listener fields in the plan editor.
+async function applyCatalog(raw: NodeCatalogResponse, seq: number, force: boolean) {
+  if (unmounted || seq !== catalogLoadSeq) return
+  const normalized = normalizeNodeCatalogResponse(raw)
+  catalog.value = normalized
+  if (!normalized.nodes.some(n => !n.origin && !n.routes)) return
+  try {
+    const source = await apiGetCached<{inbounds: XUIInboundSummary[]}>('/api/admin/xui/inbounds', { force })
+    if (unmounted || seq !== catalogLoadSeq || catalog.value.nodes.some(n => n.routes)) return
+    const origins = new Map(source.inbounds.map(n => [n.id, originFromInbound(n)]))
+    catalog.value = {...catalog.value, nodes: catalog.value.nodes.map(n => ({...n, origin: n.origin || origins.get(n.inbound_id)}))}
+  } catch { /* Keep bindings visible when an older panel cannot supply origins. */ }
+}
+
 async function loadCatalog(force = false) {
   const seq = ++catalogLoadSeq
   catalogLoading.value = true
@@ -1057,12 +1080,12 @@ async function loadCatalog(force = false) {
       force,
       onRevalidate: (fresh) => {
         if (!unmounted && seq === catalogLoadSeq) {
-          catalog.value = normalizeNodeCatalogResponse(fresh)
+          void applyCatalog(fresh, seq, force)
         }
       },
     })
     if (!unmounted && seq === catalogLoadSeq) {
-      catalog.value = normalizeNodeCatalogResponse(res)
+      await applyCatalog(res, seq, force)
     }
   } catch (err: any) {
     if (!unmounted && seq === catalogLoadSeq) {

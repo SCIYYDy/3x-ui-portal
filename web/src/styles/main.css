@@ -1552,6 +1552,7 @@ a:hover {
 }
 
 .panel-form-fieldset {
+  color: var(--text);
   border: 0;
   margin: 0;
   padding: 0;

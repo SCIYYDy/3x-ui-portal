@@ -29,8 +29,9 @@
           </label>
           <label class="form-group"
             ><span class="form-label">监听地址</span
-            ><input v-model="draft.listen" class="input mono" placeholder="留空监听所有地址"
-          /></label>
+            ><input v-model="draft.listen" class="input mono" placeholder="留空监听所有地址" />
+            <span class="form-hint">{{ isLoopback(draft.listen) ? '回环地址只接受源站本机连接。对外提供服务需已有前置转发到此监听。' : '3x-ui 在此地址接收连接。留空监听所有接口，对外入口在节点配置中填写。' }}</span>
+          </label>
           <label class="form-group"
             ><span class="form-label">监听端口</span
             ><input
@@ -39,8 +40,9 @@
               type="number"
               :min="portMinimum"
               max="65535"
-              class="input mono"
-          /></label>
+              class="input mono" />
+            <span class="form-hint">源站接收连接的端口。使用反代时，请核对其回源目标端口。</span>
+          </label>
           <label v-if="draft.network" class="form-group"
             ><span class="form-label">传输方式</span>
             <select
@@ -125,6 +127,7 @@
 </template>
 
 <script setup lang="ts">
+import { isLoopback } from '../../utils/publishRoute'
 import { computed, reactive, ref, toRaw } from 'vue'
 import PanelModal from '../PanelModal.vue'
 import InboundFields from './InboundFields.vue'

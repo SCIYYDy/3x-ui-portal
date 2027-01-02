@@ -131,7 +131,39 @@ export type NodeCatalogMode = 'direct' | 'cf_domain' | 'cf_pool' | 'unconfigured
 
 export type Distribution = 'direct' | 'cf' | 'unsupported'
 
+export interface PublishEndpoint {
+  xhttp_mode?: string
+  host?: string
+  port?: number
+  security?: string
+  sni?: string
+  transport_host?: string
+  path?: string
+  service_name?: string
+  flow?: string
+}
+
+export type ClientTarget = 'generic_uri' | 'xray_uri' | 'mihomo_yaml' | 'mihomo_uri'
+export type ClientSupport = Partial<Record<ClientTarget, { supported: boolean; reason?: string }>>
+export interface ProtocolEvidence { source?: string; checked_at?: string }
+
+export interface PublishRoute {
+  inbound_id: number
+  protocol?: string
+  network: string
+  name?: string
+  origin?: PublishEndpoint
+  public?: PublishEndpoint
+  conditions?: string[]
+  protocol_status?: string
+  protocol_evidence?: ProtocolEvidence
+  client_support?: ClientSupport
+}
+
 export interface NodeCatalogItem {
+  origin?: PublishEndpoint
+  routes?: PublishRoute[]
+  client_support?: ClientSupport
   distribution?: Distribution
   distribution_reason?: string
   effective_cf_domain?: string
@@ -202,6 +234,8 @@ export interface CFPoolUpdatePayload {
 }
 
 export interface PlanPreviewResponse {
+  before_routes?: PublishRoute[]
+  after_routes?: PublishRoute[]
   conversion_preview_id?: string
   before_bindings?: PlanInboundBinding[]
   after_bindings?: PlanInboundBinding[]
@@ -260,6 +294,7 @@ export interface User {
 }
 
 export interface DashboardData {
+  target_counts?: Partial<Record<ClientTarget, number>>
   user: User
   plan: Plan | null
   site_name: string
@@ -429,6 +464,9 @@ export interface AdminUserDevicesResponse {
 export type ProbeStatus = 'online' | 'degraded' | 'offline' | 'unknown'
 
 export interface MemberNodeStatus {
+  probe_mode?: 'tcp' | 'tls'
+  protocol_status?: string
+  protocol_evidence?: ProtocolEvidence
   inbound_id: number
   name: string
   protocol: string
@@ -446,6 +484,8 @@ export interface MemberNodesStatusResponse {
 }
 
 export interface AdminNodeStatus {
+  protocol_status?: string
+  protocol_evidence?: ProtocolEvidence
   inbound_id: number
   name: string
   plan_names?: string[]

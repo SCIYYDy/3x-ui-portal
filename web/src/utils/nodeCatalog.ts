@@ -137,6 +137,9 @@ export function normalizeCFPoolConfig(p: Partial<CFPoolConfig> | null | undefine
 export function normalizeNodeCatalogResponse(raw: Partial<NodeCatalogResponse> | null | undefined): NodeCatalogResponse {
   const nodes: NodeCatalogItem[] = Array.isArray(raw?.nodes)
     ? raw!.nodes.map((n) => ({
+        origin: n.origin,
+        routes: Array.isArray(n.routes) ? n.routes : undefined,
+        client_support: n.client_support,
         inbound_id: Number(n.inbound_id) || 0,
         name: n.name || '',
         mode: (n.mode || 'unconfigured') as NodeCatalogMode,
@@ -606,6 +609,9 @@ export function validateAndBuildNodeCatalogPayload(
   }
 
   const endpointTLS = draft.tls_override || (isCFMode(draft.mode) ? 'tls' : security)
+  if (network === 'tcp' && inbound.protocol === 'vless' && draft.flow.trim().includes('vision') && endpointTLS === 'none') {
+    return { valid: false, error: 'Vision 需要 TLS 或 REALITY，请核对传输安全与 Flow。' }
+  }
   if (inbound.protocol === 'trojan' && endpointTLS !== 'tls') {
     return { valid: false, error: 'Trojan 订阅需要对外 TLS。明文源站请在高级设置选择强制开启 TLS，并配置对外 TLS 反代。' }
   }
