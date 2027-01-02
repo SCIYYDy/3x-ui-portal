@@ -1,47 +1,49 @@
 <template>
   <div class="comparison">
     <section v-for="group in groups" :key="group.label">
-      <h4>{{ group.label }} · {{ group.bindings.length }} 个节点</h4>
-      <div v-for="(binding, index) in group.bindings" :key="index" class="binding">
-        <strong>{{ binding.remark || catalogById.get(binding.inbound_id)?.name || `入站 #${binding.inbound_id}` }}</strong>
-        <small>{{ protocol(binding.inbound_id) }} · 入站 #{{ binding.inbound_id }}</small>
-        <span class="mono">{{ endpoint(binding) }}</span>
-        <details v-if="parameters(binding).length">
-          <summary>订阅参数</summary>
-          <div v-for="line in parameters(binding)" :key="line">{{ line }}</div>
-        </details>
+      <h4>{{ group.label }} · {{ group.routes.length }} 个节点</h4>
+      <div v-for="(route, index) in group.routes" :key="index" class="binding">
+        <strong>{{ route.name || catalogById.get(route.inbound_id)?.name || `入站 #${route.inbound_id}` }}</strong>
+        <small>#{{ route.inbound_id }} · {{ [route.protocol, route.network].filter(Boolean).join(' / ') }}</small>
+        <PublishRouteView :route="route" hints />
+        <small v-if="group.bindings[index]?.grpc_user_agent">gRPC UA · {{ group.bindings[index].grpc_user_agent }}</small>
+        <strong v-if="group.changed && changes.get(route.inbound_id)" class="change">{{ changes.get(route.inbound_id) }}</strong>
       </div>
     </section>
   </div>
 </template>
-
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { NodeCatalogItem, PlanInboundBinding } from '../../types'
+import type { NodeCatalogItem, PlanInboundBinding, PublishRoute } from '../../types'
+import { changedRouteFields, legacyRoute } from '../../utils/publishRoute'
+import PublishRouteView from './PublishRouteView.vue'
 
-const props = defineProps<{ before: PlanInboundBinding[]; after: PlanInboundBinding[]; nodes: NodeCatalogItem[] }>()
-const groups = computed(() => [{ label: '转换前', bindings: props.before }, { label: '转换后', bindings: props.after }])
+const props = defineProps<{
+  before: PlanInboundBinding[]; after: PlanInboundBinding[]; nodes: NodeCatalogItem[]
+  beforeRoutes?: PublishRoute[]; afterRoutes?: PublishRoute[]; editing?: boolean
+}>()
 const catalogById = computed(() => new Map(props.nodes.map(n => [n.inbound_id, n])))
-function protocol(id: number) {
-  const n = catalogById.value.get(id)
-  return n?.protocol ? [n.protocol, n.network, n.security].filter(Boolean).join(' / ') : '协议未知'
+function projected(bindings: PlanInboundBinding[], routes?: PublishRoute[]) {
+  if (!bindings.length) return routes || []
+  return bindings.map((b, index) => {
+    const n = catalogById.value.get(b.inbound_id)
+    const r = routes?.[index]
+    return r && r.inbound_id === b.inbound_id && (!b.public_host || b.public_host === r.public?.host)
+      ? r : {...legacyRoute(n, b), name: b.remark}
+  })
 }
-function endpoint(b: PlanInboundBinding) {
-  const host = b.public_host || '跟随默认主机'
-  return (host.includes(':') ? '[' + host + ']' : host) + (b.public_port ? ':' + b.public_port : ' · 跟随入站端口')
-}
-const labels = { sni: 'SNI', ws_host: 'Host', ws_path: 'Path', tls_override: 'TLS', flow: 'Flow', grpc_authority: 'gRPC Authority', grpc_service_name: 'gRPC 服务', grpc_user_agent: 'gRPC UA' } as const
-function parameters(b: PlanInboundBinding) {
-  return (Object.keys(labels) as (keyof typeof labels)[]).filter(k => b[k]).map(k => labels[k] + ' · ' + b[k])
-}
+const groups = computed(() => [
+  { label: props.editing ? '当前入口' : '转换前', routes: projected(props.before, props.beforeRoutes), bindings: props.before, changed: false },
+  { label: props.editing ? '保存后' : '转换后', routes: projected(props.after, props.afterRoutes), bindings: props.after, changed: true },
+])
+const changes = computed(() => changedRouteFields(groups.value[0].routes, groups.value[1].routes))
 </script>
-
 <style scoped>
 .comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.comparison section { border: 1px solid var(--border); border-radius: 7px; padding: 10px; }
+.comparison section { min-width: 0; border: 1px solid var(--border); border-radius: 7px; padding: 10px; }
 .comparison h4 { margin: 0 0 6px; }
 .binding { display: grid; gap: 3px; border-top: 1px solid var(--border-subtle); padding: 7px 0; font-size: 13px; overflow-wrap: anywhere; }
-.binding small, .binding details { color: var(--text-secondary); }
-.binding summary { cursor: pointer; }
+.binding small { color: var(--text-secondary); }
+.change { color: var(--warning); }
 @media (max-width: 600px) { .comparison { grid-template-columns: 1fr; } }
 </style>

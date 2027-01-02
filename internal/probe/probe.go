@@ -37,33 +37,36 @@ const (
 // MemberNodeStatus is the strictly sanitized node status view returned to team members.
 // It intentionally omits target host/port, listen address, and raw dial error details.
 type MemberNodeStatus struct {
-	InboundID int        `json:"inbound_id"`
-	Name      string     `json:"name"`
-	Protocol  string     `json:"protocol"`
-	Network   string     `json:"network"`
-	Security  string     `json:"security"`
-	Status    string     `json:"status"`
-	LatencyMs int64      `json:"latency_ms"`
-	UptimePct float64    `json:"uptime_pct"`
-	CheckedAt *time.Time `json:"checked_at"`
+	ProtocolStatus string     `json:"protocol_status"`
+	ProbeMode      string     `json:"probe_mode"`
+	InboundID      int        `json:"inbound_id"`
+	Name           string     `json:"name"`
+	Protocol       string     `json:"protocol"`
+	Network        string     `json:"network"`
+	Security       string     `json:"security"`
+	Status         string     `json:"status"`
+	LatencyMs      int64      `json:"latency_ms"`
+	UptimePct      float64    `json:"uptime_pct"`
+	CheckedAt      *time.Time `json:"checked_at"`
 }
 
 // AdminNodeStatus is the detailed node status view returned to administrators.
 type AdminNodeStatus struct {
-	InboundID   int        `json:"inbound_id"`
-	Name        string     `json:"name"`
-	PlanNames   []string   `json:"plan_names,omitempty"`
-	Protocol    string     `json:"protocol"`
-	Network     string     `json:"network"`
-	Security    string     `json:"security"`
-	Target      string     `json:"target"`
-	ProbeMode   string     `json:"probe_mode"`
-	Status      string     `json:"status"`
-	LatencyMs   int64      `json:"latency_ms"`
-	UptimePct   float64    `json:"uptime_pct"`
-	SampleCount int        `json:"sample_count"`
-	Error       string     `json:"error,omitempty"`
-	CheckedAt   *time.Time `json:"checked_at"`
+	ProtocolStatus string     `json:"protocol_status"`
+	InboundID      int        `json:"inbound_id"`
+	Name           string     `json:"name"`
+	PlanNames      []string   `json:"plan_names,omitempty"`
+	Protocol       string     `json:"protocol"`
+	Network        string     `json:"network"`
+	Security       string     `json:"security"`
+	Target         string     `json:"target"`
+	ProbeMode      string     `json:"probe_mode"`
+	Status         string     `json:"status"`
+	LatencyMs      int64      `json:"latency_ms"`
+	UptimePct      float64    `json:"uptime_pct"`
+	SampleCount    int        `json:"sample_count"`
+	Error          string     `json:"error,omitempty"`
+	CheckedAt      *time.Time `json:"checked_at"`
 }
 
 // ProbeTarget represents a deduplicated host:port endpoint to probe.
@@ -497,15 +500,16 @@ func (p *Prober) AdminStatus(ctx context.Context) []AdminNodeStatus {
 			planNames = append([]string(nil), d.PlanNames...)
 		}
 		item := AdminNodeStatus{
-			InboundID: d.InboundID,
-			Name:      d.Name,
-			PlanNames: planNames,
-			Protocol:  d.Protocol,
-			Network:   d.Network,
-			Security:  d.Security,
-			Target:    d.Target.Key,
-			ProbeMode: d.Target.ProbeMode,
-			Status:    StatusUnknown,
+			ProtocolStatus: model.ProtocolPending,
+			InboundID:      d.InboundID,
+			Name:           d.Name,
+			PlanNames:      planNames,
+			Protocol:       d.Protocol,
+			Network:        d.Network,
+			Security:       d.Security,
+			Target:         d.Target.Key,
+			ProbeMode:      d.Target.ProbeMode,
+			Status:         StatusUnknown,
 		}
 		if st, ok := targetCopy[d.Target.cacheKey()]; ok {
 			item.Status = st.Status
@@ -556,33 +560,40 @@ func (p *Prober) MemberStatusForUser(ctx context.Context, u model.User) ([]Membe
 	return p.memberStatusForPlan(ctx, eff)
 }
 
-// ResolveMemberBindings reads the same live inbound directory used for subscriptions.
-// A cached directory is usable during a panel outage; a checkpoint's frozen
-// bindings alone cannot describe current catalog membership.
-func (p *Prober) ResolveMemberBindings(ctx context.Context, plan model.Plan, settings model.SiteSettings) ([]model.PlanInboundBinding, []xui.Inbound, error) {
+// MemberDirectory holds the bindings used by the status list and the inbound
+// snapshot used to resolve them. Cached data may describe status during a panel
+// outage, but only a current snapshot can determine what a subscription exports.
+type MemberDirectory struct {
+	Bindings []model.PlanInboundBinding
+	Inbounds []xui.Inbound
+	Current  bool
+}
+
+func (p *Prober) ResolveMemberDirectory(ctx context.Context, plan model.Plan, settings model.SiteSettings) (MemberDirectory, error) {
 	if len(plan.InboundBindings) == 0 && len(plan.NodeIDs) == 0 {
-		return []model.PlanInboundBinding{}, nil, nil
+		return MemberDirectory{Bindings: []model.PlanInboundBinding{}, Current: true}, nil
 	}
-	var inbounds []xui.Inbound
+	var directory MemberDirectory
 	var known bool
 	if strings.TrimSpace(settings.XUI.BaseURL) != "" {
 		cli, err := xui.NewClient(settings.XUI)
 		if err == nil {
-			inbounds, err = cli.ListInbounds(ctx)
+			directory.Inbounds, err = cli.ListInbounds(ctx)
 		}
 		if err == nil {
-			known = true
+			directory.Current, known = true, true
 		} else {
-			inbounds, known = p.CachedInbounds()
+			directory.Inbounds, known = p.CachedInbounds()
 			if !known && len(plan.NodeIDs) > 0 {
-				return nil, nil, err
+				return directory, err
 			}
 		}
 	}
 	if !known && len(plan.NodeIDs) > 0 {
-		return nil, nil, errors.New("缺少入站目录，无法读取当前套餐节点")
+		return directory, errors.New("缺少入站目录，无法读取当前套餐节点")
 	}
-	return nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plan, inbounds, known), inbounds, nil
+	directory.Bindings = nodecatalog.ResolvePlanBindingsForInbounds(ctx, p.store, plan, directory.Inbounds, known)
+	return directory, nil
 }
 
 func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) ([]MemberNodeStatus, error) {
@@ -590,22 +601,23 @@ func (p *Prober) memberStatusForPlan(ctx context.Context, plan model.Plan) ([]Me
 	if err != nil {
 		return nil, err
 	}
-	effectiveBindings, inbounds, err := p.ResolveMemberBindings(ctx, plan, settings)
+	directory, err := p.ResolveMemberDirectory(ctx, plan, settings)
 	if err != nil {
 		return nil, err
 	}
-	inMap := make(map[int]xui.Inbound, len(inbounds))
-	for _, in := range inbounds {
+	inMap := make(map[int]xui.Inbound, len(directory.Inbounds))
+	for _, in := range directory.Inbounds {
 		inMap[in.ID] = in
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	out := make([]MemberNodeStatus, 0, len(effectiveBindings))
-	for i := range effectiveBindings {
-		b := effectiveBindings[i]
+	out := make([]MemberNodeStatus, 0, len(directory.Bindings))
+	for i := range directory.Bindings {
+		b := directory.Bindings[i]
 		in, hasInbound := inMap[b.InboundID]
 		desc := buildDescriptor(in, hasInbound, &b, settings)
 		item := MemberNodeStatus{
+			ProtocolStatus: model.ProtocolPending, ProbeMode: desc.Target.ProbeMode,
 			InboundID: desc.InboundID,
 			Name:      desc.Name,
 			Protocol:  desc.Protocol,

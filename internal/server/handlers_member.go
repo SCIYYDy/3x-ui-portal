@@ -14,6 +14,7 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/traffic"
@@ -107,6 +108,7 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 
 	var plan *memberPlanDTO
 	nodeCount := 0
+	targetCounts := nodecatalog.MemberTargetCounts(nil)
 	if u.PlanID != nil {
 		if p, err := s.store.GetPlan(r.Context(), *u.PlanID); err == nil {
 			eff, _, cpErr := s.effectivePlanForUser(r.Context(), u, p)
@@ -115,15 +117,21 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "读取套餐同步状态失败")
 				return
 			}
-			effectiveBindings, _, resolveErr := s.prober.ResolveMemberBindings(r.Context(), eff, settings)
+			directory, resolveErr := s.prober.ResolveMemberDirectory(r.Context(), eff, settings)
 			if resolveErr != nil {
 				writeError(w, http.StatusBadGateway, "读取当前套餐节点失败")
 				return
 			}
-			eff.InboundBindings = effectiveBindings
+			if directory.Current {
+				nodes := nodecatalog.SubscriptionNodes(eff, directory.Bindings, directory.Inbounds, settings, u)
+				targetCounts = nodecatalog.MemberTargetCounts(nodes)
+			} else {
+				targetCounts = nil
+			}
+			eff.InboundBindings = directory.Bindings
 			dto := toMemberPlanDTO(eff)
 			plan = &dto
-			nodeCount = len(effectiveBindings)
+			nodeCount = len(directory.Bindings)
 		} else if !errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusInternalServerError, "读取套餐配置失败")
 			return
@@ -134,14 +142,17 @@ func (s *Server) handleMemberDashboard(w http.ResponseWriter, r *http.Request) {
 	subURL := fmt.Sprintf("%s/sub/%s", baseURL, u.SubToken)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":          toMemberUserDTO(u),
-		"plan":          plan,
-		"site_name":     settings.SiteName,
-		"announcement":  settings.Announcement,
-		"sub_url":       subURL,
-		"v2ray_sub_url": subURL + "?format=v2ray",
-		"clash_sub_url": subURL + "?format=clash",
-		"node_count":    nodeCount,
+		"user":               toMemberUserDTO(u),
+		"plan":               plan,
+		"site_name":          settings.SiteName,
+		"announcement":       settings.Announcement,
+		"sub_url":            subURL,
+		"v2ray_sub_url":      subURL + "?format=v2ray",
+		"clash_sub_url":      subURL + "?format=clash",
+		"xray_sub_url":       subURL + "?format=xray",
+		"mihomo_uri_sub_url": subURL + "?format=mihomo-uri",
+		"node_count":         nodeCount,
+		"target_counts":      targetCounts,
 	})
 }
 
@@ -213,12 +224,14 @@ func (s *Server) handleMemberResetSub(w http.ResponseWriter, r *http.Request) {
 	subURL := fmt.Sprintf("%s/sub/%s", baseURL, newToken)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sub_token":       newToken,
-		"client_uuid":     newUUID,
-		"sub_url":         subURL,
-		"v2ray_sub_url":   subURL + "?format=v2ray",
-		"clash_sub_url":   subURL + "?format=clash",
-		"cleared_devices": clearedDevices,
+		"sub_token":          newToken,
+		"client_uuid":        newUUID,
+		"sub_url":            subURL,
+		"v2ray_sub_url":      subURL + "?format=v2ray",
+		"clash_sub_url":      subURL + "?format=clash",
+		"xray_sub_url":       subURL + "?format=xray",
+		"mihomo_uri_sub_url": subURL + "?format=mihomo-uri",
+		"cleared_devices":    clearedDevices,
 	})
 }
 

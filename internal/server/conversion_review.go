@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"net/url"
 	"sync"
 	"time"
 
@@ -22,17 +23,30 @@ type conversionCatalogSnapshot struct {
 	CatalogVersion int64
 	PoolVersion    int64
 	Nodes          map[int]xui.ParsedNode
+	Listeners      map[int]string
+	PublicHost     string
+	PanelHost      string
+	inbounds       map[int]xui.Inbound
+	settings       model.SiteSettings
 }
 
 // Capture the same input used by ExpandPlanNodes. Ignore live counters and unrelated clients.
-func (c *conversionCatalogSnapshot) capture(cat, pool int64, ids []int, inbounds []xui.Inbound) {
+func (c *conversionCatalogSnapshot) capture(cat, pool int64, ids []int, inbounds []xui.Inbound, settings model.SiteSettings) {
 	c.CatalogVersion, c.PoolVersion = cat, pool
+	c.settings = settings
+	c.PublicHost = settings.DefaultPublicHost
+	if panel, err := url.Parse(settings.XUI.BaseURL); err == nil {
+		c.PanelHost = panel.Hostname()
+	}
+	c.Listeners = make(map[int]string, len(ids))
 	c.Nodes = make(map[int]xui.ParsedNode, len(ids))
 	byID := make(map[int]xui.Inbound, len(inbounds))
 	for _, in := range inbounds {
 		byID[in.ID] = in
 	}
+	c.inbounds = byID
 	for _, id := range ids {
+		c.Listeners[id] = byID[id].Listen
 		node := xui.ParseInboundNode(byID[id], nil, "", "", "", "")
 		node.SettingsClients = 0
 		node.Password, node.Flow = "", ""

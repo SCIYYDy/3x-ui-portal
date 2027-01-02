@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -135,36 +136,34 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "failed to load upstream inbounds", http.StatusBadGateway)
 				return
 			}
-			inMap := make(map[int]xui.Inbound, len(inbounds))
-			for _, in := range inbounds {
-				inMap[in.ID] = in
+			var catalogBindings []model.PlanInboundBinding
+			if len(plan.NodeIDs) > 0 {
+				catalogBindings = nodecatalog.ResolvePlanBindingsForInbounds(r.Context(), s.store, plan, inbounds, true)
 			}
-
-			effectiveBindings := nodecatalog.ResolvePlanBindingsForInbounds(r.Context(), s.store, plan, inbounds, true)
-			for i := range effectiveBindings {
-				b := effectiveBindings[i]
-				in, ok := inMap[b.InboundID]
-				if !ok || !in.Enable {
-					continue
-				}
-				node := xui.ParseInboundNode(in, &b, settings.DefaultPublicHost, settings.XUI.BaseURL, u.ClientUUID, u.XUIEmail)
-				nodes = append(nodes, node)
-			}
+			nodes = nodecatalog.SubscriptionNodes(plan, catalogBindings, inbounds, settings, u)
 		}
 	}
 
-	format := sub.DetectFormat(r.URL.Query().Get("format"), r.Header.Get("User-Agent"))
-	var payload string
+	queryFormat := r.URL.Query().Get("format")
+	format := sub.DetectFormat(queryFormat, r.UserAgent())
+	target := sub.ExportTarget(queryFormat, r.UserAgent())
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Subscription-Profile", target)
+
+	var opts sub.ClashOptions
 	if format == sub.FormatClash {
 		var readyProviders []sub.RuleProviderSpec
 		if settings.ClashRulesetMode == model.ClashRulesetModeManaged && s.rulesets != nil {
 			baseURL := s.resolvePublicBaseURL(r, settings)
 			readyProviders = s.rulesets.ReadyProviders(r.Context(), baseURL)
 		}
-		opts := sub.ClashOptionsFromSettings(settings, readyProviders)
-		payload, err = sub.GenerateClashYAMLWithOptions(nodes, opts)
-	} else {
-		payload, err = sub.GenerateV2RayBase64(nodes)
+		opts = sub.ClashOptionsFromSettings(settings, readyProviders)
+	}
+	payload, skipped, err := sub.RenderSubscription(nodes, format, target, opts)
+	w.Header().Set("X-Subscription-Skipped", strconv.Itoa(skipped))
+	if errors.Is(err, sub.ErrNoCompatibleNodes) {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
 	}
 	if err != nil {
 		http.Error(w, "failed to render subscription", http.StatusInternalServerError)

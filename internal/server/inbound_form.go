@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 	"net"
 	"slices"
 	"strconv"
@@ -529,6 +531,51 @@ func checkProtocolSettings(protocol string, s inboundObject, creating bool) erro
 	case "masque":
 		if !hasStrings(s["address"]) {
 			return errors.New("MASQUE 需要隧道地址前缀")
+		}
+	}
+	return nil
+}
+
+// Portal edits preserve the panel's members. A transport edit must not silently
+// turn a valid Vision client or a published Flow mapping into plaintext Vision.
+func (s *Server) checkInboundFlowChange(ctx context.Context, in xui.Inbound, mut xui.InboundMutation) error {
+	if in.Protocol != "vless" {
+		return nil
+	}
+	candidate := in
+	candidate.Settings = xui.MergeInboundSettingsPreservingClients(in.Settings, mut.Settings)
+	candidate.StreamSettings = mut.StreamSettings
+	next := nodecatalog.ParseOrigin(candidate)
+	prev := nodecatalog.ParseOrigin(in)
+	if next.RequiresVLESSEncryption || (next.Network == "tcp" && (next.Security == "tls" || next.Security == "reality")) ||
+		(next.Network == prev.Network && next.Security == prev.Security && next.RequiresVLESSEncryption == prev.RequiresVLESSEncryption) {
+		return nil
+	}
+	const reason = "此入站已有 Vision 成员或已发布的 Flow；请先调整对应配置，再修改 RAW/TCP 或 TLS/REALITY"
+	var members struct{ Clients []struct{ Flow string } }
+	if err := json.Unmarshal([]byte(candidate.Settings), &members); err == nil {
+		for _, client := range members.Clients {
+			if client.Flow == "xtls-rprx-vision" {
+				return errors.New(reason)
+			}
+		}
+	}
+	catalog, err := s.store.GetNodeCatalog(ctx)
+	if err != nil {
+		return fmt.Errorf("读取节点配置失败: %w", err)
+	}
+	if catalog.Entries[in.ID].Overrides.Flow != "" {
+		return errors.New(reason)
+	}
+	plans, err := s.store.ListPlans(ctx)
+	if err != nil {
+		return fmt.Errorf("读取套餐配置失败: %w", err)
+	}
+	for _, plan := range plans {
+		for _, b := range plan.InboundBindings {
+			if b.InboundID == in.ID && b.Flow != "" {
+				return errors.New(reason)
+			}
 		}
 	}
 	return nil

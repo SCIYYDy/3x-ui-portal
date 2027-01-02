@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
@@ -38,26 +41,14 @@ func (s *Server) fetchXUIInboundsForCatalog(ctx context.Context) ([]xui.Inbound,
 }
 
 func (s *Server) handleAdminGetNodeCatalog(w http.ResponseWriter, r *http.Request) {
-	loaded, inbounds, inboundsKnown, _, _, bootErr := s.nodeCatalog.EnsureBootstrappedWithLoader(r.Context(), s.fetchXUIInboundsForCatalog)
-	if bootErr != nil {
-		if errors.Is(bootErr, errXUIUpstream) {
-			writeError(w, http.StatusBadGateway, strings.TrimPrefix(bootErr.Error(), errXUIUpstream.Error()+": "))
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "读取节点目录失败: "+bootErr.Error())
-		return
-	}
-	if !loaded {
-		var err error
-		inbounds, inboundsKnown, _, err = s.fetchXUIInboundsForCatalog(r.Context())
-		if err != nil {
-			if errors.Is(err, errXUIUpstream) {
-				writeError(w, http.StatusBadGateway, strings.TrimPrefix(err.Error(), errXUIUpstream.Error()+": "))
-				return
-			}
+	inbounds, inboundsKnown, _, err := s.fetchXUIInboundsForCatalog(r.Context())
+	if err != nil {
+		if errors.Is(err, errXUIUpstream) {
+			writeError(w, http.StatusBadGateway, strings.TrimPrefix(err.Error(), errXUIUpstream.Error()+": "))
+		} else {
 			writeError(w, http.StatusInternalServerError, "读取站点配置失败")
-			return
 		}
+		return
 	}
 
 	snap, err := s.nodeCatalog.BuildCurrentSnapshot(r.Context(), inbounds, inboundsKnown)
@@ -69,12 +60,23 @@ func (s *Server) handleAdminGetNodeCatalog(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleAdminUpsertNodeCatalogEntry(w http.ResponseWriter, r *http.Request) {
+	s.handleAdminNodeChange(w, r, false)
+}
+
+func (s *Server) handleAdminPreviewNode(w http.ResponseWriter, r *http.Request) {
+	s.handleAdminNodeChange(w, r, true)
+}
+
+func (s *Server) handleAdminNodeChange(w http.ResponseWriter, r *http.Request, preview bool) {
 	id, err := parseIDParam(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "无效的入站 ID")
 		return
 	}
-	var req nodecatalog.UpsertNodeRequest
+	var req struct {
+		nodecatalog.UpsertNodeRequest
+		PreviewID string `json:"preview_id,omitempty"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
@@ -85,15 +87,83 @@ func (s *Server) handleAdminUpsertNodeCatalogEntry(w http.ResponseWriter, r *htt
 		writeError(w, status, msg)
 		return
 	}
+	reviewed := req.PreviewID != "" && !preview
+	var expected conversionReview
+	if reviewed {
+		var ok bool
+		expected, ok = s.nodeReviews.take(req.PreviewID, s.nowFunc())
+		if !ok {
+			writeError(w, 409, "节点预览已失效，请重新预览")
+			return
+		}
+	}
+	flow := ""
+	if req.Overrides != nil {
+		flow = strings.TrimSpace(req.Overrides.Flow)
+	}
+	if preview || reviewed || flow != "" {
+		// Member assignments and pending plan transfers use the same lock.
+		s.syncer.Lock()
+		defer s.syncer.Unlock()
+	}
+	lock := &s.inboundEdits[uint(id)%uint(len(s.inboundEdits))]
+	lock.Lock()
+	defer lock.Unlock()
 	inbounds, err := cli.ListInbounds(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "拉取 3x-ui 入站失败: "+err.Error())
 		return
 	}
 
-	nodeView, poolView, err := s.nodeCatalog.UpsertNode(r.Context(), int(id), req, inbounds)
+	var members []int64
+	var plans []nodecatalog.PoolPlanReference
+	var digest [32]byte
+	var check func(nodecatalog.NodeView, int64, int64) error
+	if preview || reviewed || flow != "" {
+		revision := ""
+		var accountFlows map[string]string
+		for _, in := range inbounds {
+			if in.ID == int(id) {
+				revision = inboundRevision(in)
+				if flow != "" {
+					accountFlows = inboundAccountFlows(in)
+				}
+				break
+			}
+		}
+		var conflicts int
+		plans, members, conflicts, err = s.nodeMembers(r.Context(), int(id), accountFlows, flow)
+		if err != nil {
+			writeError(w, 500, "查询关联成员失败")
+			return
+		}
+		if conflicts > 0 {
+			status := http.StatusBadRequest
+			if reviewed {
+				status = http.StatusConflict
+			}
+			writeError(w, status, fmt.Sprintf("%d 名关联成员当前的服务端 Flow 与请求不符。请先同步成员 Flow 后重新预览。", conflicts))
+			return
+		}
+		check = func(node nodecatalog.NodeView, catVersion, poolVersion int64) error {
+			// Only the sanitized candidate and effective member ids are reviewed.
+			// Include the raw request to distinguish choices with the same current expansion.
+			b, err := json.Marshal([]any{node, req.UpsertNodeRequest, catVersion, poolVersion, revision, plans, members})
+			if err != nil {
+				return err
+			}
+			digest = sha256.Sum256(b)
+			if reviewed && (!s.nowFunc().Before(expected.expires) || expected.digest != digest) {
+				return errors.New("节点预览已失效，请重新预览")
+			}
+			return nil
+		}
+	}
+	nodeView, poolView, err := s.nodeCatalog.ChangeNode(r.Context(), int(id), req.UpsertNodeRequest, inbounds, preview, check)
 	if err != nil {
 		switch {
+		case reviewed:
+			writeError(w, http.StatusConflict, "节点预览已失效，请重新预览")
 		case errors.Is(err, store.ErrNotFound):
 			writeError(w, http.StatusNotFound, strings.TrimPrefix(err.Error(), store.ErrNotFound.Error()+": "))
 		case errors.Is(err, nodecatalog.ErrPoolReferenced):
@@ -103,10 +173,77 @@ func (s *Server) handleAdminUpsertNodeCatalogEntry(w http.ResponseWriter, r *htt
 		}
 		return
 	}
+	if preview {
+		writeJSON(w, 200, map[string]any{"node": nodeView, "affected_users": len(members), "affected_plans": plans, "preview_id": s.nodeReviews.add(s.nowFunc(), digest)})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"node": nodeView,
 		"pool": poolView,
 	})
+}
+
+// Match the same UUID and email forms as the subscription parser. An absent
+// account is unknown; only an observed contradictory Flow is a conflict.
+func inboundAccountFlows(in xui.Inbound) map[string]string {
+	var settings struct {
+		Clients []struct{ ID, Email, Flow string }
+	}
+	if json.Unmarshal([]byte(in.Settings), &settings) != nil {
+		return nil
+	}
+	flows := map[string]string{}
+	for _, c := range settings.Clients {
+		if c.ID != "" {
+			flows["id:"+c.ID] = c.Flow
+		}
+		if c.Email != "" {
+			flows["email:"+c.Email] = c.Flow
+		}
+	}
+	return flows
+}
+
+// nodeMembers includes the member-specific checkpoints of unfinished plan transfers.
+func (s *Server) nodeMembers(ctx context.Context, id int, flows map[string]string, requestedFlow string) ([]nodecatalog.PoolPlanReference, []int64, int, error) {
+	plans, err := s.store.ListCatalogReferencePlans(ctx)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	refs := []nodecatalog.PoolPlanReference{}
+	var ids []int64
+	conflicts := 0
+	for _, plan := range plans {
+		if !slices.Contains(plan.NodeIDs, id) {
+			continue
+		}
+		refs = append(refs, nodecatalog.PoolPlanReference{ID: plan.ID, Name: plan.Name})
+		state, err := s.store.GetPlanSyncState(ctx, plan.ID)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		users, err := s.store.ListUsersByPlanID(ctx, plan.ID)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		for _, u := range users {
+			if slices.Contains(state.EffectivePlanForUser(u.ID, plan).NodeIDs, id) {
+				ids = append(ids, u.ID)
+				if requestedFlow != "" {
+					for _, key := range []string{"id:" + u.ClientUUID, "email:" + xui.ClientEmailForInbound(u.XUIEmail, id), "email:" + u.XUIEmail} {
+						if flow, ok := flows[key]; ok {
+							if flow != requestedFlow {
+								conflicts++
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	slices.Sort(ids)
+	return refs, ids, conflicts, nil
 }
 
 func (s *Server) handleAdminGetPool(w http.ResponseWriter, r *http.Request) {
@@ -235,7 +372,7 @@ func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPl
 		if err != nil {
 			return nil, nil, err
 		}
-		inbounds, inboundsKnown, _, err := s.fetchXUIInboundsForCatalog(ctx)
+		inbounds, inboundsKnown, settings, err := s.fetchXUIInboundsForCatalog(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -255,7 +392,11 @@ func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPl
 			return nil, nil, err
 		}
 		if req.conversion != nil {
-			req.conversion.capture(catalog.Version, pool.Version, cleanIDs, inbounds)
+			ids := slices.Clone(cleanIDs)
+			for _, b := range existing.InboundBindings {
+				ids = append(ids, b.InboundID)
+			}
+			req.conversion.capture(catalog.Version, pool.Version, ids, inbounds, settings)
 		}
 		return cleanIDs, expanded, nil
 	}
@@ -264,7 +405,7 @@ func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPl
 	if req.NodeIDs != nil && len(*req.NodeIDs) == 0 {
 		// Subcase 2a: editing/creating a legacy plan while client echoes node_ids: [] alongside legacy inbound_bindings.
 		if len(req.InboundBindings) > 0 {
-			if err := nodecatalog.ValidateLegacyBindings(req.InboundBindings); err != nil {
+			if err := s.validateLegacyPublication(ctx, req.InboundBindings, existing, req.preview); err != nil {
 				return nil, nil, err
 			}
 			return []int{}, req.InboundBindings, nil
@@ -278,7 +419,7 @@ func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPl
 
 	// Case 3: node_ids omitted (nil).
 	if req.InboundBindings != nil {
-		if err := nodecatalog.ValidateLegacyBindings(req.InboundBindings); err != nil {
+		if err := s.validateLegacyPublication(ctx, req.InboundBindings, existing, req.preview); err != nil {
 			return nil, nil, err
 		}
 		return []int{}, req.InboundBindings, nil
@@ -306,6 +447,51 @@ func (s *Server) resolvePlanBindingsFromRequest(ctx context.Context, req adminPl
 	}
 
 	return []int{}, []model.PlanInboundBinding{}, nil
+}
+
+// Keep unchanged historical entries byte-for-byte. New or changed bindings are
+// checked against the actual inbound before the plan or its users can be mutated.
+func (s *Server) validateLegacyPublication(ctx context.Context, bindings []model.PlanInboundBinding, existing *model.Plan, preview bool) error {
+	if existing != nil && len(existing.NodeIDs) == 0 && slices.Equal(existing.InboundBindings, bindings) {
+		return nil
+	}
+	if err := nodecatalog.ValidateLegacyBindings(bindings); err != nil {
+		return err
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	inbounds, known, settings, err := s.fetchXUIInboundsForCatalog(ctx)
+	if err != nil {
+		// The read-only legacy preview already reports the unavailable panel.
+		// Saving a changed mapping requires validating it again.
+		if preview && errors.Is(err, errXUIUpstream) {
+			return nil
+		}
+		return err
+	}
+	byID := map[int]xui.Inbound{}
+	for _, in := range inbounds {
+		byID[in.ID] = in
+	}
+	for _, b := range bindings {
+		in, ok := byID[b.InboundID]
+		if !ok {
+			if known {
+				return fmt.Errorf("入站 #%d 不存在，无法发布此绑定", b.InboundID)
+			}
+			// Older offline plan editors permit an unresolved inbound ID. Flow
+			// requires positive information about the source transport and TLS.
+			if b.Flow != "" {
+				return fmt.Errorf("无法确认入站 #%d 的 Vision 源站和对外 TLS", b.InboundID)
+			}
+			continue
+		}
+		if reason := nodecatalog.BindingIssue(in, b, settings); reason != "" {
+			return fmt.Errorf("入站 #%d：%s", b.InboundID, reason)
+		}
+	}
+	return nil
 }
 
 // resolvePlansForAdminList attaches live expanded bindings for catalog-backed plans (len(NodeIDs) > 0)

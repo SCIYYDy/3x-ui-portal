@@ -103,11 +103,11 @@ export function hwidModeLabel(mode: string): string {
 export function probeStatusLabel(status: string): string {
   switch (status) {
     case 'online':
-      return '在线'
+      return '入口可达'
     case 'degraded':
       return '高延迟'
     case 'offline':
-      return '离线'
+      return '入口不可达'
     default:
       return '待检测'
   }

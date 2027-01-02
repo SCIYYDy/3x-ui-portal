@@ -3,6 +3,7 @@ package sub
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -17,6 +18,13 @@ import (
 
 // BuildNodeURI converts a ParsedNode into a standard V2Ray/Xray share URI.
 func BuildNodeURI(n xui.ParsedNode) (string, error) {
+	if issue := ExportIssue(n, TargetGenericURI); issue != "" {
+		return "", errors.New(issue)
+	}
+	return buildNodeURI(n)
+}
+
+func buildNodeURI(n xui.ParsedNode) (string, error) {
 	hostPort := formatHostPort(n.Host, n.Port)
 	switch strings.ToLower(n.Protocol) {
 	case "vless":
@@ -93,16 +101,10 @@ func BuildNodeURI(n xui.ParsedNode) (string, error) {
 			url.PathEscape(pw), hostPort, q.Encode(), url.PathEscape(n.Name)), nil
 
 	case "shadowsocks", "ss":
-		method := n.SSMethod
-		if method == "" {
-			method = "aes-256-gcm"
-		}
+		method := canonicalSSMethod(n.SSMethod)
 		pw := n.Password
 		if pw == "" {
 			pw = n.UUID
-		}
-		if strings.HasPrefix(method, "2022-") && n.SSServerPW != "" && pw != "" && !strings.Contains(pw, ":") {
-			pw = n.SSServerPW + ":" + pw
 		}
 		cred := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + pw))
 		return fmt.Sprintf("ss://%s@%s#%s", cred, hostPort, url.PathEscape(n.Name)), nil
@@ -153,10 +155,8 @@ func applySecurityQuery(q url.Values, n xui.ParsedNode) {
 		if len(n.ALPN) > 0 {
 			q.Set("alpn", strings.Join(n.ALPN, ","))
 		}
-		if n.AllowInsecure {
-			q.Set("allowInsecure", "1")
-		}
 	case "reality":
+		q.Set("support-x25519mlkem768", "true")
 		if n.SNI != "" {
 			q.Set("sni", n.SNI)
 		}
@@ -181,11 +181,16 @@ func formatHostPort(host string, port int) string {
 
 // GenerateV2RayBase64 produces standard Base64-encoded V2Ray subscription text.
 func GenerateV2RayBase64(nodes []xui.ParsedNode) (string, error) {
+	body, _, err := RenderSubscription(nodes, FormatV2Ray, TargetGenericURI, ClashOptions{})
+	return body, err
+}
+
+func renderV2RayBase64(nodes []xui.ParsedNode) (string, error) {
 	lines := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		uri, err := BuildNodeURI(n)
+		uri, err := buildNodeURI(n)
 		if err != nil {
-			continue
+			return "", err
 		}
 		lines = append(lines, uri)
 	}
@@ -418,6 +423,11 @@ func ValidClashRuleTargetsFromSettings(settings model.SiteSettings) []ClashRuleT
 
 // GenerateClashYAMLWithOptions builds a valid Clash / Mihomo YAML configuration with full options.
 func GenerateClashYAMLWithOptions(nodes []xui.ParsedNode, opts ClashOptions) (string, error) {
+	body, _, err := RenderSubscription(nodes, FormatClash, TargetMihomo, opts)
+	return body, err
+}
+
+func renderClashYAML(nodes []xui.ParsedNode, opts ClashOptions) (string, error) {
 	opts = normalizeClashOptions(opts)
 
 	proxies := make([]map[string]any, 0, len(nodes))
@@ -556,23 +566,14 @@ func buildClashProxy(name string, n xui.ParsedNode, opts ClashOptions) map[strin
 		if len(alpn) > 0 {
 			p["alpn"] = alpn
 		}
-		if n.AllowInsecure {
-			p["skip-cert-verify"] = true
-		}
 		applyClashTransport(p, n, opts)
 		return p
 
 	case "shadowsocks", "ss":
-		method := n.SSMethod
-		if method == "" {
-			method = "aes-256-gcm"
-		}
+		method := canonicalSSMethod(n.SSMethod)
 		pw := n.Password
 		if pw == "" {
 			pw = n.UUID
-		}
-		if strings.HasPrefix(method, "2022-") && n.SSServerPW != "" && pw != "" && !strings.Contains(pw, ":") {
-			pw = n.SSServerPW + ":" + pw
 		}
 		return map[string]any{
 			"name":     name,
@@ -605,9 +606,6 @@ func applyClashSecurity(p map[string]any, n xui.ParsedNode) {
 		}
 		if len(alpn) > 0 {
 			p["alpn"] = alpn
-		}
-		if n.AllowInsecure {
-			p["skip-cert-verify"] = true
 		}
 	case "reality":
 		p["tls"] = true

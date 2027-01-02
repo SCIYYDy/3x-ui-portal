@@ -2,6 +2,7 @@ package xui
 
 import (
 	"encoding/json"
+	"net"
 	"net/url"
 	"strings"
 
@@ -35,11 +36,11 @@ type ParsedNode struct {
 
 	Security            string // none | tls | reality
 	SNI                 string
+	ExplicitSNI         string // server name declared by this inbound, before binding overrides or defaults
 	CertFile            string
 	KeyFile             string
 	Fingerprint         string
 	ALPN                []string
-	AllowInsecure       bool
 	RealityDest         string
 	RealityServerNames  []string
 	RealityPrivateKey   string
@@ -88,8 +89,7 @@ type rawStreamSettings struct {
 			KeyFile         string `json:"keyFile"`
 		} `json:"certificates"`
 		Settings *struct {
-			Fingerprint   string `json:"fingerprint"`
-			AllowInsecure bool   `json:"allowInsecure"`
+			Fingerprint string `json:"fingerprint"`
 		} `json:"settings"`
 	} `json:"tlsSettings"`
 	RealitySettings *struct {
@@ -175,9 +175,11 @@ func ParseInboundNode(
 	}
 
 	// Find per-client flow/password if already present in inbound settings.
+	memberFound := false
 	inEmail := ClientEmailForInbound(userEmail, in.ID)
 	for _, cl := range rawSet.Clients {
 		if (userEmail != "" && (cl.Email == inEmail || cl.Email == userEmail)) || (userUUID != "" && cl.ID == userUUID) {
+			memberFound = true
 			if cl.Flow != "" {
 				node.Flow = cl.Flow
 			}
@@ -223,8 +225,8 @@ func ParseInboundNode(
 	}
 
 	// Security details
-	if rawStream.TLSSettings != nil {
-		node.SNI = rawStream.TLSSettings.ServerName
+	if security == "tls" && rawStream.TLSSettings != nil {
+		node.SNI = strings.TrimSpace(rawStream.TLSSettings.ServerName)
 		node.ALPN = rawStream.TLSSettings.ALPN
 		if len(rawStream.TLSSettings.Certificates) > 0 {
 			node.CertFile = rawStream.TLSSettings.Certificates[0].CertificateFile
@@ -232,10 +234,9 @@ func ParseInboundNode(
 		}
 		if rawStream.TLSSettings.Settings != nil {
 			node.Fingerprint = rawStream.TLSSettings.Settings.Fingerprint
-			node.AllowInsecure = rawStream.TLSSettings.Settings.AllowInsecure
 		}
 	}
-	if rawStream.RealitySettings != nil {
+	if security == "reality" && rawStream.RealitySettings != nil {
 		node.RealityDest = strings.TrimSpace(rawStream.RealitySettings.Dest)
 		if node.RealityDest == "" {
 			node.RealityDest = strings.TrimSpace(rawStream.RealitySettings.Target)
@@ -263,6 +264,9 @@ func ParseInboundNode(
 		}
 	}
 
+	node.ExplicitSNI = strings.TrimSpace(node.SNI)
+	node.SNI = node.ExplicitSNI
+
 	// Apply plan binding public overrides (CF preferred host / Nginx 443 reverse proxy, etc.)
 	if binding != nil {
 		if strings.TrimSpace(binding.Remark) != "" {
@@ -276,6 +280,9 @@ func ParseInboundNode(
 		}
 		if strings.TrimSpace(binding.SNI) != "" {
 			node.SNI = strings.TrimSpace(binding.SNI)
+			if security == "reality" && node.SNI != node.ExplicitSNI && !matchesRealityServerName(node.SNI, node.RealityServerNames) {
+				node.SubscriptionIssue = "REALITY 覆盖 SNI 必须位于入站 serverNames 允许列表中"
+			}
 		}
 		if strings.TrimSpace(binding.WSHost) != "" {
 			if node.Network == "xhttp" {
@@ -292,7 +299,11 @@ func ParseInboundNode(
 			}
 		}
 		if strings.TrimSpace(binding.Flow) != "" {
-			node.Flow = strings.TrimSpace(binding.Flow)
+			requested := strings.TrimSpace(binding.Flow)
+			if memberFound && node.Flow != requested {
+				node.SubscriptionIssue = "绑定 Flow 与入站成员实际 Flow 不一致"
+			}
+			node.Flow = requested
 		}
 		if strings.TrimSpace(binding.GRPCAuthority) != "" {
 			node.GRPCAuthority = strings.TrimSpace(binding.GRPCAuthority)
@@ -311,14 +322,29 @@ func ParseInboundNode(
 		}
 	}
 
-	// Ensure sensible defaults when TLS is enabled behind reverse proxy without explicit SNI
-	if node.Security == "tls" && node.SNI == "" {
-		if node.WSHost != "" {
-			node.SNI = node.WSHost
-		} else if node.XHTTPHost != "" {
-			node.SNI = node.XHTTPHost
-		} else {
-			node.SNI = node.Host
+	if security == "reality" && node.Security != security {
+		node.SubscriptionIssue = "REALITY 入站不能覆盖为另一种传输安全类型"
+	}
+	if node.Flow != "" && security == "none" {
+		node.SubscriptionIssue = "Vision 需要源站 RAW + TLS/REALITY"
+	}
+
+	// A listener or panel address is a dialing fallback, never an inferred certificate name.
+	if node.Security == "tls" && node.SNI == "" && (binding != nil || defaultPublicHost != "") {
+		switch node.Network {
+		case "ws":
+			node.SNI = TLSNameFromHost(node.WSHost)
+		case "xhttp":
+			node.SNI = TLSNameFromHost(node.XHTTPHost)
+		case "grpc":
+			node.SNI = TLSNameFromHost(node.GRPCAuthority)
+		}
+		if node.SNI == "" {
+			host := defaultPublicHost
+			if binding != nil && strings.TrimSpace(binding.PublicHost) != "" {
+				host = binding.PublicHost
+			}
+			node.SNI = TLSNameFromHost(host)
 		}
 	}
 	if node.Network == "ws" && node.WSPath == "" {
@@ -329,6 +355,19 @@ func ParseInboundNode(
 	}
 
 	return node
+}
+
+// TLSNameFromHost extracts the DNS name from a public host or transport authority.
+// An IP endpoint without an explicit server name uses ordinary IP SAN verification.
+func TLSNameFromHost(host string) string {
+	host = strings.TrimSpace(host)
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	if net.ParseIP(strings.Trim(host, "[]")) != nil || strings.ContainsAny(host, "*/:") {
+		return ""
+	}
+	return host
 }
 
 func normalizeNetwork(net string) string {
@@ -361,4 +400,21 @@ func resolveBaseHost(listen, defaultPublicHost, panelBaseURL string) string {
 		return l
 	}
 	return "127.0.0.1"
+}
+
+func matchesRealityServerName(sni string, allowed []string) bool {
+	target := strings.ToLower(strings.TrimSpace(sni))
+	for _, cand := range allowed {
+		c := strings.ToLower(strings.TrimSpace(cand))
+		if c == "" {
+			continue
+		}
+		if c == target {
+			return true
+		}
+		if strings.HasPrefix(c, "*.") && strings.HasSuffix(target, c[1:]) && len(target) > len(c)-1 {
+			return true
+		}
+	}
+	return false
 }

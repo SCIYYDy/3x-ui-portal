@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +15,9 @@ import (
 
 // NodeView matches the GET /api/admin/node-catalog nodes[] contract (plus non-breaking metadata).
 type NodeView struct {
+	Origin             *Endpoint                   `json:"origin,omitempty"`
+	Routes             []Route                     `json:"routes"`
+	ClientSupport      ClientSupport               `json:"client_support"`
 	InheritCFDomain    bool                        `json:"inherit_cf_domain"`
 	EffectiveCFDomain  string                      `json:"effective_cf_domain"`
 	Distribution       string                      `json:"distribution"`
@@ -194,7 +196,7 @@ func validateOverrideText(val, label string) (string, error) {
 // ValidateAndNormalizeEntry validates a NodeCatalogEntry against the backing 3x-ui inbound's
 // real capabilities (protocol, network, security, port, path, SNI, Host, gRPC, XHTTP, REALITY, Flow).
 func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (model.NodeCatalogEntry, error) {
-	parsed := xui.ParseInboundNode(in, nil, "", "", "", "")
+	parsed := ParseOrigin(in)
 
 	mode := strings.ToLower(strings.TrimSpace(entry.Mode))
 	switch mode {
@@ -300,19 +302,6 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 	if parsed.Protocol == "trojan" && effectiveTLS != "tls" {
 		return model.NodeCatalogEntry{}, errors.New("Trojan 的 Clash 订阅需要对外 TLS")
 	}
-	if parsed.Network == "grpc" {
-		authority := parsed.GRPCAuthority
-		effectiveSNI := firstNonEmpty(ov.SNI, parsed.SNI, cleanHost)
-		if mode != model.NodeModeDirect {
-			effectiveSNI = firstNonEmpty(ov.SNI, cleanHost)
-			if entry.InheritCFDomain != nil {
-				authority = cleanHost
-			}
-		}
-		if authority != "" && !strings.EqualFold(authority, effectiveSNI) {
-			return model.NodeCatalogEntry{}, errors.New("Clash gRPC 无法导出独立于端点 SNI 的 authority")
-		}
-	}
 	// Validate SNI override if explicitly specified.
 	if ov.SNI != "" {
 		cleanSNI, sniErr := ValidateDomainHost(ov.SNI, "SNI")
@@ -399,13 +388,10 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 			ov.GRPCServiceName != "" || ov.GRPCUserAgent != "" {
 			return model.NodeCatalogEntry{}, errors.New("TCP 入站不支持 WS/XHTTP/gRPC 传输覆盖参数")
 		}
-		if ov.Flow != "" {
-			if parsed.Protocol != "vless" {
-				return model.NodeCatalogEntry{}, errors.New("仅 VLESS TCP 入站支持 Flow 参数")
-			}
-			if hasControlOrWhitespace(ov.Flow) {
-				return model.NodeCatalogEntry{}, errors.New("Flow 参数格式无效")
-			}
+		public := parsed
+		public.Flow, public.Security = ov.Flow, effectiveTLS
+		if reason := flowIssue(parsed, public); reason != "" {
+			return model.NodeCatalogEntry{}, errors.New(reason)
 		}
 	default:
 		if ov.Flow != "" {
@@ -422,27 +408,7 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 		if effectiveSNI == "" {
 			return model.NodeCatalogEntry{}, errors.New("REALITY 入站缺少 serverNames/SNI")
 		}
-		if ov.SNI != "" && len(parsed.RealityServerNames) > 0 && !matchesRealityServerName(ov.SNI, parsed.RealityServerNames) {
-			return model.NodeCatalogEntry{}, errors.New("REALITY 覆盖 SNI 必须位于入站 serverNames 允许列表中")
-		}
-	}
 
-	// Validate effective TLS SNI on direct TLS override against a bare IP without SNI.
-	if mode == model.NodeModeDirect && ov.TLSOverride == "tls" {
-		effectiveSNI := ov.SNI
-		if effectiveSNI == "" {
-			effectiveSNI = strings.TrimSpace(parsed.SNI)
-		}
-		if effectiveSNI == "" {
-			if parsed.Network == "ws" {
-				effectiveSNI = firstNonEmpty(ov.WSHost, parsed.WSHost)
-			} else if parsed.Network == "xhttp" {
-				effectiveSNI = firstNonEmpty(ov.WSHost, parsed.XHTTPHost)
-			}
-		}
-		if effectiveSNI == "" && net.ParseIP(cleanHost) != nil {
-			return model.NodeCatalogEntry{}, errors.New("直连模式使用裸 IP 并强制开启 TLS 时必须填写 SNI 域名")
-		}
 	}
 
 	out := model.NodeCatalogEntry{
@@ -456,6 +422,11 @@ func ValidateAndNormalizeEntry(in xui.Inbound, entry model.NodeCatalogEntry) (mo
 		AddressRemarks:  copyStringMap(entry.AddressRemarks),
 		UpdatedAt:       entry.UpdatedAt,
 	}
+	binding := entryBinding(parsed, out)
+	public := xui.ParseInboundNode(in, &binding, "", "", "", "")
+	if reason := effectiveIssue(parsed, public); reason != "" {
+		return model.NodeCatalogEntry{}, errors.New(reason)
+	}
 	return out, nil
 }
 
@@ -466,23 +437,6 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func matchesRealityServerName(sni string, allowed []string) bool {
-	target := strings.ToLower(strings.TrimSpace(sni))
-	for _, cand := range allowed {
-		c := strings.ToLower(strings.TrimSpace(cand))
-		if c == "" {
-			continue
-		}
-		if c == target {
-			return true
-		}
-		if strings.HasPrefix(c, "*.") && strings.HasSuffix(target, c[1:]) && len(target) > len(c)-1 {
-			return true
-		}
-	}
-	return false
 }
 
 func copyStringMap(src map[string]string) map[string]string {
@@ -496,9 +450,8 @@ func copyStringMap(src map[string]string) map[string]string {
 	return dst
 }
 
-// buildBindingsForValidatedEntry expands a validated entry into authoritative PlanInboundBinding rows.
-func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry, pool model.CFPool) ([]model.PlanInboundBinding, string) {
-	parsed := xui.ParseInboundNode(in, nil, "", "", "", "")
+// entryBinding is the effective route before substituting individual pool dial addresses.
+func entryBinding(parsed xui.ParsedNode, entry model.NodeCatalogEntry) model.PlanInboundBinding {
 	ov := entry.Overrides
 
 	// Effective transport fields inherited from inbound + overrides.
@@ -534,141 +487,83 @@ func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry
 		}
 	}
 
-	switch entry.Mode {
-	case model.NodeModeDirect:
-		tlsOverride := ov.TLSOverride
-		if parsed.Security == "reality" {
-			tlsOverride = "" // Strictly never apply CF/TLS override onto REALITY
-		}
-		effectiveSecurity := parsed.Security
-		if tlsOverride == "tls" {
-			effectiveSecurity = "tls"
-		} else if tlsOverride == "none" {
-			effectiveSecurity = "none"
-		}
-		sni := strings.TrimSpace(ov.SNI)
-		if sni == "" {
-			sni = strings.TrimSpace(parsed.SNI)
-		}
-		if sni == "" && effectiveSecurity == "tls" {
-			if wsHost != "" {
-				sni = wsHost
-			} else if net.ParseIP(entry.Host) == nil {
-				sni = entry.Host
-			}
-		}
-		b := model.PlanInboundBinding{
-			InboundID:       in.ID,
-			Remark:          entry.Name,
-			PublicHost:      entry.Host,
-			PublicPort:      entry.Port,
-			SNI:             sni,
-			WSHost:          wsHost,
-			WSPath:          wsPath,
-			Flow:            flow,
-			TLSOverride:     tlsOverride,
-			GRPCUserAgent:   grpcUserAgent,
-			GRPCServiceName: grpcServiceName,
-			GRPCAuthority:   grpcAuthority,
-		}
-		return []model.PlanInboundBinding{b}, ""
-
-	case model.NodeModeCFDomain:
-		tlsOverride := ov.TLSOverride
-		if tlsOverride == "" {
-			tlsOverride = "tls"
-		}
-		sni := ""
-		if tlsOverride == "tls" {
-			sni = firstNonEmpty(ov.SNI, entry.Host)
-		}
-		b := model.PlanInboundBinding{
-			InboundID:       in.ID,
-			Remark:          entry.Name,
-			PublicHost:      entry.Host,
-			PublicPort:      entry.Port,
-			SNI:             sni,
-			WSHost:          wsHost,
-			WSPath:          wsPath,
-			TLSOverride:     tlsOverride,
-			GRPCUserAgent:   grpcUserAgent,
-			GRPCServiceName: grpcServiceName,
-			GRPCAuthority:   grpcAuthority,
-		}
-		return []model.PlanInboundBinding{b}, ""
-
-	case model.NodeModeCFPool:
-		addrs := pool.EffectiveAddresses()
-		if len(addrs) == 0 {
-			return []model.PlanInboundBinding{}, "CF 地址池为空，请先添加优选地址"
-		}
-		tlsOverride := ov.TLSOverride
-		if tlsOverride == "" {
-			tlsOverride = "tls"
-		}
-		sni := ""
-		if tlsOverride == "tls" {
-			// Always handshake with business domain (or explicit SNI override), never bare pool IP.
-			sni = firstNonEmpty(ov.SNI, entry.Host)
-		}
-		bindings := make([]model.PlanInboundBinding, 0, len(addrs))
-		usedRemarks := make(map[string]struct{}, len(addrs))
-
-		lookupRemark := func(addr string, idx int) string {
-			if len(entry.AddressRemarks) > 0 {
-				if custom := strings.TrimSpace(entry.AddressRemarks[addr]); custom != "" {
-					if _, dup := usedRemarks[custom]; !dup {
-						usedRemarks[custom] = struct{}{}
-						return custom
-					}
-				}
-				if custom := strings.TrimSpace(entry.AddressRemarks[strings.ToLower(addr)]); custom != "" {
-					if _, dup := usedRemarks[custom]; !dup {
-						usedRemarks[custom] = struct{}{}
-						return custom
-					}
-				}
-			}
-			base := entry.Name
-			if len(addrs) == 1 {
-				if _, dup := usedRemarks[base]; !dup {
-					usedRemarks[base] = struct{}{}
-					return base
-				}
-			}
-			for n := idx + 1; ; n++ {
-				cand := fmt.Sprintf("%s-%02d", base, n)
-				if _, dup := usedRemarks[cand]; !dup {
-					usedRemarks[cand] = struct{}{}
-					return cand
-				}
-			}
-		}
-
-		for i, addr := range addrs {
-			bindings = append(bindings, model.PlanInboundBinding{
-				InboundID:       in.ID,
-				Remark:          lookupRemark(addr, i),
-				PublicHost:      addr,
-				PublicPort:      entry.Port,
-				SNI:             sni,
-				WSHost:          wsHost,
-				WSPath:          wsPath,
-				TLSOverride:     tlsOverride,
-				GRPCUserAgent:   grpcUserAgent,
-				GRPCServiceName: grpcServiceName,
-				GRPCAuthority:   grpcAuthority,
-			})
-		}
-		return bindings, ""
-
-	default:
-		return []model.PlanInboundBinding{}, "尚未配置对外访问方式"
+	b := model.PlanInboundBinding{
+		InboundID: parsed.InboundID, Remark: entry.Name, PublicHost: entry.Host, PublicPort: entry.Port,
+		TLSOverride: ov.TLSOverride, Flow: flow, WSHost: wsHost, WSPath: wsPath,
+		GRPCServiceName: grpcServiceName, GRPCUserAgent: grpcUserAgent, GRPCAuthority: grpcAuthority,
 	}
+	if cf {
+		b.TLSOverride = firstNonEmpty(ov.TLSOverride, "tls")
+		if b.TLSOverride == "tls" {
+			b.SNI = firstNonEmpty(ov.SNI, entry.Host)
+		}
+	} else {
+		host := wsHost
+		if parsed.Network == "grpc" {
+			host = parsed.GRPCAuthority
+		}
+		b.SNI = directSNI(parsed, ov.SNI, host, entry.Host, firstNonEmpty(b.TLSOverride, parsed.Security))
+	}
+	return b
+}
+
+func buildBindingsForValidatedEntry(in xui.Inbound, entry model.NodeCatalogEntry, pool model.CFPool) ([]model.PlanInboundBinding, string) {
+	base := entryBinding(ParseOrigin(in), entry)
+	if entry.Mode != model.NodeModeCFPool {
+		return []model.PlanInboundBinding{base}, ""
+	}
+	addrs := pool.EffectiveAddresses()
+	if len(addrs) == 0 {
+		return []model.PlanInboundBinding{}, "CF 地址池为空，请先添加优选地址"
+	}
+	bindings := make([]model.PlanInboundBinding, 0, len(addrs))
+	usedRemarks := make(map[string]struct{}, len(addrs))
+
+	lookupRemark := func(addr string, idx int) string {
+		if len(entry.AddressRemarks) > 0 {
+			if custom := strings.TrimSpace(entry.AddressRemarks[addr]); custom != "" {
+				if _, dup := usedRemarks[custom]; !dup {
+					usedRemarks[custom] = struct{}{}
+					return custom
+				}
+			}
+			if custom := strings.TrimSpace(entry.AddressRemarks[strings.ToLower(addr)]); custom != "" {
+				if _, dup := usedRemarks[custom]; !dup {
+					usedRemarks[custom] = struct{}{}
+					return custom
+				}
+			}
+		}
+		base := entry.Name
+		if len(addrs) == 1 {
+			if _, dup := usedRemarks[base]; !dup {
+				usedRemarks[base] = struct{}{}
+				return base
+			}
+		}
+		for n := idx + 1; ; n++ {
+			cand := fmt.Sprintf("%s-%02d", base, n)
+			if _, dup := usedRemarks[cand]; !dup {
+				usedRemarks[cand] = struct{}{}
+				return cand
+			}
+		}
+	}
+
+	for i, addr := range addrs {
+		b := base
+		b.PublicHost, b.Remark = addr, lookupRemark(addr, i)
+		bindings = append(bindings, b)
+	}
+	return bindings, ""
 }
 
 // EvaluateNode computes the complete admin status and expanded bindings for a single inbound.
 func EvaluateNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFPool, refCount int) NodeView {
+	return evaluateNode(in, entry, pool, refCount, true)
+}
+
+func evaluateNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFPool, refCount int, describe bool) NodeView {
 	var resolved *model.NodeCatalogEntry
 	var inherited bool
 	var domain string
@@ -689,10 +584,46 @@ func EvaluateNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFP
 	if inherited {
 		view.Host = ""
 	}
+	view.Routes = []Route{}
+	view.ClientSupport = clientSupport(xui.ParsedNode{}, view.Reason)
 	view.Distribution = "unsupported"
 	view.DistributionReason = "3x-ui 入站不存在"
 	if in != nil {
-		view.Distribution, view.DistributionReason = distribution(xui.ParseInboundNode(*in, nil, "", "", "", ""))
+		origin := ParseOrigin(*in)
+		view.Distribution, view.DistributionReason = distribution(origin)
+		if describe {
+			endpoint := originEndpoint(*in, origin)
+			view.Origin = &endpoint
+			view.Routes = make([]Route, 0, len(view.Bindings))
+			issue := view.Reason
+			if view.Mode == model.NodeModeUnconfigured {
+				issue = effectiveIssue(origin, origin)
+			}
+			if view.Distribution == "unsupported" {
+				issue = view.DistributionReason
+			}
+			view.ClientSupport = clientSupport(origin, issue)
+			if view.Mode == model.NodeModeUnconfigured && issue == "" && origin.Protocol == "vless" && origin.Security == "none" {
+				view.ClientSupport.XrayURI = ClientCapability{Reason: "需先确定最终安全模式与地址；Xray 拒绝公开地址上的明文 VLESS"}
+			}
+			var public xui.ParsedNode
+			for i, binding := range view.Bindings {
+				if i == 0 {
+					public = xui.ParseInboundNode(*in, &binding, "", "", "", "")
+				} else {
+					// A pool varies only the dial address and display name. Avoid
+					// re-decoding all panel members for every IP in a large pool.
+					public.Host, public.Name = binding.PublicHost, binding.Remark
+				}
+				route := describeEffectiveRoute(*in, origin, public)
+				view.Routes = append(view.Routes, route)
+				if i == 0 {
+					view.ClientSupport = route.ClientSupport
+				} else {
+					view.ClientSupport = view.ClientSupport.mergeRoutes(route.ClientSupport)
+				}
+			}
+		}
 		if view.Distribution == "unsupported" {
 			view.Reason = view.DistributionReason
 		}
@@ -1051,7 +982,7 @@ func ExpandPlanNodes(nodeIDs []int, catalog model.NodeCatalog, pool model.CFPool
 			cp := entry
 			entryPtr = &cp
 		}
-		view := EvaluateNode(inPtr, entryPtr, pool, 0)
+		view := evaluateNode(inPtr, entryPtr, pool, 0, false)
 		if !view.Ready {
 			if requireAllReady {
 				return nil, fmt.Errorf("入站 #%d（%s）不可用：%s", id, view.Name, view.Reason)
@@ -1110,7 +1041,7 @@ func legacyBindingsForInbounds(bindings []model.PlanInboundBinding, inbounds []x
 	out := make([]model.PlanInboundBinding, 0, len(bindings))
 	for _, b := range bindings {
 		in, ok := inMap[b.InboundID]
-		if !ok || !in.Enable || !hasSubscriptionFormat(in.Protocol) {
+		if !ok || !in.Enable || BindingIssue(in, b, model.SiteSettings{}) != "" {
 			continue
 		}
 		out = append(out, b)

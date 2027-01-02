@@ -5,9 +5,11 @@ import type {
   Plan,
   PlanInboundBinding,
   PlanPreviewResponse,
+  PublishRoute,
   PlanSyncSummary,
   PlanSyncUserFailure,
 } from '../types'
+import { legacyRoute, noCompatibleTarget } from './publishRoute.ts'
 import { serializeBaseline } from './panelCloseGuard.ts'
 
 export type PlanBindingMode = 'nodes' | 'legacy'
@@ -28,7 +30,7 @@ export function isPlanLegacyUnmigrated(plan: Plan): boolean {
 }
 
 export function isNodeSelectable(node: NodeCatalogItem): boolean {
-  return Boolean(node.ready && node.enabled && node.distribution !== 'unsupported' && node.mode !== 'unconfigured')
+  return Boolean(!noCompatibleTarget(node.client_support) && node.ready && node.enabled && node.distribution !== 'unsupported' && node.mode !== 'unconfigured')
 }
 
 export function getNodeUnavailableReason(node: NodeCatalogItem): string {
@@ -37,6 +39,7 @@ export function getNodeUnavailableReason(node: NodeCatalogItem): string {
   if (!node.enabled) return '入站已停用'
   if (node.mode === 'unconfigured') return '尚未在入站管理中配置对外接入'
   if (node.mode === 'cf_pool' && node.node_count === 0) return '引用的 CF 地址池为空'
+  if (noCompatibleTarget(node.client_support)) return '此映射在已支持的目标客户端中无兼容格式'
   if (!node.ready) return '节点配置尚未就绪'
   return ''
 }
@@ -100,6 +103,7 @@ export function matchesPresetSelection(
 }
 
 export interface SubscriptionPreviewEntry {
+  route?: PublishRoute
   inbound_id: number
   label: string
   endpoint: string
@@ -151,15 +155,17 @@ export function computePlanNodePreview(
         name: node.name || `入站 #${node.inbound_id}`,
         reason: getNodeUnavailableReason(node),
       })
+      continue
     }
 
     const derivedEntries: SubscriptionPreviewEntry[] = []
     if (Array.isArray(node.bindings) && node.bindings.length > 0) {
-      for (const b of node.bindings) {
+      for (const [index, b] of node.bindings.entries()) {
         const host = (b.public_host || node.effective_cf_domain || node.host || '').trim() || '未配置主机'
         const port = b.public_port > 0 ? b.public_port : node.port
         derivedEntries.push({
           inbound_id: node.inbound_id,
+          route: node.routes?.[index] || legacyRoute(node, b),
           label: (b.remark || node.name || `入站 #${node.inbound_id}`).trim(),
           endpoint: port > 0 ? `${host}:${port}` : host,
           mode: node.mode,
@@ -171,6 +177,7 @@ export function computePlanNodePreview(
         const port = node.port || 443
         derivedEntries.push({
           inbound_id: node.inbound_id,
+          route: node.routes?.[idx],
           label: `${node.name || `入站 #${node.inbound_id}`} ${seq}`,
           endpoint: `${addr}:${port}`,
           mode: node.mode,
@@ -183,6 +190,7 @@ export function computePlanNodePreview(
         inbound_id: node.inbound_id,
         label: node.name || `入站 #${node.inbound_id}`,
         endpoint: port > 0 ? `${host}:${port}` : host,
+        route: node.routes?.[0],
         mode: node.mode,
       })
     }
@@ -409,6 +417,12 @@ export function buildPlanPreviewSignature(
   })
 }
 
+function isPublishRoute(item: unknown): item is PublishRoute {
+  if (!item || typeof item !== 'object') return false
+  const route = item as Partial<PublishRoute>
+  return Number.isSafeInteger(route.inbound_id) && typeof route.network === 'string' && !!route.public
+}
+
 export function validatePlanPreviewResponse(
   raw: unknown,
   requireComparison = false,
@@ -492,6 +506,8 @@ export function validatePlanPreviewResponse(
     valid: true,
     data: {
       ...comparison,
+      ...(Array.isArray(obj.before_routes) ? { before_routes: obj.before_routes.filter(isPublishRoute) } : {}),
+      ...(Array.isArray(obj.after_routes) ? { after_routes: obj.after_routes.filter(isPublishRoute) } : {}),
       ...(requireComparison && typeof conversionId === 'string' ? { conversion_preview_id: conversionId } : {}),
       affected_users: affected,
       over_quota_users: overQuota,

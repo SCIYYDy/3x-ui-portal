@@ -15,6 +15,11 @@
       正在加载个人看板...
     </div>
 
+    <div v-else-if="dashboardError" class="banner banner-danger" role="alert" data-testid="member-dashboard-error">
+      {{ dashboardError }}
+      <button class="btn btn-sm" type="button" @click="fetchDashboard(true)">重新加载</button>
+    </div>
+
     <template v-else-if="data">
       <div v-if="data.user.status !== 'active'" class="banner banner-danger">
         当前账号状态为 <strong>{{ statusLabel(data.user.status) }}</strong>，订阅链接已暂停服务。如有疑问请联系管理员。
@@ -69,7 +74,7 @@
               / {{ data.user.device_limit > 0 ? `${data.user.device_limit} 台` : '不限' }}
             </span>
           </div>
-          <div class="summary-sub">可用入站节点：{{ data.node_count }} 个</div>
+          <div class="summary-sub">套餐入口：{{ data.node_count }} 个</div>
         </div>
       </div>
 
@@ -79,8 +84,7 @@
           <div>
             <h2 class="card-title">通用订阅地址</h2>
             <div class="form-hint">
-              一条链接自动适配
-              <a href="https://github.com/KaringX/clashmi" target="_blank" rel="noopener noreferrer" class="inline-link">Clash Mi</a>、Clash Verge Rev、Mihomo、v2rayN、Shadowrocket、Hiddify 等主流客户端，直接复制或扫码导入即可
+              客户端通过此链接获取配置。实际下发条目取决于订阅格式和客户端内核。遇到“无兼容节点”时，请联系管理员核对套餐的分发范围。
             </div>
           </div>
         </div>
@@ -94,20 +98,23 @@
             </svg>
           </span>
           <div class="sub-no-plan-body">
-            <div class="sub-no-plan-title">当前账号暂未分配套餐，暂无可用节点</div>
+            <div class="sub-no-plan-title">当前账号暂未分配套餐，暂无订阅入口</div>
             <div class="sub-no-plan-desc">
               <template v-if="data.user.role === 'admin'">
-                直接导入客户端将拉取空节点列表。如需调试或使用节点，请前往
+                请前往
                 <router-link to="/admin/users" class="inline-link">成员管理</router-link>
                 为当前账号分配套餐，或使用已绑定套餐的成员账号订阅链接。
               </template>
               <template v-else>
-                直接导入客户端将拉取空节点列表，请联系管理员为您分配套餐后再复制订阅。
+                请联系管理员为您分配套餐后再复制订阅。
               </template>
             </div>
           </div>
         </div>
 
+        <div v-if="hasPlan && data.node_count === 0 && subscriptionTargets.every(({ target }) => data?.target_counts?.[target] === 0)" class="banner banner-warning" role="status">套餐中暂无可下发入口，请联系管理员检查节点映射。</div>
+
+        <div v-if="hasPlan" class="form-hint" data-testid="member-target-counts">{{ targetSummary }}</div>
         <div class="sub-url-box" :class="{ 'is-disabled': !hasPlan }" :aria-disabled="!hasPlan ? 'true' : undefined">
           <span class="mono sub-url-text">{{ data.sub_url }}</span>
         </div>
@@ -118,7 +125,7 @@
               type="button"
               class="btn btn-primary"
               :disabled="!hasPlan"
-              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : '复制通用订阅链接'"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无订阅入口' : '复制通用订阅链接'"
               @click="copySub(data.sub_url, '订阅链接')"
             >
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -131,7 +138,7 @@
               type="button"
               class="btn"
               :disabled="!hasPlan"
-              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : '显示通用订阅二维码'"
+              :title="!hasPlan ? '当前账号暂未分配套餐，暂无订阅入口' : '显示通用订阅二维码'"
               @click="openQr('通用订阅二维码', data.sub_url)"
             >
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -156,35 +163,25 @@
           <summary>客户端无法自动识别格式？展开手动复制</summary>
           <div class="sub-fallback-actions">
             <button
+              v-for="link in manualSubscriptions"
+              :key="link.target"
               type="button"
               class="text-action-btn"
-              :disabled="!hasPlan"
-              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : undefined"
-              @click="copySub(data.clash_sub_url, 'Clash 格式订阅链接')"
-            >
-              复制 Clash 格式
-            </button>
-            <span class="sub-fallback-sep">·</span>
-            <button
-              type="button"
-              class="text-action-btn"
-              :disabled="!hasPlan"
-              :title="!hasPlan ? '当前账号暂未分配套餐，暂无可用节点' : undefined"
-              @click="copySub(data.v2ray_sub_url, 'V2Ray 格式订阅链接')"
-            >
-              复制 V2Ray 格式
-            </button>
+              :data-target="link.target"
+              :disabled="!hasPlan || data.target_counts?.[link.target] === 0"
+              @click="copySub(link.url, link.name + '订阅链接')"
+            >{{ data.target_counts?.[link.target] === 0 ? link.name + ' 无兼容节点' : '复制 ' + link.name }}</button>
           </div>
         </details>
       </div>
 
-      <!-- 第三行：节点在线状态与我的设备（HWID） -->
+      <!-- 第三行：节点入口探测与我的设备（HWID） -->
       <div class="card">
         <div class="card-header">
           <div>
-            <h3 class="card-title">节点在线状态</h3>
+            <h3 class="card-title">节点入口探测</h3>
             <div class="form-hint">
-              实时监测当前套餐下各节点入口连通性与近 10 次可用率
+              入口仅检测 TCP 连接或 TLS 握手。业务请求的验证结果单独列出。
               <span v-if="nodesLastProbedAt"> · 最近检测：{{ formatTimeShort(nodesLastProbedAt) }}</span>
             </div>
           </div>
@@ -193,10 +190,12 @@
           </button>
         </div>
 
-        <div v-if="nodeStatuses.length === 0" style="color: var(--text-muted); font-size: 13px;">
+        <div v-if="nodesError" class="banner banner-warning" role="alert">{{ nodesError }}</div>
+        <div v-if="nodesLoading && !nodeStatuses.length" class="form-hint">正在读取入口探测结果…</div>
+        <div v-else-if="!nodesError && nodeStatuses.length === 0" style="color: var(--text-muted); font-size: 13px;">
           当前套餐暂未分配可探测节点。
         </div>
-        <div v-else class="node-status-grid">
+        <div v-if="nodeStatuses.length" class="node-status-grid">
           <div v-for="node in nodeStatuses" :key="`${node.inbound_id}-${node.name}`" class="node-status-item">
             <div class="node-status-top">
               <div class="node-status-name">
@@ -221,8 +220,10 @@
                 <template v-else>待测</template>
               </span>
             </div>
+            <div class="node-status-meta"><span>{{ node.probe_mode?.toUpperCase() || 'TCP/TLS' }} 入口探测</span></div>
+            <div class="node-status-meta"><strong>业务请求：{{ businessLabel(node.protocol_status, node.protocol_evidence) }}</strong></div>
             <div class="node-status-meta">
-              <span>近 10 次可用率：<strong>{{ node.checked_at ? `${node.uptime_pct}%` : '-' }}</strong></span>
+              <span>近 10 次入口可达率：<strong>{{ node.checked_at ? `${node.uptime_pct}%` : '-' }}</strong></span>
               <span>{{ formatTimeShort(node.checked_at) }}</span>
             </div>
           </div>
@@ -387,6 +388,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { businessLabel } from '../utils/publishRoute'
 import AppShell from '../components/AppShell.vue'
 import PanelModal from '../components/PanelModal.vue'
 import QrModal from '../components/QrModal.vue'
@@ -414,6 +416,7 @@ const cachedDashboard = peekApiCache<DashboardData>('/api/member/dashboard')
 const cachedDevices = peekApiCache<MemberDevicesResponse>('/api/member/devices')
 const cachedNodes = peekApiCache<MemberNodesStatusResponse>('/api/member/nodes/status')
 
+const dashboardError = ref('')
 const loading = ref(!cachedDashboard)
 const data = ref<DashboardData | null>(cachedDashboard || null)
 const showResetModal = ref(false)
@@ -424,6 +427,7 @@ const devicesData = ref<MemberDevicesResponse | null>(cachedDevices || null)
 const unbindTarget = ref<UserDevice | null>(null)
 const unbinding = ref(false)
 
+const nodesError = ref('')
 const nodesLoading = ref(false)
 const nodeStatuses = ref<MemberNodeStatus[]>(cachedNodes?.nodes || [])
 const nodesLastProbedAt = ref<string | null>(cachedNodes?.last_probed_at || null)
@@ -444,6 +448,28 @@ const pwLoading = ref(false)
 const hasPlan = computed(() => {
   if (!data.value) return false
   return data.value.user.plan_id != null && data.value.plan !== null
+})
+
+const subscriptionTargets = [
+  { target: 'generic_uri', name: '通用 URI（V2Ray 格式）', url: 'v2ray_sub_url' },
+  { target: 'xray_uri', name: 'Xray URI', url: 'xray_sub_url' },
+  { target: 'mihomo_yaml', name: 'Mihomo YAML（Clash 格式）', url: 'clash_sub_url' },
+  { target: 'mihomo_uri', name: 'Mihomo URI', url: 'mihomo_uri_sub_url' },
+] as const
+
+const manualSubscriptions = computed(() => subscriptionTargets.flatMap(({ target, name, url }) => {
+  const href = data.value?.[url]
+  return href ? [{ target, name, url: href }] : []
+}))
+
+const targetSummary = computed(() => {
+  const counts = data.value?.target_counts
+  if (!counts) return '各目标的兼容节点数待确认。'
+  return subscriptionTargets.map(({ target, name }) => {
+    const n = counts[target]
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return name + ' 待确认'
+    return name + (n === 0 ? ' 无兼容节点' : ' 可导出 ' + n + ' 个')
+  }).join(' · ')
 })
 
 const trafficPercent = computed(() => {
@@ -468,22 +494,30 @@ async function fetchDashboard(force = false) {
   if (!data.value) {
     loading.value = true
   }
+  const onError = (err: unknown) => {
+    if (unmounted) return
+    data.value = null
+    dashboardError.value = err instanceof Error ? err.message : '读取成员看板失败，请重新加载。'
+  }
   try {
     const res = await apiGetCached<DashboardData>('/api/member/dashboard', {
       force,
+      onRevalidateError: onError,
       onRevalidate: (fresh) => {
         if (!unmounted) {
+          dashboardError.value = ''
           data.value = fresh
           authState.user = fresh.user
         }
       },
     })
     if (!unmounted) {
+      dashboardError.value = ''
       data.value = res
       authState.user = res.user
     }
-  } catch (err: any) {
-    showToast(err?.message || '加载失败', 'error')
+  } catch (err) {
+    onError(err)
   } finally {
     loading.value = false
   }
@@ -509,6 +543,7 @@ async function fetchDevices(force = false) {
 }
 
 async function fetchNodesStatus(force = false) {
+  nodesError.value = ''
   if (force || nodeStatuses.value.length === 0) {
     nodesLoading.value = true
   }
@@ -525,7 +560,7 @@ async function fetchNodesStatus(force = false) {
     nodeStatuses.value = res.nodes || []
     nodesLastProbedAt.value = res.last_probed_at || null
   } catch (err: any) {
-    showToast(err?.message || '读取节点状态失败', 'error')
+    nodesError.value = '入口探测读取失败：' + (err?.message || '请重试') + (nodeStatuses.value.length ? '（保留上次结果）' : '')
   } finally {
     nodesLoading.value = false
   }

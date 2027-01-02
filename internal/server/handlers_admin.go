@@ -21,6 +21,7 @@ import (
 
 	"github.com/SCIYYDy/3x-ui-portal/internal/auth"
 	"github.com/SCIYYDy/3x-ui-portal/internal/model"
+	"github.com/SCIYYDy/3x-ui-portal/internal/nodecatalog"
 	"github.com/SCIYYDy/3x-ui-portal/internal/rulesets"
 	"github.com/SCIYYDy/3x-ui-portal/internal/store"
 	"github.com/SCIYYDy/3x-ui-portal/internal/sub"
@@ -309,7 +310,7 @@ func summarizeInbound(in xui.Inbound, defaultHost, panelURL string) map[string]a
 		"tag":                    in.Tag,
 		"network":                parsed.Network,
 		"security":               parsed.Security,
-		"sni":                    parsed.SNI,
+		"sni":                    nodecatalog.ParseOrigin(in).SNI,
 		"cert_file":              parsed.CertFile,
 		"key_file":               parsed.KeyFile,
 		"ws_path":                parsed.WSPath,
@@ -620,7 +621,6 @@ func (s *Server) handleAdminCreateXUIInbound(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadGateway, "创建 3x-ui 入站失败: "+err.Error())
 		return
 	}
-	s.triggerProbeAsync()
 
 	resp := map[string]any{"status": "ok"}
 	if created != nil {
@@ -659,6 +659,10 @@ func (s *Server) handleAdminUpdateXUIInbound(w http.ResponseWriter, r *http.Requ
 	}
 	mut, err := prepareInbound(req, existing)
 	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.checkInboundFlowChange(r.Context(), *existing, mut); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -860,31 +864,17 @@ func (s *Server) handleAdminTriggerProbe(w http.ResponseWriter, r *http.Request)
 // --- Plans ---
 
 func (s *Server) handleAdminListPlans(w http.ResponseWriter, r *http.Request) {
-	var cachedInbounds []xui.Inbound
-	var hasCachedInbounds bool
-	if s.nodeCatalog != nil {
-		loaded, inbs, known, _, _, bootErr := s.nodeCatalog.EnsureBootstrappedWithLoader(r.Context(), s.fetchXUIInboundsForCatalog)
-		if bootErr != nil {
-			s.logger.Warn("legacy node catalog bootstrap during list plans failed", "error", bootErr)
-		} else if loaded && known {
-			cachedInbounds = inbs
-			hasCachedInbounds = true
-		}
-	}
 	list, err := s.store.ListPlans(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取套餐失败")
 		return
 	}
-	if hasCachedInbounds {
-		list = s.resolvePlansForAdminListWithInbounds(r.Context(), list, cachedInbounds, true)
-	} else {
-		list = s.resolvePlansForAdminList(r.Context(), list)
-	}
+	list = s.resolvePlansForAdminList(r.Context(), list)
 	writeJSON(w, http.StatusOK, map[string]any{"plans": list})
 }
 
 type adminPlanRequest struct {
+	preview             bool
 	ConversionPreviewID string `json:"conversion_preview_id,omitempty"`
 	conversion          *conversionCatalogSnapshot
 	Name                string                     `json:"name"`
@@ -955,6 +945,12 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
+	}
+	// Nobody should create a reference to a just-unconfigured node. Keep
+	// validation and the short insert in the same local catalog write epoch.
+	if req.NodeIDs != nil && len(*req.NodeIDs) > 0 {
+		release := s.store.HoldCatalogForConversion()
+		defer release()
 	}
 	preCat, _ := s.store.GetNodeCatalog(r.Context())
 	prePool, _ := s.store.GetCFPool(r.Context())

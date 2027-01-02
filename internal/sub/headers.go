@@ -20,7 +20,7 @@ func DetectFormat(queryFormat, userAgent string) string {
 	switch strings.ToLower(strings.TrimSpace(queryFormat)) {
 	case "clash", "mihomo", "yaml":
 		return FormatClash
-	case "v2ray", "base64", "xray", "shadowrocket":
+	case "v2ray", "base64", "xray", "mihomo-uri", "shadowrocket":
 		return FormatV2Ray
 	}
 

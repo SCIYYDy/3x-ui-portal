@@ -21,7 +21,7 @@ import (
 )
 
 func TestLegacyConversionReviewedSnapshot(t *testing.T) {
-	for _, scenario := range []string{"same_count_pool", "default_domain", "selected_node", "original_plan", "changed_members", "converted_elsewhere", "scheduled_same_count", "upstream_params", "missing_token", "expired", "different_request", "panel_unavailable"} {
+	for _, scenario := range []string{"same_count_pool", "default_domain", "selected_node", "original_plan", "changed_members", "converted_elsewhere", "scheduled_same_count", "upstream_params", "origin_listener", "missing_token", "expired", "different_request", "panel_unavailable"} {
 		t.Run(scenario, func(t *testing.T) {
 			e := newPortalV1TestEnv(t)
 			e.seedDefaultCatalog()
@@ -56,8 +56,10 @@ func TestLegacyConversionReviewedSnapshot(t *testing.T) {
 			path := "/api/admin/plans/" + itoa(int(p.ID))
 			body := map[string]any{"name": p.Name, "node_ids": []int{1, 2}, "traffic_limit_gb": 100, "valid_days": 30, "reset_cycle": "monthly", "device_limit": 2}
 			type result struct {
-				ID    string                     `json:"conversion_preview_id"`
-				After []model.PlanInboundBinding `json:"after_bindings"`
+				BeforeRoutes []nodecatalog.Route        `json:"before_routes"`
+				AfterRoutes  []nodecatalog.Route        `json:"after_routes"`
+				ID           string                     `json:"conversion_preview_id"`
+				After        []model.PlanInboundBinding `json:"after_bindings"`
 			}
 			preview := func() result { var v result; request("POST", path+"/preview", body, 200, &v); return v }
 			if scenario == "scheduled_same_count" {
@@ -69,6 +71,11 @@ func TestLegacyConversionReviewedSnapshot(t *testing.T) {
 				poolAction(map[string]any{"action": "refresh", "source_url": "https://feed.example.org/list", "auto_refresh": true})
 			}
 			v := preview()
+			if len(v.BeforeRoutes) != 1 || v.BeforeRoutes[0].Public.Host != "before.example.org" || len(v.AfterRoutes) != len(v.After) ||
+				len(v.AfterRoutes) == 0 || v.AfterRoutes[0].Origin.Host != "127.0.0.1" || v.AfterRoutes[0].Public.SNI != "old-domain.example.org" ||
+				v.AfterRoutes[0].ProtocolStatus != model.ProtocolPending {
+				t.Fatalf("incorrect effective before/after routes: %+v %+v", v.BeforeRoutes, v.AfterRoutes)
+			}
 			switch scenario {
 			case "panel_unavailable":
 				e.xuiTS.Close()
@@ -80,6 +87,10 @@ func TestLegacyConversionReviewedSnapshot(t *testing.T) {
 				if ran, err := e.srv.NodeCatalog().RefreshIfDue(ctx); !ran || err != nil {
 					t.Fatalf("scheduled refresh %v %v", ran, err)
 				}
+			case "origin_listener":
+				e.xuiMock.mu.Lock()
+				e.xuiMock.findInboundLocked(1).Listen = "::1"
+				e.xuiMock.mu.Unlock()
 			case "upstream_params":
 				e.xuiMock.mu.Lock()
 				e.xuiMock.findInboundLocked(1).Protocol = "vmess"

@@ -68,7 +68,7 @@
           <div class="summary-label">可选节点</div>
           <div class="summary-value">
             <span>{{ catalogStats.readyCount }}</span>
-            <span class="summary-value-unit">/ {{ inbounds.length }} 就绪</span>
+            <span class="summary-value-unit">/ {{ inbounds.length }} 已配置</span>
           </div>
           <div class="summary-sub">展开 {{ catalogStats.totalExpectedNodes }} 个入口</div>
         </div>
@@ -189,26 +189,18 @@
                         {{ nodeModeLabel(row.catalog?.mode || 'unconfigured') }}
                       </span>
                       <span
-                        v-if="row.catalog?.ready && row.inbound.enable && row.capability.kind !== 'unsupported'"
+                        v-if="row.catalog?.ready && !noCompatibleTarget(row.catalog.client_support) && row.inbound.enable && row.capability.kind !== 'unsupported'"
                         class="badge badge-success"
                       >
                         可选 · {{ row.catalog.node_count }} 入口
                       </span>
                       <span v-else class="badge badge-warning">
-                        不可选
+                        {{ row.capability.kind === 'unsupported' ? '仅管理 · 不分发' : '不可选' }}
                       </span>
                     </div>
-                    <div
-                      v-if="row.catalog && row.catalog.mode !== 'unconfigured'"
-                      class="mono node-catalog-endpoint"
-                    >
-                      <template v-if="row.catalog.mode === 'cf_pool'">
-                        {{ row.catalog.effective_cf_domain || row.catalog.host || '未填业务域名' }}:{{ row.catalog.port || 443 }} · 池 {{ catalog.pool.addresses.length }}
-                      </template>
-                      <template v-else>
-                        {{ row.catalog.effective_cf_domain || row.catalog.host || '未填地址' }}:{{ row.catalog.port || row.inbound.port }}
-                      </template>
-                    </div>
+                    <PublishRouteView :route="catalogRoute(row.catalog, row.inbound)" />
+                    <small v-if="row.catalog?.ref_count" class="form-hint">引用 {{ row.catalog.ref_count }} 个套餐 · 配置中核对受影响成员</small>
+                    <small v-if="row.catalog?.mode === 'cf_pool' && row.catalog.node_count > 1">显示首个池入口，共 {{ row.catalog.node_count }} 个</small>
                     <div
                       v-if="row.unavailableReason"
                       class="node-catalog-reason"
@@ -392,7 +384,8 @@
             </span>
           </div>
           <div class="node-config-count-preview">
-            预计展开 <strong>{{ nodeConfigPreviewCount }}</strong> 个订阅节点
+            <template v-if="hasPreviewAPI && !nodePreview && nodeDraftCheck.valid">订阅映射待核对</template>
+            <template v-else>预计展开 <strong>{{ nodePreview?.node.node_count ?? nodeConfigPreviewCount }}</strong> 个订阅入口</template>
           </div>
         </div>
 
@@ -437,7 +430,7 @@
                   data-testid="select-node-config-mode"
                   @change="onNodeConfigModeChange(($event.target as HTMLSelectElement).value as NodeCatalogMode)"
                 >
-                  <option value="direct">直连（独立公网地址与端口）</option>
+                  <option value="direct">直连（对外地址，可经前置转发）</option>
                   <option v-if="nodeConfigCanUseCF" value="cf_pool">
                     CF 地址池（共享 {{ catalog.pool.addresses.length }} 个连接地址）
                   </option>
@@ -545,10 +538,27 @@
               </div>
             </details>
 
+            <div class="form-section" aria-live="polite" data-testid="node-route-preview">
+              <strong>发布前核对</strong>
+              <PublishRouteView v-if="draftRoutes[0]" :route="draftRoutes[0]" :draft="!nodePreview" hints />
+              <details v-if="draftRoutes.length > 1" class="sub-fallback-details">
+                <summary>其余 {{ draftRoutes.length - 1 }} 个入口</summary>
+                <PublishRouteView v-for="(route, index) in draftRoutes.slice(1)" :key="index" :route="route" :draft="!nodePreview" hints />
+              </details>
+              <div v-if="nodeItem?.mode !== 'unconfigured' && nodeItem?.bindings?.length && isNodeConfigDirty" class="form-hint">
+                当前入口：{{ endpointText(catalogRoute(nodeItem, nodeConfigModal.inbound).public, nodeConfigNetwork) }}
+              </div>
+              <div class="form-hint">引用套餐 {{ nodeItem?.ref_count ?? '未知' }} 个 · 受影响成员 {{ nodePreview ? nodePreview.affected_users + ' 人' : '待确认' }}</div>
+              <div v-if="nodePreview?.affected_plans?.length" class="form-hint">受影响套餐：{{ nodePreview.affected_plans.map(p => p.name || '#' + p.id).join('、') }}</div>
+              <div v-if="previewBusy" class="form-hint">正在核对最新映射…</div>
+              <div v-if="previewError" class="form-error" role="alert">{{ previewError }}
+                <button class="btn btn-sm" type="button" @click="previewRevision++">重新预览</button>
+              </div>
+            </div>
             <div class="btn-group" style="justify-content: flex-end; margin-top: 16px;">
               <button v-if="nodeItem && nodeItem.mode !== 'unconfigured' && nodeDraft.mode !== 'unconfigured'"
                 type="button" class="btn" @click="onNodeConfigModeChange('unconfigured')">解除对接</button>
-              <button type="submit" class="btn btn-primary" :disabled="nodeConfigModal.saving || !nodeDraftCheck.valid" data-testid="btn-node-config-save">
+              <button type="submit" class="btn btn-primary" :disabled="nodeConfigModal.saving || !canSaveNode" data-testid="btn-node-config-save">
                 {{ nodeConfigModal.saving ? '保存中...' : '保存节点配置' }}
               </button>
             </div>
@@ -612,12 +622,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import PublishRouteView from './PublishRouteView.vue'
+import { catalogRoute, draftEndpoint, endpointText, noCompatibleTarget, originFromInbound } from '../../utils/publishRoute'
 import InboundFormModal from './InboundFormModal.vue'
 import PanelModal from '../PanelModal.vue'
 import CFPoolPanel from './CFPoolPanel.vue'
 import { ApiError, apiDelete, apiGetCached, apiPost, apiPut, peekApiCache } from '../../api/client'
 import { showToast } from '../../stores/auth'
 import type {
+  PublishRoute,
   CFPoolConfig,
   NodeCatalogItem,
   NodeCatalogMode,
@@ -744,7 +757,7 @@ const catalogStats = computed(() => {
   let totalExpectedNodes = 0
   for (const ib of inbounds.value) {
     const cat = catalogById.value.get(ib.id)
-    if (cat && cat.ready && ib.enable && distributionFor(ib, cat).kind !== 'unsupported') {
+    if (cat && cat.ready && !noCompatibleTarget(cat.client_support) && ib.enable && distributionFor(ib, cat).kind !== 'unsupported') {
       readyCount++
       totalExpectedNodes += cat.node_count || 0
     }
@@ -765,6 +778,8 @@ const mergedRows = computed(() => {
       unavailableReason = cat?.reason || '尚未对接对外地址，点击「配置节点」填写'
     } else if (!cat.ready) {
       unavailableReason = cat.reason || '节点配置未就绪'
+    } else if (noCompatibleTarget(cat.client_support)) {
+      unavailableReason = '已支持的客户端均无兼容格式，请核对目标与映射。'
     }
     return { inbound: ib, catalog: cat, capability, unavailableReason }
   })
@@ -972,6 +987,62 @@ const nodeConfigMissingHints = computed(() => {
   return hints
 })
 
+interface NodePreview {
+  affected_plans?: {id: number; name: string}[]
+  node: NodeCatalogItem
+  affected_users: number
+  preview_id: string
+}
+const nodePreview = ref<NodePreview | null>(null)
+const previewError = ref('')
+const previewBusy = ref(false)
+const previewRevision = ref(0)
+const hasPreviewAPI = computed(() => !!(nodeItem.value?.origin || nodeItem.value?.routes || nodeItem.value?.client_support))
+const canSaveNode = computed(() => nodeDraftCheck.value.valid && (!hasPreviewAPI.value || !!nodePreview.value))
+watch(
+  () => [nodeConfigModal.visible && nodeConfigModal.inbound?.id, nodeDraftCheck.value.payload, hasPreviewAPI.value, previewRevision.value] as const,
+  ([id, payload, supported], _, cleanup) => {
+    nodePreview.value = null
+    nodeConfigModal.errorMessage = ''
+    previewError.value = ''
+    previewBusy.value = false
+    if (!id || !payload || !supported) return
+    const controller = new AbortController()
+    previewBusy.value = true
+    const timer = setTimeout(async () => {
+      try {
+        const result = await apiPost<NodePreview>(`/api/admin/node-catalog/${id}/preview`, payload, { signal: controller.signal })
+        if (controller.signal.aborted) return
+        if (!result.preview_id || result.node?.inbound_id !== id || !Number.isSafeInteger(result.affected_users) || result.affected_users < 0) {
+          throw new Error('缺少有效的节点映射或受影响成员数')
+        }
+        nodePreview.value = result
+      } catch (err: any) {
+        if (!controller.signal.aborted) previewError.value = '发布预览失败：' + (err?.message || '请重试')
+      } finally {
+        if (!controller.signal.aborted) previewBusy.value = false
+      }
+    }, 250)
+    cleanup(() => { clearTimeout(timer); controller.abort() })
+  },
+  { flush: 'sync' },
+)
+const draftRoutes = computed<PublishRoute[]>(() => {
+  const ib = nodeConfigModal.inbound
+  if (!ib) return []
+  if (nodePreview.value) {
+    const node = nodePreview.value.node
+    return node.routes?.length ? node.routes : [catalogRoute(node, ib)]
+  }
+  if (!isNodeConfigDirty.value && nodeItem.value?.ready) {
+    return nodeItem.value.routes?.length ? nodeItem.value.routes : [catalogRoute(nodeItem.value, ib)]
+  }
+  const origin = nodeItem.value?.origin ?? originFromInbound(ib)
+  return [{ inbound_id: ib.id, origin, network: ib.network,
+    public: draftEndpoint(nodeDraft, origin, catalog.value.pool.default_cf_domain || '', catalog.value.pool.addresses, ib.network),
+  }]
+})
+
 function openNodeConfig(ib: XUIInboundSummary) {
   const cat = catalogById.value.get(ib.id) || null
   const built = buildNodeConfigDraft(ib, cat)
@@ -1006,7 +1077,7 @@ async function onSaveNodeConfig() {
   nodeConfigModal.savedMessage = ''
 
   const check = nodeDraftCheck.value
-  if (!check.valid || !check.payload) {
+  if (!canSaveNode.value || !check.payload) {
     nodeConfigModal.errorMessage = check.error
     showToast(check.error, 'error')
     return
@@ -1016,7 +1087,7 @@ async function onSaveNodeConfig() {
   const submittedSnapshot = serializeNodeDraft()
   nodeConfigModal.saving = true
   try {
-    const res = await apiPut<{ node?: NodeCatalogItem; pool?: CFPoolConfig }>(`/api/admin/node-catalog/${targetId}`, check.payload)
+    const res = await apiPut<{ node?: NodeCatalogItem; pool?: CFPoolConfig }>(`/api/admin/node-catalog/${targetId}`, { ...check.payload, ...(nodePreview.value ? { preview_id: nodePreview.value.preview_id } : {}) })
     if (res?.pool) {
       catalog.value.pool = normalizeCFPoolConfig(res.pool)
     }
@@ -1027,8 +1098,13 @@ async function onSaveNodeConfig() {
     showToast(`入站 #${targetId} 节点配置已更新`)
     await loadCatalog(true)
   } catch (err: any) {
-    const msg = err?.message || '保存节点配置失败'
-    nodeConfigModal.errorMessage = msg
+    const expired = err?.status === 409
+    if (expired) {
+      nodePreview.value = null
+      previewError.value = '预览已过期。草稿已保留，请重新预览后确认。'
+    }
+    const msg = expired ? previewError.value : err?.message || '保存节点配置失败'
+    nodeConfigModal.errorMessage = expired ? '' : msg
     showToast(msg, 'error')
   } finally {
     nodeConfigModal.saving = false
