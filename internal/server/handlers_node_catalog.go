@@ -153,7 +153,7 @@ func (s *Server) handleAdminNodeChange(w http.ResponseWriter, r *http.Request, p
 				return err
 			}
 			digest = sha256.Sum256(b)
-			if reviewed && expected.digest != digest {
+			if reviewed && (!s.nowFunc().Before(expected.expires) || expected.digest != digest) {
 				return errors.New("节点预览已失效，请重新预览")
 			}
 			return nil

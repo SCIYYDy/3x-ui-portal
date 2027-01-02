@@ -946,6 +946,12 @@ func (s *Server) handleAdminCreatePlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	// Nobody should create a reference to a just-unconfigured node. Keep
+	// validation and the short insert in the same local catalog write epoch.
+	if req.NodeIDs != nil && len(*req.NodeIDs) > 0 {
+		release := s.store.HoldCatalogForConversion()
+		defer release()
+	}
 	preCat, _ := s.store.GetNodeCatalog(r.Context())
 	prePool, _ := s.store.GetCFPool(r.Context())
 

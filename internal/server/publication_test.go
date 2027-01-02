@@ -210,3 +210,37 @@ func TestPublicationVisionMatchesObservedMember(t *testing.T) {
 	e.xuiMock.mu.Unlock()
 	send("PUT", path, base, 200)
 }
+
+func TestPlanReviewUsesLiveOriginForBothSides(t *testing.T) {
+	e := newPortalV1TestEnv(t)
+	request := func(method, path string, body any, out any) {
+		t.Helper()
+		resp, raw := e.req(e.adminCli, method, path, body)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			t.Fatalf("%s %d %s", path, resp.StatusCode, raw)
+		}
+		if out != nil {
+			if err := json.Unmarshal(raw, out); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	request("PUT", "/api/admin/node-catalog/2", map[string]any{"mode": "direct", "host": "ws.example.org"}, nil)
+	var saved struct{ Plan model.Plan }
+	request("POST", "/api/admin/plans", map[string]any{"name": "live origin", "node_ids": []int{2}}, &saved)
+	e.xuiMock.mu.Lock()
+	e.xuiMock.findInboundLocked(2).StreamSettings = `{"network":"ws","wsSettings":{"path":"/new-origin"}}`
+	e.xuiMock.mu.Unlock()
+	var result struct {
+		Before []nodecatalog.Route `json:"before_routes"`
+		After  []nodecatalog.Route `json:"after_routes"`
+	}
+	request("POST", "/api/admin/plans/"+itoa(int(saved.Plan.ID))+"/preview", map[string]any{"name": saved.Plan.Name, "traffic_limit_gb": 3, "node_ids": []int{2}}, &result)
+	if len(result.Before) != 1 || !reflect.DeepEqual(result.Before, result.After) || result.Before[0].Public.Path != "/new-origin" {
+		t.Fatal(result)
+	}
+	stored, _ := e.store.GetPlan(context.Background(), saved.Plan.ID)
+	if !reflect.DeepEqual(stored.InboundBindings, saved.Plan.InboundBindings) {
+		t.Fatal("preview persisted a new projection")
+	}
+}

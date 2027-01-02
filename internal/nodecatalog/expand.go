@@ -658,8 +658,16 @@ func evaluateNode(in *xui.Inbound, entry *model.NodeCatalogEntry, pool model.CFP
 			if view.Mode == model.NodeModeUnconfigured && issue == "" && origin.Protocol == "vless" && origin.Security == "none" {
 				view.ClientSupport.XrayURI = ClientCapability{Reason: "需先确定最终安全模式与地址；Xray 拒绝公开地址上的明文 VLESS"}
 			}
-			for _, binding := range view.Bindings {
-				route := DescribeRoute(*in, binding, model.SiteSettings{})
+			var public xui.ParsedNode
+			for i, binding := range view.Bindings {
+				if i == 0 {
+					public = xui.ParseInboundNode(*in, &binding, "", "", "", "")
+				} else {
+					// A pool varies only the dial address and display name. Avoid
+					// re-decoding all panel members for every IP in a large pool.
+					public.Host, public.Name = binding.PublicHost, binding.Remark
+				}
+				route := describeEffectiveRoute(*in, origin, public)
 				view.Routes = append(view.Routes, route)
 				view.ClientSupport = route.ClientSupport
 			}

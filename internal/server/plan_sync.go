@@ -426,6 +426,41 @@ func (s *Server) handleAdminPreviewPlan(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// Stored catalog projections can lag live inbound changes. Both sides of a
+	// regular plan review must describe the routes a refresh returns now.
+	if req.conversion == nil && origins != nil && (len(basePlan.NodeIDs) > 0 || len(targetPlan.NodeIDs) > 0) {
+		cat, err := s.store.GetNodeCatalog(ctx)
+		if err != nil {
+			writeError(w, 500, "读取节点目录失败")
+			return
+		}
+		pool, err := s.store.GetCFPool(ctx)
+		if err != nil {
+			writeError(w, 500, "读取地址池失败")
+			return
+		}
+		inbounds := make([]xui.Inbound, 0, len(origins))
+		for _, in := range origins {
+			inbounds = append(inbounds, in)
+		}
+		if len(basePlan.NodeIDs) > 0 {
+			preview.BeforeBindings, err = nodecatalog.ExpandPlanNodes(basePlan.NodeIDs, cat, pool, inbounds, false)
+			if err != nil {
+				s.writePlanBuildError(w, err)
+				return
+			}
+			preview.BeforeNodes = len(preview.BeforeBindings)
+		}
+		if len(targetPlan.NodeIDs) > 0 {
+			preview.AfterBindings, err = nodecatalog.ExpandPlanNodes(targetPlan.NodeIDs, cat, pool, inbounds, true)
+			if err != nil {
+				s.writePlanBuildError(w, err)
+				return
+			}
+			preview.AfterNodes = len(preview.AfterBindings)
+		}
+	}
+
 	routes := func(bindings []model.PlanInboundBinding) []nodecatalog.Route {
 		result := make([]nodecatalog.Route, 0, len(bindings))
 		for _, b := range bindings {

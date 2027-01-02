@@ -209,6 +209,10 @@ func mappingConditions(network string, origin, public Endpoint) []string {
 func DescribeRoute(in xui.Inbound, binding model.PlanInboundBinding, settings model.SiteSettings) Route {
 	origin := ParseOrigin(in)
 	n := xui.ParseInboundNode(in, &binding, settings.DefaultPublicHost, settings.XUI.BaseURL, "", "")
+	return describeEffectiveRoute(in, origin, n)
+}
+
+func describeEffectiveRoute(in xui.Inbound, origin, n xui.ParsedNode) Route {
 	o, p := originEndpoint(in, origin), endpoint(n)
 
 	return Route{InboundID: in.ID, Name: n.Name, Protocol: n.Protocol, Network: n.Network, Origin: o, Public: p, Conditions: mappingConditions(n.Network, o, p), ProtocolStatus: model.ProtocolPending, ClientSupport: clientSupport(n, effectiveIssue(origin, n))}
@@ -222,4 +226,35 @@ func BindingIssue(in xui.Inbound, binding model.PlanInboundBinding, settings mod
 		return "REALITY 覆盖 SNI 必须位于入站 serverNames 允许列表中"
 	}
 	return effectiveIssue(ParseOrigin(in), n)
+}
+
+// MemberTargetCounts evaluates the actual account-specific parsed nodes. No
+// network probe or client credential is needed by the resulting dashboard DTO.
+func MemberTargetCounts(bindings []model.PlanInboundBinding, inbounds []xui.Inbound, settings model.SiteSettings, member model.User) map[string]int {
+	counts := map[string]int{"generic_uri": 0, "xray_uri": 0, "mihomo_yaml": 0, "mihomo_uri": 0}
+	byID := make(map[int]xui.Inbound, len(inbounds))
+	for _, in := range inbounds {
+		byID[in.ID] = in
+	}
+	for _, b := range bindings {
+		in, ok := byID[b.InboundID]
+		if !ok {
+			return nil
+		} // A stored binding alone cannot establish format capability.
+		n := xui.ParseInboundNode(in, &b, settings.DefaultPublicHost, settings.XUI.BaseURL, member.ClientUUID, member.XUIEmail)
+		c := clientSupport(n, effectiveIssue(ParseOrigin(in), n))
+		if c.GenericURI.Supported {
+			counts["generic_uri"]++
+		}
+		if c.XrayURI.Supported {
+			counts["xray_uri"]++
+		}
+		if c.MihomoYAML.Supported {
+			counts["mihomo_yaml"]++
+		}
+		if c.MihomoURI.Supported {
+			counts["mihomo_uri"]++
+		}
+	}
+	return counts
 }
