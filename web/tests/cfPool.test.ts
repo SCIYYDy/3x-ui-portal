@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { invalidateForMutation } from '../src/api/cache.ts'
-import { buildSourceChange, checkPoolPreview, protectLastAddress, readPoolSnapshot, rebaseField, type PoolPreview } from '../src/utils/cfPool.ts'
+import { buildSourceChange, checkPoolPreview, enabledEntriesFirst, protectLastAddress, readPoolSnapshot, rebaseField, type PoolPreview } from '../src/utils/cfPool.ts'
 import { applyNodeModeTransition, buildNodeConfigDraft, distributionFor, switchNodeDraftMode, validateAndBuildNodeCatalogPayload } from '../src/utils/nodeCatalog.ts'
 import { confirmedPlanUpdate, extractPlanSyncFailureState, validatePlanPreviewResponse, type PlanSubmitPayload } from '../src/utils/planEditor.ts'
 import type { NodeCatalogItem, XUIInboundSummary } from '../src/types.ts'
@@ -11,6 +11,23 @@ const pool = { revision: 3, source_url: '', auto_refresh: false, interval_hours:
 const preview: PoolPreview = { preview_id: 'snapshot', pool, affected_inbounds: 1, affected_plans: 1, plans: [
   { plan_id: 1, name: '示例', before_nodes: 3, after_nodes: 2 },
 ], diff: { added: [], removed: [entry.address], duplicates: [], invalid: [] } }
+
+test('visible address status grouping preserves source order and row identity', () => {
+  const entries = Object.freeze([
+    { ...entry, address: 'a.example.invalid', enabled: false },
+    { ...entry, address: 'b.example.invalid' },
+    { ...entry, address: 'c.example.invalid', enabled: false },
+    { ...entry, address: 'd.example.invalid' },
+  ])
+  const sorted = enabledEntriesFirst(entries)
+  assert.deepEqual(sorted, [entries[1], entries[3], entries[0], entries[2]])
+  assert.equal(sorted[0], entries[1])
+  assert.deepEqual(entries.map(e => e.address), ['a.example.invalid', 'b.example.invalid', 'c.example.invalid', 'd.example.invalid'])
+  const updated = entries.map(e => e.address === entries[0].address ? { ...e, enabled: true } : e)
+  assert.deepEqual(enabledEntriesFirst(updated), [updated[0], updated[1], updated[3], updated[2]])
+  const refreshed = [updated[3], updated[2], updated[1], updated[0]]
+  assert.deepEqual(enabledEntriesFirst(refreshed), [updated[3], updated[1], updated[0], updated[2]])
+})
 
 test('only a well-formed preview of the displayed revision can be confirmed', () => {
   assert.doesNotThrow(() => checkPoolPreview(preview, 3))

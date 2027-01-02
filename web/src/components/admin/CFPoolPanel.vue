@@ -119,7 +119,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError, apiGet, apiPost } from '../../api/client'
 import type { CFPoolEntry, NodeCatalogItem } from '../../types'
 import { formatDate } from '../../utils/format'
-import { buildSourceChange, checkPoolPreview, isPoolDiff, poolActionLabel, protectLastAddress, readPoolSnapshot, rebaseField, type PoolAction, type PoolDiff, type PoolPreview, type PoolSnapshot } from '../../utils/cfPool'
+import { buildSourceChange, checkPoolPreview, enabledEntriesFirst, isPoolDiff, poolActionLabel, protectLastAddress, readPoolSnapshot, rebaseField, type PoolAction, type PoolDiff, type PoolPreview, type PoolSnapshot } from '../../utils/cfPool'
 import PanelModal from '../PanelModal.vue'
 import PoolAddressDiff from './PoolAddressDiff.vue'
 
@@ -152,7 +152,7 @@ const sourceDirty = computed(() => url.value !== (pool.value?.source_url || '') 
   auto.value !== (pool.value?.auto_refresh || false) || hours.value !== (pool.value?.interval_hours || 6))
 const stoppingSchedule = computed(() => pool.value?.auto_refresh === true && !auto.value)
 const listedEntries = computed(() => (pool.value?.entries || []).filter(e => !e.deleted))
-const visibleEntries = computed(() => listedEntries.value.filter(e => e.address.toLowerCase().includes(filter.value.trim().toLowerCase())))
+const visibleEntries = computed(() => enabledEntriesFirst(listedEntries.value.filter(e => e.address.toLowerCase().includes(filter.value.trim().toLowerCase()))))
 const deletedEntries = computed(() => (pool.value?.entries || []).filter(e => e.deleted))
 const linkedNodes = computed(() => props.nodes.filter(n => n.mode === 'cf_pool'))
 const isLast = (entry: CFPoolEntry) => !!pool.value && protectLastAddress(pool.value, entry)
